@@ -10,77 +10,77 @@
       <div class="menu-head">
         <span class="menu-title">7paws</span>
         <div class="menu-head-actions">
-          <button id="updateBtn" class="menu-close menu-refresh" type="button" aria-label="检查更新" title="检查更新">
+          <button id="updateBtn" class="menu-close menu-refresh" type="button" aria-label="检查更新" title="检查更新" data-i18n-aria="menu.checkUpdates" data-i18n-title="menu.checkUpdates">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
           </button>
-          <button id="githubBtn" class="menu-close menu-gh" type="button" aria-label="GitHub 仓库">
+          <button id="githubBtn" class="menu-close menu-gh" type="button" aria-label="GitHub 仓库" data-i18n-aria="menu.githubRepo">
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
           </button>
-          <button id="closeBtn" class="menu-close" type="button" aria-label="关闭设置">×</button>
+          <button id="closeBtn" class="menu-close" type="button" aria-label="关闭设置" data-i18n-aria="menu.closeSettings">×</button>
         </div>
       </div>
 
       <div class="menu-scroll">
         <div class="menu-section">
-          <div class="menu-label">毛色</div>
+          <div class="menu-label" data-i18n="menu.appearance">外观</div>
           <div id="coats" class="coat-grid"></div>
         </div>
 
         <div id="customCoat" class="menu-section custom-coat" hidden>
           <div class="menu-label">
-            <span>我的猫</span>
-            <span class="menu-hint">照片只在本机取色</span>
+            <span data-i18n="menu.myCats">我的猫</span>
+            <span class="menu-hint" data-i18n="menu.photoLocalHint">照片只在本机取色</span>
           </div>
-          <input id="catName" class="cat-name" type="text" maxlength="16" placeholder="名字" />
+          <input id="catName" class="cat-name" type="text" maxlength="16" placeholder="名字" data-i18n-placeholder="menu.catNamePlaceholder" />
           <div class="color-row">
-            <button class="color-slot" type="button" data-slot="fur"><span class="color-dot"></span><span>主色</span></button>
-            <button class="color-slot" type="button" data-slot="patch"><span class="color-dot"></span><span>花色</span></button>
-            <button class="color-slot" type="button" data-slot="accent"><span class="color-dot"></span><span>第三色</span></button>
-            <button class="color-slot" type="button" data-slot="eye"><span class="color-dot"></span><span>眼睛</span></button>
-            <button class="color-slot" type="button" data-slot="eye2"><span class="color-dot"></span><span>异瞳</span></button>
+            <button class="color-slot" type="button" data-slot="fur"><span class="color-dot"></span><span data-i18n="menu.slotFur">主色</span></button>
+            <button class="color-slot" type="button" data-slot="patch"><span class="color-dot"></span><span data-i18n="menu.slotPatch">花色</span></button>
+            <button class="color-slot" type="button" data-slot="accent"><span class="color-dot"></span><span data-i18n="menu.slotAccent">第三色</span></button>
+            <button class="color-slot" type="button" data-slot="eye"><span class="color-dot"></span><span data-i18n="menu.slotEye">眼睛</span></button>
+            <button class="color-slot" type="button" data-slot="eye2"><span class="color-dot"></span><span data-i18n="menu.slotEye2">异瞳</span></button>
           </div>
           <div class="custom-row">
-            <span class="menu-label">花纹</span>
-            <button id="patternSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="花纹">
+            <span class="menu-label" data-i18n="menu.pattern">花纹</span>
+            <button id="patternSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="花纹" data-i18n-aria="menu.pattern">
               <span class="dropdown-label">双色</span>
               <span class="dropdown-caret">▾</span>
             </button>
           </div>
           <div class="custom-row spots-row">
             <span id="spotsStatus" class="menu-hint">暂无斑纹</span>
-            <button id="spotsClearBtn" class="btn ghost" type="button" hidden>清除斑纹</button>
+            <button id="spotsClearBtn" class="btn ghost" type="button" hidden data-i18n="menu.clearSpots">清除斑纹</button>
           </div>
-          <button id="photoBtn" class="btn photo-btn" type="button">从照片取色</button>
-          <input id="coatCodeInput" class="cat-name" type="text" placeholder="毛色码（粘贴后点导入）" spellcheck="false" />
+          <button id="photoBtn" class="btn photo-btn" type="button" data-i18n="menu.pickFromPhoto">从照片取色</button>
+          <input id="coatCodeInput" class="cat-name" type="text" placeholder="毛色码（粘贴后点导入）" spellcheck="false" data-i18n-placeholder="menu.coatCodePlaceholder" />
           <div class="custom-actions">
-            <button id="coatCodeGen" class="btn ghost" type="button">生成毛色码</button>
-            <button id="coatCodeImport" class="btn ghost" type="button">导入毛色码</button>
+            <button id="coatCodeGen" class="btn ghost" type="button" data-i18n="menu.generateCode">生成毛色码</button>
+            <button id="coatCodeImport" class="btn ghost" type="button" data-i18n="menu.importCode">导入毛色码</button>
           </div>
-          <button id="deleteCatBtn" class="btn danger photo-btn" type="button">删除这只猫</button>
+          <button id="deleteCatBtn" class="btn danger photo-btn" type="button" data-i18n="menu.deleteCat">删除这只猫</button>
           <input id="photoInput" type="file" accept="image/*" hidden />
         </div>
 
         <div class="menu-section">
-          <div class="menu-label">AI 接入（MCP）</div>
+          <div class="menu-label" data-i18n="menu.mcpSection">AI 接入（MCP）</div>
           <div class="menu-toggles">
-            <label class="toggle-row" for="mcpEnabled" title="关闭后 AI 客户端无法通过 MCP 修改小猫">
-              <span>允许 AI 接入（MCP）</span>
+            <label class="toggle-row" for="mcpEnabled" title="关闭后 AI 客户端无法通过 MCP 修改小猫" data-i18n-title="menu.mcpToggleTitle">
+              <span data-i18n="menu.mcpEnabled">允许 AI 接入（MCP）</span>
               <input id="mcpEnabled" type="checkbox" />
             </label>
           </div>
           <div class="mcp-row">
-            <button id="mcpClientSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="MCP 客户端">
+            <button id="mcpClientSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="MCP 客户端" data-i18n-aria="menu.mcpClient">
               <span class="dropdown-label">Qoder</span>
               <span class="dropdown-caret">▾</span>
             </button>
-            <button id="mcpCopyBtn" class="btn ghost mcp-copy" type="button">复制</button>
+            <button id="mcpCopyBtn" class="btn ghost mcp-copy" type="button" data-i18n="menu.copy">复制</button>
           </div>
           <div id="mcpLocation" class="menu-hint mcp-hint">写进 ~/.qoder/mcp.json</div>
         </div>
 
         <div class="menu-section">
           <div class="menu-label">
-            <span>大小</span>
+            <span data-i18n="menu.scale">大小</span>
             <span id="scaleValue" class="menu-value">100%</span>
           </div>
           <input id="scaleSlider" class="slider" type="range" min="10" max="150" step="5" />
@@ -88,37 +88,45 @@
 
         <div class="menu-section">
           <div class="menu-label">
-            <span>透明度</span>
+            <span data-i18n="menu.opacity">透明度</span>
             <span id="opacityValue" class="menu-value">100%</span>
           </div>
           <input id="opacitySlider" class="slider" type="range" min="10" max="100" step="5" />
         </div>
 
         <div class="menu-section menu-row">
-          <span class="menu-label">键盘</span>
-          <button id="layoutSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="键盘布局">
+          <span class="menu-label" data-i18n="menu.language">语言</span>
+          <button id="languageSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="语言" data-i18n-aria="menu.languageAria">
+            <span class="dropdown-label">跟随系统</span>
+            <span class="dropdown-caret">▾</span>
+          </button>
+        </div>
+
+        <div class="menu-section menu-row">
+          <span class="menu-label" data-i18n="menu.keyboard">键盘</span>
+          <button id="layoutSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="键盘布局" data-i18n-aria="menu.keyboardLayoutAria">
             <span class="dropdown-label">65% 紧凑</span>
             <span class="dropdown-caret">▾</span>
           </button>
         </div>
 
         <div class="menu-section menu-row">
-          <span class="menu-label">多久睡着</span>
-          <button id="sleepSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="睡眠时间">
+          <span class="menu-label" data-i18n="menu.sleep">多久睡着</span>
+          <button id="sleepSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="睡眠时间" data-i18n-aria="menu.sleepAria">
             <span class="dropdown-label">5 分钟</span>
             <span class="dropdown-caret">▾</span>
           </button>
         </div>
 
         <div class="menu-section menu-toggles">
-          <div class="menu-label">直播采集</div>
-          <label class="toggle-row" for="streamGreenScreen" title="开启后小猫窗口铺满抠像背景，按 100% 不透明度输出，供 OBS 窗口捕获">
-            <span>直播绿幕</span>
+          <div class="menu-label" data-i18n="menu.streamSection">直播采集</div>
+          <label class="toggle-row" for="streamGreenScreen" title="开启后小猫窗口铺满抠像背景，按 100% 不透明度输出，供 OBS 窗口捕获" data-i18n-title="menu.greenScreenTitle">
+            <span data-i18n="menu.greenScreen">直播绿幕</span>
             <input id="streamGreenScreen" type="checkbox" />
           </label>
           <div class="custom-row">
-            <span class="menu-label">抠像背景</span>
-            <button id="captureBackgroundSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="直播抠像背景">
+            <span class="menu-label" data-i18n="menu.captureBackground">抠像背景</span>
+            <button id="captureBackgroundSelect" class="dropdown" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="直播抠像背景" data-i18n-aria="menu.captureBackgroundAria">
               <span id="captureBackgroundDot" class="capture-dot" aria-hidden="true"></span>
               <span class="dropdown-label">绿幕</span>
               <span class="dropdown-caret">▾</span>
@@ -128,71 +136,72 @@
 
         <div class="menu-section menu-toggles">
           <label class="toggle-row" for="leftMouse">
-            <span>鼠标在左手边</span>
+            <span data-i18n="menu.leftMouse">鼠标在左手边</span>
             <input id="leftMouse" type="checkbox" />
           </label>
-          <label class="toggle-row" for="alwaysOnTop" title="关闭后小猫会被其他窗口盖住">
-            <span>始终置顶</span>
+          <label class="toggle-row" for="alwaysOnTop" title="关闭后小猫会被其他窗口盖住" data-i18n-title="menu.alwaysOnTopTitle">
+            <span data-i18n="menu.alwaysOnTop">始终置顶</span>
             <input id="alwaysOnTop" type="checkbox" />
           </label>
-          <label class="toggle-row" for="clickThroughLocked" title="锁定后整窗穿透，按住 Alt 临时恢复鼠标操作">
-            <span>锁定鼠标穿透（Alt 解锁）</span>
+          <label class="toggle-row" for="clickThroughLocked" title="锁定后整窗穿透，按住 Alt 临时恢复鼠标操作" data-i18n-title="menu.lockThroughTitle">
+            <span data-i18n="menu.lockThrough">锁定鼠标穿透（Alt 解锁）</span>
             <input id="clickThroughLocked" type="checkbox" />
           </label>
           <label class="toggle-row" for="showTrayIcon">
-            <span>显示托盘图标</span>
+            <span data-i18n="menu.showTray">显示托盘图标</span>
             <input id="showTrayIcon" type="checkbox" />
           </label>
           <label class="toggle-row" for="autostart">
-            <span>开机自启</span>
+            <span data-i18n="menu.autostart">开机自启</span>
             <input id="autostart" type="checkbox" />
           </label>
           <label class="toggle-row" for="privacyMode">
-            <span>隐私模式</span>
+            <span data-i18n="menu.privacy">隐私模式</span>
             <input id="privacyMode" type="checkbox" />
           </label>
           <label class="toggle-row" for="purrPet">
-            <span>按住呼噜声</span>
+            <span data-i18n="menu.purrPet">按住呼噜声</span>
             <input id="purrPet" type="checkbox" />
           </label>
           <label class="toggle-row" for="purrSleep">
-            <span>自动睡眠呼噜声</span>
+            <span data-i18n="menu.purrSleep">自动睡眠呼噜声</span>
             <input id="purrSleep" type="checkbox" />
           </label>
-          <label class="toggle-row" for="idleActions" title="闲置时随机舔毛、揣手或蜷缩，有输入时立即结束">
-            <span>闲置自由动作</span>
+          <label class="toggle-row" for="idleActions" title="闲置时随机舔毛、揣手或蜷缩，有输入时立即结束" data-i18n-title="menu.idleActionsTitle">
+            <span data-i18n="menu.idleActions">闲置自由动作</span>
             <input id="idleActions" type="checkbox" />
           </label>
           <label class="toggle-row" for="showKeyLabels">
-            <span>显示按键字母</span>
+            <span data-i18n="menu.showKeyLabels">显示按键字母</span>
             <input id="showKeyLabels" type="checkbox" />
           </label>
         </div>
 
         <div class="menu-section">
           <div class="menu-label">
-            <span>定时提醒</span>
+            <span data-i18n="menu.reminderSection">定时提醒</span>
           </div>
           <label class="toggle-row" for="reminderEnabled">
-            <span>开启语音提醒</span>
+            <span data-i18n="menu.reminderEnabled">开启语音提醒</span>
             <input id="reminderEnabled" type="checkbox" />
           </label>
-          <label class="toggle-row" for="reminderTextEnabled" title="提醒时在小猫上方弹出文字气泡">
-            <span>文字提醒</span>
+          <label class="toggle-row" for="reminderTextEnabled" title="提醒时在小猫上方弹出文字气泡" data-i18n-title="menu.reminderTextTitle">
+            <span data-i18n="menu.reminderText">文字提醒</span>
             <input id="reminderTextEnabled" type="checkbox" />
           </label>
           <div class="field">
-            <label class="field-label" for="reminderText">提醒内容</label>
+            <label class="field-label" for="reminderText" data-i18n="menu.reminderContent">提醒内容</label>
             <input
               id="reminderText"
               class="text-input"
               type="text"
               placeholder="例如：该喝水了"
               maxlength="120"
+              data-i18n-placeholder="menu.reminderPlaceholder"
             />
           </div>
           <div class="field">
-            <label class="field-label" for="reminderInterval">间隔（分钟）</label>
+            <label class="field-label" for="reminderInterval" data-i18n="menu.reminderInterval">间隔（分钟）</label>
             <input
               id="reminderInterval"
               class="number-input"
@@ -205,27 +214,27 @@
         </div>
 
         <div id="shortcutSection" class="menu-section" hidden>
-          <div class="menu-label">便携版</div>
-          <button id="createShortcutBtn" class="btn ghost photo-btn" type="button">创建桌面快捷方式</button>
+          <div class="menu-label" data-i18n="menu.portableSection">便携版</div>
+          <button id="createShortcutBtn" class="btn ghost photo-btn" type="button" data-i18n="menu.createShortcut">创建桌面快捷方式</button>
           <div id="shortcutHint" class="menu-hint mcp-hint">指向当前 7paws.exe</div>
         </div>
 
         <div id="gameSection" class="menu-section" hidden>
-          <div class="menu-label">全屏游戏</div>
+          <div class="menu-label" data-i18n="menu.gameSection">全屏游戏</div>
           <div class="menu-toggles">
             <label class="toggle-row" for="runAsAdmin">
-              <span>默认以管理员身份运行</span>
+              <span data-i18n="menu.runAsAdmin">默认以管理员身份运行</span>
               <input id="runAsAdmin" type="checkbox" />
             </label>
           </div>
-          <button id="restartAdminBtn" class="btn ghost photo-btn" type="button">以管理员身份重启</button>
+          <button id="restartAdminBtn" class="btn ghost photo-btn" type="button" data-i18n="menu.restartAdmin">以管理员身份重启</button>
           <div id="gameHint" class="menu-hint mcp-hint">仅用于以管理员身份运行的游戏</div>
         </div>
       </div>
 
       <div class="menu-actions">
-        <button id="resetPosBtn" class="btn ghost" type="button">回到右下角</button>
-        <button id="quitBtn" class="btn danger" type="button">退出</button>
+        <button id="resetPosBtn" class="btn ghost" type="button" data-i18n="menu.resetPosition">回到右下角</button>
+        <button id="quitBtn" class="btn danger" type="button" data-i18n="menu.quit">退出</button>
       </div>
       <div class="menu-meta"><span id="appVersion">7paws</span></div>
     </div>

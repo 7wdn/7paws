@@ -76,7 +76,7 @@ fn build_bubble(app: &AppHandle) {
         return;
     }
     let built = WebviewWindowBuilder::new(app, "reminder", WebviewUrl::App("reminder.html".into()))
-        .title("7paws 提醒")
+        .title("7paws")
         .inner_size(BUBBLE_WIDTH, BUBBLE_HEIGHT)
         .resizable(false)
         .decorations(false)

@@ -284,7 +284,7 @@ fn handle_jsonrpc(request: &Value) -> Option<Value> {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": err_text("7paws MCP is disabled in the app settings (允许 AI 接入（MCP）). Ask the user to enable it and retry.")
+                    "result": err_text("7paws MCP is disabled in the app settings. Ask the user to enable 'Allow AI access (MCP)' and retry.")
                 }));
             }
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");

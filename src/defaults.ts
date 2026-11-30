@@ -18,6 +18,7 @@ export const defaultSettings: AppSettings = {
   idleActions: true,
   showKeyLabels: true,
   keyboardLayout: "65",
+  language: "auto",
   captureBackground: "green",
   streamGreenScreen: false,
   showTrayIcon: true,

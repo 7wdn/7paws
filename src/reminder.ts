@@ -1,3 +1,6 @@
+import { currentLanguage } from "./i18n";
+import type { Language } from "./i18n";
+
 export class ReminderController {
   private timer: number | null = null;
 
@@ -36,19 +39,21 @@ export class ReminderController {
     const synth = window.speechSynthesis;
     if (!synth) return;
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = "zh-CN";
-    const voice = this.localVoice(synth);
+    const language = currentLanguage();
+    utterance.lang = language;
+    const voice = this.localVoice(synth, language);
     if (voice) utterance.voice = voice;
     synth.cancel();
     synth.speak(utterance);
   }
 
-  private localVoice(synth: SpeechSynthesis): SpeechSynthesisVoice | null {
+  private localVoice(synth: SpeechSynthesis, language: Language): SpeechSynthesisVoice | null {
     // Prefer installed local voices so reminder text never reaches an online TTS service.
     const voices = synth.getVoices().filter((voice) => voice.localService);
-    return voices.find((voice) => voice.lang.toLowerCase().startsWith("zh-cn"))
-      ?? voices.find((voice) => voice.lang.toLowerCase().startsWith("zh"))
-      ?? voices[0]
+    const exact = language.toLowerCase();
+    const family = exact.slice(0, 2);
+    return voices.find((voice) => voice.lang.toLowerCase().startsWith(exact))
+      ?? voices.find((voice) => voice.lang.toLowerCase().startsWith(family))
       ?? null;
   }
 }

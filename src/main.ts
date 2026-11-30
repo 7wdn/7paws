@@ -7,6 +7,7 @@ import { COATS } from "./pet/coats";
 import { ReminderController } from "./reminder.ts";
 import { defaultSettings } from "./defaults";
 import { CAPTURE_BACKGROUNDS } from "./captureBackgrounds";
+import { applyStaticI18n, resolveLanguage, setLanguage } from "./i18n";
 import type { AppSettings, CatInput, CustomCat } from "./types";
 
 const isTauri = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
@@ -30,6 +31,11 @@ function syncReminder() {
   if (key === lastReminderKey) return;
   lastReminderKey = key;
   reminder.configure(settings.reminderEnabled, settings.reminderText, settings.reminderIntervalMinutes);
+}
+
+function applyLanguageSetting(setting: string) {
+  setLanguage(resolveLanguage(setting));
+  applyStaticI18n();
 }
 
 function sceneSettings(): AppSettings {
@@ -127,6 +133,7 @@ async function boot() {
       customCats = [];
     }
   }
+  applyLanguageSetting(settings.language);
 
   if (isTauri) {
     win7Mode = await invoke<boolean>("is_win7_mode").catch(() => false);
@@ -189,6 +196,7 @@ async function boot() {
     }
     await listen<AppSettings>("cat-settings", (ev) => {
       settings = ev.payload;
+      applyLanguageSetting(settings.language);
       applyStreamBackdrop();
       scene.applySettings(sceneSettings(), customCats);
       syncReminder();

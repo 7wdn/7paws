@@ -53,7 +53,7 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["English", "SimpChinese"],
+        "languages": ["English", "SimpChinese", "TradChinese"],
         "template": "nsis/installer.nsi",
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico"

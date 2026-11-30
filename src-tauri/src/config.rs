@@ -41,6 +41,7 @@ pub struct AppSettings {
     pub idle_actions: bool,
     pub show_key_labels: bool,
     pub keyboard_layout: String,
+    pub language: String,
     pub capture_background: String,
     pub stream_green_screen: bool,
     pub show_tray_icon: bool,
@@ -71,6 +72,7 @@ impl Default for AppSettings {
             idle_actions: true,
             show_key_labels: true,
             keyboard_layout: "65".to_string(),
+            language: "auto".to_string(),
             capture_background: "green".to_string(),
             stream_green_screen: false,
             show_tray_icon: true,
@@ -108,6 +110,9 @@ impl AppSettings {
         }
         if !matches!(self.keyboard_layout.as_str(), "104" | "98") {
             self.keyboard_layout = "65".to_string();
+        }
+        if !matches!(self.language.as_str(), "en" | "zh-CN" | "zh-TW") {
+            self.language = "auto".to_string();
         }
         if !matches!(
             self.capture_background.as_str(),
@@ -174,6 +179,83 @@ pub fn load_settings() -> AppSettings {
         }
     }
     AppSettings::default()
+}
+
+pub fn ui_language(settings: &AppSettings) -> &'static str {
+    match settings.language.as_str() {
+        "en" => "en",
+        "zh-CN" => "zh-CN",
+        "zh-TW" => "zh-TW",
+        _ => system_ui_language(),
+    }
+}
+
+pub fn system_ui_language() -> &'static str {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+        let langid = unsafe { GetUserDefaultUILanguage() };
+        let primary = langid & 0x03ff;
+        if primary == 0x04 {
+            // Taiwan, Hong Kong and Macau locales read Traditional Chinese.
+            match (langid >> 10) & 0x3f {
+                0x01 | 0x03 | 0x05 => "zh-TW",
+                _ => "zh-CN",
+            }
+        } else {
+            "en"
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_system_language()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        "en"
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn language_from_tag(tag: &str) -> &'static str {
+    let value = tag.to_lowercase();
+    if value.starts_with("zh") {
+        if value.contains("hant")
+            || value.contains("-tw")
+            || value.contains("_tw")
+            || value.contains("-hk")
+            || value.contains("_hk")
+            || value.contains("-mo")
+            || value.contains("_mo")
+        {
+            return "zh-TW";
+        }
+        return "zh-CN";
+    }
+    "en"
+}
+
+#[cfg(target_os = "macos")]
+fn macos_system_language() -> &'static str {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(var) {
+            if !value.is_empty() {
+                return language_from_tag(&value);
+            }
+        }
+    }
+    // Finder-launched apps have no LANG; the preferred-language list lives in
+    // the global AppleLanguages preference.
+    if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(first) = text.split('"').nth(1) {
+            return language_from_tag(first);
+        }
+    }
+    "en"
 }
 
 pub fn save_settings(settings: &AppSettings) {

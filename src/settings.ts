@@ -5,6 +5,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { COATS } from "./pet/coats";
 import { defaultSettings } from "./defaults";
 import { CAPTURE_BACKGROUNDS } from "./captureBackgrounds";
+import { applyStaticI18n, currentLanguage, resolveLanguage, setLanguage, t } from "./i18n";
+import type { MessageKey } from "./i18n";
 import type { AppSettings, CatPattern, CatSpot, CustomCat } from "./types";
 
 const isTauri = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
@@ -18,8 +20,10 @@ const opacitySlider = document.getElementById("opacitySlider") as HTMLInputEleme
 const opacityValue = document.getElementById("opacityValue") as HTMLSpanElement;
 const sleepSelect = document.getElementById("sleepSelect") as HTMLButtonElement;
 const layoutSelect = document.getElementById("layoutSelect") as HTMLButtonElement;
+const languageSelect = document.getElementById("languageSelect") as HTMLButtonElement;
 const sleepLabel = sleepSelect.querySelector(".dropdown-label") as HTMLSpanElement;
 const layoutLabel = layoutSelect.querySelector(".dropdown-label") as HTMLSpanElement;
+const languageLabel = languageSelect.querySelector(".dropdown-label") as HTMLSpanElement;
 const captureBackgroundSelect = document.getElementById("captureBackgroundSelect") as HTMLButtonElement;
 const captureBackgroundLabel = captureBackgroundSelect.querySelector(".dropdown-label") as HTMLSpanElement;
 const captureBackgroundDot = document.getElementById("captureBackgroundDot") as HTMLSpanElement;
@@ -92,7 +96,7 @@ function setPhotoPickerOpen(open: boolean) {
 
 function disarmDelete() {
   deleteArmedAt = 0;
-  deleteCatBtn.textContent = "删除这只猫";
+  deleteCatBtn.textContent = t("menu.deleteCat");
 }
 
 interface Choice {
@@ -101,25 +105,39 @@ interface Choice {
   badge?: string;
 }
 
-const layoutChoices: Choice[] = [
-  { value: "65", label: "65% 紧凑" },
-  { value: "98", label: "98 键紧凑" },
-  { value: "104", label: "104 键全尺寸" },
-];
-const sleepChoices: Choice[] = [
-  { value: "1", label: "1 分钟" },
-  { value: "3", label: "3 分钟" },
-  { value: "5", label: "5 分钟" },
-  { value: "10", label: "10 分钟" },
-  { value: "30", label: "30 分钟" },
-  { value: "0", label: "不睡" },
-];
-const patternChoices: Choice[] = [
-  { value: "solid", label: "纯色" },
-  { value: "bicolor", label: "双色" },
-  { value: "tabby", label: "虎斑" },
-  { value: "calico", label: "三花" },
-];
+function layoutChoices(): Choice[] {
+  return [
+    { value: "65", label: t("layout.65") },
+    { value: "98", label: t("layout.98") },
+    { value: "104", label: t("layout.104") },
+  ];
+}
+function sleepChoices(): Choice[] {
+  return [
+    { value: "1", label: t("sleep.minutes", { count: 1 }) },
+    { value: "3", label: t("sleep.minutes", { count: 3 }) },
+    { value: "5", label: t("sleep.minutes", { count: 5 }) },
+    { value: "10", label: t("sleep.minutes", { count: 10 }) },
+    { value: "30", label: t("sleep.minutes", { count: 30 }) },
+    { value: "0", label: t("sleep.never") },
+  ];
+}
+function patternChoices(): Choice[] {
+  return [
+    { value: "solid", label: t("pattern.solid") },
+    { value: "bicolor", label: t("pattern.bicolor") },
+    { value: "tabby", label: t("pattern.tabby") },
+    { value: "calico", label: t("pattern.calico") },
+  ];
+}
+function languageChoices(): Choice[] {
+  return [
+    { value: "auto", label: t("language.auto") },
+    { value: "en", label: "English" },
+    { value: "zh-CN", label: "简体中文" },
+    { value: "zh-TW", label: "繁體中文" },
+  ];
+}
 
 type McpClientId =
   | "qoder"
@@ -233,7 +251,19 @@ function mcpSnippet(id: McpClientId): string {
 function syncMcpClient() {
   const info = mcpClientInfo(mcpClient);
   mcpClientLabel.textContent = info.name;
-  mcpLocation.textContent = `写进 ${info.location}`;
+  mcpLocation.textContent = t("menu.mcpLocation", { path: info.location });
+}
+
+function applyLanguageSetting(setting: string) {
+  setLanguage(resolveLanguage(setting));
+  applyStaticI18n();
+  document.title = t("app.settingsTitle");
+  colorHex.setAttribute("aria-label", t("menu.colorValue"));
+  mcpCopyBtn.textContent = t("menu.copy");
+  photoBtn.textContent = t("menu.pickFromPhoto");
+  shortcutHint.textContent = t("menu.shortcutHint");
+  gameHint.textContent = t("menu.gameHint");
+  closeUpdatePopup();
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -260,9 +290,9 @@ async function copyToClipboard(text: string): Promise<boolean> {
 
 async function copyMcpSnippet() {
   const ok = await copyToClipboard(mcpSnippet(mcpClient));
-  mcpCopyBtn.textContent = ok ? "已复制" : "复制失败";
+  mcpCopyBtn.textContent = ok ? t("menu.copied") : t("menu.copyFailed");
   window.setTimeout(() => {
-    mcpCopyBtn.textContent = "复制";
+    mcpCopyBtn.textContent = t("menu.copy");
   }, 1600);
 }
 
@@ -284,6 +314,7 @@ function closeUpdatePopup() {
 function showUpdatePopup(message: string, hasUpdate: boolean) {
   closeUpdatePopup();
   updateText.textContent = message;
+  updateGoBtn.textContent = t("update.goToRelease");
   updateGoBtn.hidden = !hasUpdate;
   const menuRect = menuEl.getBoundingClientRect();
   const margin = 8;
@@ -349,12 +380,12 @@ async function fetchLatestVersion(signal: AbortSignal): Promise<string | null> {
 
 function updateErrorMessage(error: unknown): string {
   if (error instanceof DOMException && error.name === "AbortError") {
-    return "检查超时，请检查网络后重试";
+    return t("update.timeout");
   }
   if (error instanceof TypeError) {
-    return "网络连接失败，请检查网络或代理后重试";
+    return t("update.network");
   }
-  return "检查失败，请稍后再试";
+  return t("update.failed");
 }
 
 async function checkForUpdates() {
@@ -366,15 +397,15 @@ async function checkForUpdates() {
   try {
     const latest = await fetchLatestVersion(controller.signal);
     if (!latest) {
-      showUpdatePopup("检查失败，版本服务暂时不可用", false);
+      showUpdatePopup(t("update.serviceUnavailable"), false);
       return;
     }
     const current = appVersion === "dev" ? "0.0.0" : appVersion;
-    const currentLabel = appVersion === "dev" ? "开发预览" : `v${appVersion}`;
+    const currentLabel = appVersion === "dev" ? t("update.devPreview") : `v${appVersion}`;
     if (isNewerVersion(latest, current)) {
-      showUpdatePopup(`发现新版本 ${latest}（当前 ${currentLabel}）`, true);
+      showUpdatePopup(t("update.newVersion", { latest, current: currentLabel }), true);
     } else {
-      showUpdatePopup(`已是最新版本（${currentLabel}）`, false);
+      showUpdatePopup(t("update.upToDate", { current: currentLabel }), false);
     }
   } catch (error) {
     showUpdatePopup(updateErrorMessage(error), false);
@@ -463,10 +494,11 @@ const COLOR_SWATCHES = [
 
 const colorPopup = document.createElement("div");
 colorPopup.className = "color-popup hidden";
-colorPopup.innerHTML = `<div class="color-grid"></div><input class="color-hex" type="text" maxlength="7" spellcheck="false" aria-label="颜色值" />`;
+colorPopup.innerHTML = `<div class="color-grid"></div><input class="color-hex" type="text" maxlength="7" spellcheck="false" />`;
 document.body.appendChild(colorPopup);
 const colorGrid = colorPopup.querySelector<HTMLDivElement>(".color-grid")!;
 const colorHex = colorPopup.querySelector<HTMLInputElement>(".color-hex")!;
+colorHex.setAttribute("aria-label", t("menu.colorValue"));
 
 let colorSlot: ColorSlot | null = null;
 
@@ -681,9 +713,9 @@ function buildCoatButtons() {
     sw.style.background = swatch;
     const label = document.createElement("span");
     label.className = "coat-name";
-    label.textContent = coat.name;
+    label.textContent = t(`coat.${coat.id}` as MessageKey);
     btn.append(sw, label);
-    btn.title = coat.name;
+    btn.title = label.textContent;
     btn.addEventListener("click", () => {
       if (settings.coat === coat.id) return;
       void saveSettings({ coat: coat.id });
@@ -712,14 +744,14 @@ function buildCoatButtons() {
   const add = document.createElement("button");
   add.type = "button";
   add.className = "coat-btn coat-add";
-  add.textContent = "＋ 新建";
+  add.textContent = t("menu.addCat");
   add.addEventListener("click", () => void createCat());
   coatsEl.appendChild(add);
   menuButtonSelected(settings.coat);
 }
 
 function syncCoatGrid() {
-  const key = JSON.stringify(customCats.map((c) => [c.id, c.name, c.fur, c.patch, c.accent, c.pattern]));
+  const key = `${currentLanguage()}|${JSON.stringify(customCats.map((c) => [c.id, c.name, c.fur, c.patch, c.accent, c.pattern]))}`;
   if (key === coatGridKey) return;
   coatGridKey = key;
   buildCoatButtons();
@@ -731,13 +763,15 @@ function syncControls() {
   scaleValue.textContent = `${Math.round(settings.scale * 100)}%`;
   opacitySlider.value = String(Math.round(settings.opacity * 100));
   opacityValue.textContent = `${Math.round(settings.opacity * 100)}%`;
-  sleepLabel.textContent = sleepChoices.find((c) => c.value === String(settings.sleepMinutes))?.label
-    ?? `${settings.sleepMinutes} 分钟`;
-  layoutLabel.textContent = layoutChoices.find((c) => c.value === settings.keyboardLayout)?.label
+  sleepLabel.textContent = sleepChoices().find((c) => c.value === String(settings.sleepMinutes))?.label
+    ?? t("sleep.minutes", { count: settings.sleepMinutes });
+  layoutLabel.textContent = layoutChoices().find((c) => c.value === settings.keyboardLayout)?.label
     ?? settings.keyboardLayout;
+  languageLabel.textContent = languageChoices().find((c) => c.value === settings.language)?.label
+    ?? t("language.auto");
   const background = CAPTURE_BACKGROUNDS.find((c) => c.value === settings.captureBackground)
     ?? CAPTURE_BACKGROUNDS[0];
-  captureBackgroundLabel.textContent = background.label;
+  captureBackgroundLabel.textContent = t(`background.${background.value}` as MessageKey);
   captureBackgroundDot.style.background = background.color;
   streamGreenScreenInput.checked = settings.streamGreenScreen;
   leftMouseInput.checked = settings.leftMouse;
@@ -761,6 +795,7 @@ function syncControls() {
   syncMcpClient();
   syncCoatGrid();
   menuButtonSelected(settings.coat);
+  appVersionEl.textContent = appVersion === "dev" ? t("update.devPreviewTitle") : `7paws v${appVersion}`;
   const cat = activeCat();
   if (cat) {
     if (document.activeElement !== catNameInput) catNameInput.value = cat.name;
@@ -768,8 +803,10 @@ function syncControls() {
       const dot = btn.querySelector<HTMLElement>(".color-dot");
       if (dot) dot.style.background = cat[btn.dataset.slot as ColorSlot];
     }
-    patternLabel.textContent = patternChoices.find((c) => c.value === cat.pattern)?.label ?? "双色";
-    spotsStatus.textContent = cat.spots.length ? `斑纹 ${cat.spots.length} 处` : "暂无斑纹";
+    patternLabel.textContent = patternChoices().find((c) => c.value === cat.pattern)?.label ?? t("pattern.bicolor");
+    spotsStatus.textContent = cat.spots.length
+      ? t("menu.spotsCount", { count: cat.spots.length })
+      : t("menu.noSpots");
     spotsClearBtn.hidden = cat.spots.length === 0;
   }
   customCoatEl.hidden = !cat;
@@ -784,7 +821,9 @@ function updateMenuScroll() {
 
 async function saveSettings(patch: Partial<AppSettings>) {
   const next = { ...settings, ...patch };
+  const languageChanged = next.language !== settings.language;
   settings = next;
+  if (languageChanged) applyLanguageSetting(settings.language);
   syncControls();
   if (!isTauri) return;
   try {
@@ -819,7 +858,7 @@ async function saveActiveCat(patch: Partial<CustomCat>) {
 async function createCat() {
   const cat: CustomCat = {
     id: isTauri ? "" : `my-cat-${Date.now().toString(36)}`,
-    name: "我的猫",
+    name: t("cat.defaultName"),
     fur: "#e9973f",
     patch: "#fbe8c9",
     accent: "#c26a1f",
@@ -872,7 +911,7 @@ function catFromCode(raw: string): CustomCat | null {
       : "bicolor";
     return {
       id: "",
-      name: str(parsed.name, "导入的猫").slice(0, 16),
+      name: str(parsed.name, t("cat.importedName")).slice(0, 16),
       fur: str(parsed.fur, "#151515"),
       patch: str(parsed.patch, "#f8f6ef"),
       accent: str(parsed.accent, "#e9973f"),
@@ -889,9 +928,9 @@ function catFromCode(raw: string): CustomCat | null {
 async function importCoatCode() {
   const cat = catFromCode(coatCodeInput.value);
   if (!cat) {
-    coatCodeImport.textContent = "格式不对";
+    coatCodeImport.textContent = t("menu.codeInvalid");
     window.setTimeout(() => {
-      coatCodeImport.textContent = "导入毛色码";
+      coatCodeImport.textContent = t("menu.importCode");
     }, 1800);
     return;
   }
@@ -936,7 +975,7 @@ async function refresh() {
       appVersion = "dev";
     }
   }
-  appVersionEl.textContent = appVersion === "dev" ? "7paws 开发预览" : `7paws v${appVersion}`;
+  applyLanguageSetting(settings.language);
   syncControls();
 }
 
@@ -962,16 +1001,25 @@ function bindControls() {
   sleepSelect.addEventListener("click", () => {
     openDropdown(
       sleepSelect,
-      sleepChoices,
+      sleepChoices(),
       () => String(settings.sleepMinutes),
       (value) => void saveSettings({ sleepMinutes: Number(value) }),
+    );
+  });
+
+  languageSelect.addEventListener("click", () => {
+    openDropdown(
+      languageSelect,
+      languageChoices(),
+      () => settings.language,
+      (value) => void saveSettings({ language: value as AppSettings["language"] }),
     );
   });
 
   layoutSelect.addEventListener("click", () => {
     openDropdown(
       layoutSelect,
-      layoutChoices,
+      layoutChoices(),
       () => settings.keyboardLayout,
       (value) => void saveSettings({ keyboardLayout: value === "104" ? "104" : value === "98" ? "98" : "65" }),
     );
@@ -980,7 +1028,10 @@ function bindControls() {
   captureBackgroundSelect.addEventListener("click", () => {
     openDropdown(
       captureBackgroundSelect,
-      CAPTURE_BACKGROUNDS,
+      CAPTURE_BACKGROUNDS.map((background) => ({
+        value: background.value,
+        label: t(`background.${background.value}` as MessageKey),
+      })),
       () => settings.captureBackground,
       (value) => {
         const background = CAPTURE_BACKGROUNDS.find((c) => c.value === value);
@@ -1074,7 +1125,7 @@ function bindControls() {
       MCP_CLIENTS.map((client) => ({
         value: client.id,
         label: client.name,
-        badge: client.id === "qoder" ? "荐" : undefined,
+        badge: client.id === "qoder" ? t("mcp.recommended") : undefined,
       })),
       () => mcpClient,
       (value) => {
@@ -1091,11 +1142,11 @@ function bindControls() {
   createShortcutBtn.addEventListener("click", async () => {
     createShortcutBtn.disabled = true;
     shortcutHint.className = "menu-hint mcp-hint";
-    shortcutHint.textContent = "正在创建…";
+    shortcutHint.textContent = t("menu.creatingShortcut");
     try {
-      const message = await invoke<string>("create_desktop_shortcut");
+      await invoke<string>("create_desktop_shortcut");
       shortcutHint.className = "menu-hint mcp-hint success";
-      shortcutHint.textContent = message;
+      shortcutHint.textContent = t("menu.shortcutCreated");
     } catch (error) {
       shortcutHint.className = "menu-hint mcp-hint error";
       shortcutHint.textContent = String(error);
@@ -1108,11 +1159,11 @@ function bindControls() {
   restartAdminBtn.addEventListener("click", async () => {
     restartAdminBtn.disabled = true;
     gameHint.className = "menu-hint mcp-hint";
-    gameHint.textContent = "正在等待权限确认…";
+    gameHint.textContent = t("menu.awaitingElevation");
     try {
-      const message = await invoke<string>("restart_as_admin");
+      await invoke<string>("restart_as_admin");
       gameHint.className = "menu-hint mcp-hint success";
-      gameHint.textContent = message;
+      gameHint.textContent = t("menu.elevationStarted");
     } catch (error) {
       gameHint.className = "menu-hint mcp-hint error";
       gameHint.textContent = String(error);
@@ -1142,7 +1193,7 @@ function bindControls() {
     if (!cat) return;
     openDropdown(
       patternSelect,
-      patternChoices,
+      patternChoices(),
       () => cat.pattern,
       (value) => saveActiveCat({ pattern: value as CatPattern }),
     );
@@ -1171,7 +1222,7 @@ function bindControls() {
       return;
     }
     deleteArmedAt = Date.now();
-    deleteCatBtn.textContent = "再点一次确认删除";
+    deleteCatBtn.textContent = t("menu.confirmDelete");
     window.setTimeout(() => {
       if (deleteArmedAt && Date.now() - deleteArmedAt >= 3000) disarmDelete();
     }, 3050);
@@ -1201,17 +1252,17 @@ function bindControls() {
     photoInput.value = "";
     if (!file) return;
     photoBtn.disabled = true;
-    photoBtn.textContent = "正在取色…";
+    photoBtn.textContent = t("menu.extractingColors");
     try {
       const colors = await extractColorsFromPhoto(file);
       await saveActiveCat(colors);
-      photoBtn.textContent = "已取色，可继续微调";
+      photoBtn.textContent = t("menu.colorsApplied");
     } catch {
-      photoBtn.textContent = "这张照片读不出来，换一张试试";
+      photoBtn.textContent = t("menu.photoFailed");
     } finally {
       photoBtn.disabled = false;
       window.setTimeout(() => {
-        photoBtn.textContent = "从照片取色";
+        photoBtn.textContent = t("menu.pickFromPhoto");
       }, 2400);
     }
   });
@@ -1239,6 +1290,7 @@ function bindControls() {
 }
 
 async function boot() {
+  applyLanguageSetting(settings.language);
   let portable = false;
   if (isTauri && isWindows) {
     portable = await invoke<boolean>("is_portable_install").catch(() => false);
@@ -1250,13 +1302,14 @@ async function boot() {
   }
   shortcutSection.hidden = !(isTauri && isWindows && portable);
   gameSection.hidden = !(isTauri && isWindows);
-  buildCoatButtons();
   bindControls();
   await refresh();
 
   if (isTauri) {
     await listen<AppSettings>("cat-settings", (ev) => {
+      const languageChanged = ev.payload.language !== settings.language;
       settings = ev.payload;
+      if (languageChanged) applyLanguageSetting(settings.language);
       syncControls();
     });
     await listen<CustomCat[]>("cat-cats", (ev) => {
