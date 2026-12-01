@@ -46,6 +46,7 @@ pub struct SceneRenderer {
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     readback: wgpu::Buffer,
+    hit_regions: Vec<[f32; 4]>,
     width: u32,
     height: u32,
     padded_row_bytes: u32,
@@ -68,6 +69,7 @@ impl SceneRenderer {
                 .map_err(|err| format!("no wgpu device: {err}"))?;
 
         let scene = Scene::build();
+        let hit_regions = scene.hit_regions(scene::view_proj(width, height));
         println!(
             "[7paws] scene: {} vertices, {} + {} triangles",
             scene.positions.len(),
@@ -268,10 +270,16 @@ impl SceneRenderer {
             color_view,
             depth_view,
             readback,
+            hit_regions,
             width,
             height,
             padded_row_bytes,
         })
+    }
+
+    /// Window-normalized hit rectangles, head first.
+    pub fn hit_regions(&self) -> &[[f32; 4]] {
+        &self.hit_regions
     }
 
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.

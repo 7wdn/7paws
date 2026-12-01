@@ -35,12 +35,28 @@ fn run_spike(args: &[String]) {
     let running = Arc::new(AtomicBool::new(true));
     let render_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
 
+    // Position persistence only touches an explicitly chosen file: a preview
+    // must never rewrite the installed app's settings.
+    let settings_path = parse_value(args, "--settings").map(std::path::PathBuf::from);
+    let start_position = settings_path
+        .as_deref()
+        .and_then(sevenpaws_config::load_window_position)
+        .map(|p| (p.x, p.y));
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    sevenpaws_platform::set_event_sink(event_sender);
+    std::thread::spawn(move || {
+        for event in event_receiver {
+            println!("[7paws] event: {event:?}");
+        }
+    });
+
     {
         let render_running = Arc::clone(&running);
         let handle_slot = Arc::clone(&render_handle);
 
         sevenpaws_ui::run(move |_cx| {
-            let window = match sevenpaws_platform::create_overlay(396, 288) {
+            let window = match sevenpaws_platform::create_overlay(396, 288, start_position) {
                 Ok(window) => window,
                 Err(err) => {
                     eprintln!("[7paws] failed to create overlay window: {err}");
@@ -54,6 +70,11 @@ fn run_spike(args: &[String]) {
 
             if seconds > 0 {
                 sevenpaws_platform::close_after(window, seconds);
+            }
+            sevenpaws_platform::start_topmost_guard(window);
+
+            if let Some(path) = settings_path.clone() {
+                start_position_watcher(window, path, Arc::clone(&render_running));
             }
 
             let handle = std::thread::spawn(move || {
@@ -70,6 +91,41 @@ fn run_spike(args: &[String]) {
         eprintln!("[7paws] render thread panicked");
     }
     println!("[7paws] spike finished");
+}
+
+/// Writes the window position back every 700 ms while visible, mirroring the
+/// Tauri line's observer semantics.
+#[cfg(windows)]
+fn start_position_watcher(
+    window: sevenpaws_platform::OverlayWindow,
+    path: std::path::PathBuf,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    std::thread::spawn(move || {
+        let mut last: Option<(i32, i32)> = None;
+        while running.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(700));
+            if !sevenpaws_platform::is_visible(window) {
+                continue;
+            }
+            let Some((x, y)) = sevenpaws_platform::window_position(window) else {
+                continue;
+            };
+            if last == Some((x, y)) {
+                continue;
+            }
+            last = Some((x, y));
+            if let Err(err) = sevenpaws_config::save_window_position(
+                &path,
+                sevenpaws_config::WindowPosition { x, y },
+            ) {
+                eprintln!("[7paws] failed to save window position: {err}");
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -92,6 +148,15 @@ fn render_loop(window: sevenpaws_platform::OverlayWindow, running: &std::sync::a
             return;
         }
     };
+    sevenpaws_platform::set_hit_regions(renderer.hit_regions());
+    println!(
+        "[7paws] hit regions: {:?}",
+        renderer
+            .hit_regions()
+            .iter()
+            .map(|r| format!("[{:.3},{:.3},{:.3},{:.3}]", r[0], r[1], r[2], r[3]))
+            .collect::<Vec<_>>()
+    );
 
     let frame_budget = Duration::from_millis(16);
     let mut next_frame = Instant::now();

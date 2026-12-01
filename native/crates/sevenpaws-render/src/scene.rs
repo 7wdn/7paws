@@ -50,6 +50,15 @@ const fn hex(rgb: u32) -> [f32; 3] {
     ]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    Head,
+    Body,
+    Tail,
+    Keyboard,
+    Mouse,
+}
+
 #[derive(Debug, Default)]
 pub struct Scene {
     pub positions: Vec<[f32; 3]>,
@@ -57,16 +66,77 @@ pub struct Scene {
     pub indices: Vec<u32>,
     /// Indices for back-side shells, drawn with front faces culled.
     pub back_indices: Vec<u32>,
+    /// World-space AABB per interactive part, in `Part` order.
+    pub parts: Vec<(Part, [f32; 6])>,
 }
 
 impl Scene {
     pub fn build() -> Self {
         let mut scene = Scene::default();
-        build_keyboard(&mut scene);
-        build_mouse(&mut scene);
-        build_cat(&mut scene);
+        with_part(&mut scene, Part::Body, |scene| {
+            build_body(scene);
+            build_forelimbs(scene);
+        });
+        with_part(&mut scene, Part::Head, build_head);
+        with_part(&mut scene, Part::Tail, build_tail);
+        with_part(&mut scene, Part::Keyboard, build_keyboard);
+        with_part(&mut scene, Part::Mouse, build_mouse);
+        scene.parts.sort_by_key(|(part, _)| *part);
         scene
     }
+
+    /// Window-normalized hit rectangles `[x, y, w, h]`, projected from the
+    /// part AABBs, in `Part` order (head first) with the same padding as the
+    /// reference scene.
+    pub fn hit_regions(&self, view_proj: Mat4) -> Vec<[f32; 4]> {
+        const PAD: f32 = 0.012;
+        self.parts
+            .iter()
+            .map(|(_, bounds)| {
+                let [min_x, min_y, min_z, max_x, max_y, max_z] = *bounds;
+                let (mut x0, mut y0, mut x1, mut y1) = (
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                );
+                for x in [min_x, max_x] {
+                    for y in [min_y, max_y] {
+                        for z in [min_z, max_z] {
+                            let p = view_proj * Vec3::new(x, y, z).extend(1.0);
+                            let px = (p.x / p.w + 1.0) / 2.0;
+                            let py = (1.0 - p.y / p.w) / 2.0;
+                            x0 = x0.min(px);
+                            x1 = x1.max(px);
+                            y0 = y0.min(py);
+                            y1 = y1.max(py);
+                        }
+                    }
+                }
+                let x0 = (x0 - PAD).clamp(0.0, 1.0);
+                let y0 = (y0 - PAD).clamp(0.0, 1.0);
+                let x1 = (x1 + PAD).clamp(0.0, 1.0);
+                let y1 = (y1 + PAD).clamp(0.0, 1.0);
+                [x0, y0, x1 - x0, y1 - y0]
+            })
+            .collect()
+    }
+}
+
+/// Builds one interactive part and records its world AABB.
+fn with_part(scene: &mut Scene, part: Part, build: impl FnOnce(&mut Scene)) {
+    let start = scene.positions.len();
+    build(scene);
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for position in &scene.positions[start..] {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(position[axis]);
+            max[axis] = max[axis].max(position[axis]);
+        }
+    }
+    scene
+        .parts
+        .push((part, [min[0], min[1], min[2], max[0], max[1], max[2]]));
 }
 
 fn push(scene: &mut Scene, mesh: &Mesh, transform: Mat4, color: [f32; 3]) {
@@ -187,7 +257,7 @@ fn build_mouse(scene: &mut Scene) {
     );
 }
 
-fn build_cat(scene: &mut Scene) {
+fn build_body(scene: &mut Scene) {
     let cat = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08));
 
     // Body: one lofted surface, an ellipse per height, under the torso scale.
@@ -235,6 +305,11 @@ fn build_cat(scene: &mut Scene) {
         let foot = foot_at * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31));
         push(scene, &ball, foot, PATCH);
     }
+}
+
+fn build_head(scene: &mut Scene) {
+    let cat = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08));
+    let ball = geometry::uv_sphere(40, 28);
 
     // Head: the ellipsoid under the head scale (size x width/height).
     let head_at = cat
@@ -276,19 +351,17 @@ fn build_cat(scene: &mut Scene) {
             ));
         push(scene, &ear, ear_at, FUR);
     }
-
-    build_forelimbs(scene, &ball);
-    build_tail(scene);
 }
 
 /// Forelimbs at the rest pose: a tapered tube from the shoulder to the paw,
 /// a fur ball closing the shoulder, and the white paw in a dark rim. These are
 /// scene-level (not under the cat matrix), as in the reference.
-fn build_forelimbs(scene: &mut Scene, ball: &Mesh) {
+fn build_forelimbs(scene: &mut Scene) {
     let segments = 48;
     let sides = 14;
     let cap = 5;
     let ref_axis = [1.0, 0.0, 0.0];
+    let ball = geometry::uv_sphere(40, 28);
 
     for side in [-1.0f32, 1.0] {
         let s = side as f64;
@@ -336,17 +409,17 @@ fn build_forelimbs(scene: &mut Scene, ball: &Mesh) {
             shoulder[1] as f32,
             shoulder[2] as f32,
         )) * Mat4::from_scale(Vec3::splat((leg_radius(0.0) * 1.02) as f32));
-        push(scene, ball, root, FUR);
+        push(scene, &ball, root, FUR);
 
         let paw = Mat4::from_translation(Vec3::new(rest[0] as f32, rest[1] as f32, rest[2] as f32))
             * Mat4::from_scale(Vec3::splat(FOOT_SIZE as f32));
         let paw_rim = paw
             * Mat4::from_translation(Vec3::new(0.0, -0.012, 0.022))
             * Mat4::from_scale(Vec3::new(0.216, 0.118, 0.325));
-        push_back(scene, ball, paw_rim, LINE);
+        push_back(scene, &ball, paw_rim, LINE);
         push(
             scene,
-            ball,
+            &ball,
             paw * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31)),
             PATCH,
         );
@@ -511,4 +584,48 @@ pub fn view_proj(width: u32, height: u32) -> Mat4 {
             Vec3::new(0.0, 1.35, 0.45),
             Vec3::Y,
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_regions_cover_five_parts_in_order() {
+        let scene = Scene::build();
+        let regions = scene.hit_regions(view_proj(660, 480));
+        assert_eq!(regions.len(), 5, "head, body, tail, keyboard, mouse");
+        assert_eq!(
+            scene
+                .parts
+                .iter()
+                .map(|(part, _)| *part)
+                .collect::<Vec<_>>(),
+            vec![
+                Part::Head,
+                Part::Body,
+                Part::Tail,
+                Part::Keyboard,
+                Part::Mouse
+            ]
+        );
+        for rect in &regions {
+            assert!(rect[2] > 0.0 && rect[3] > 0.0, "degenerate {rect:?}");
+            assert!(rect[0] >= 0.0 && rect[1] >= 0.0, "negative origin {rect:?}");
+            assert!(rect[0] + rect[2] <= 1.0 + 1e-5, "overflow x {rect:?}");
+            assert!(rect[1] + rect[3] <= 1.0 + 1e-5, "overflow y {rect:?}");
+        }
+    }
+
+    #[test]
+    fn keyboard_sits_below_the_head() {
+        let scene = Scene::build();
+        let regions = scene.hit_regions(view_proj(660, 480));
+        let head = regions[0];
+        let keyboard = regions[3];
+        assert!(
+            keyboard[1] > head[1] + head[3] * 0.5,
+            "keyboard {keyboard:?} should sit below the head {head:?}"
+        );
+    }
 }

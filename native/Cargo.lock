@@ -5658,6 +5658,7 @@ dependencies = [
 name = "sevenpaws-app"
 version = "0.1.0"
 dependencies = [
+ "sevenpaws-config",
  "sevenpaws-platform",
  "sevenpaws-render",
  "sevenpaws-ui",
@@ -5670,6 +5671,9 @@ version = "0.1.0"
 [[package]]
 name = "sevenpaws-config"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "sevenpaws-core"
