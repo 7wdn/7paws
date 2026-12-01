@@ -51,4 +51,6 @@ pub struct Anim {
     pub nod: f32,
     /// Head roll.
     pub tilt: f32,
+    /// Vertical head offset: breath bob and the lowered dozing head.
+    pub head_drop: f32,
 }

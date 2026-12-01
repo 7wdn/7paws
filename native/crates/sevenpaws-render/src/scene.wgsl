@@ -2,7 +2,7 @@ struct Uniforms {
     view_proj: mat4x4<f32>,
     /// x: sideways shear, y: forward shear, z: breath, w: unused
     body: vec4<f32>,
-    /// x: head turn, y: head nod, z: head tilt, w: unused
+    /// x: head turn, y: head nod, z: head tilt, w: head drop (breath / sleep)
     head: vec4<f32>,
     /// head rotation pivot (world)
     pivot: vec4<f32>,
@@ -37,22 +37,22 @@ fn vs_main(in: VertexIn) -> VertexOut {
         );
     }
 
-    // The head travels with the sheared body but keeps its own shape: it turns
-    // on the neck and nods; the shear is undone before the head rotation.
+    // The head rides the sheared body (so the neck stays attached) but is
+    // rotated rigidly about its own centre: tilt, then turn, then nod — the
+    // same composition as the reference's Euler XYZ.
     if (in.group == 4u) {
-        let lift = vec3<f32>(sx * u.pivot.y, 0.0, fwd * u.pivot.y);
-        var q = p + lift - u.pivot.xyz;
-        q.y = q.y * (1.0 + 0.012 * breath);
+        let center = u.pivot.xyz + vec3<f32>(sx * u.pivot.y, u.head.w, fwd * (u.pivot.y - 0.5));
+        var q = p - center;
+        let cz = cos(u.head.z);
+        let sz = sin(u.head.z);
+        q = vec3<f32>(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z);
         let cy = cos(u.head.x);
         let sy = sin(u.head.x);
         q = vec3<f32>(q.x * cy + q.z * sy, q.y, -q.x * sy + q.z * cy);
         let cx = cos(u.head.y);
         let sxr = sin(u.head.y);
         q = vec3<f32>(q.x, q.y * cx - q.z * sxr, q.y * sxr + q.z * cx);
-        let cz = cos(u.head.z);
-        let sz = sin(u.head.z);
-        q = vec3<f32>(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z);
-        p = q + u.pivot.xyz;
+        p = q + center;
     }
 
     var out: VertexOut;

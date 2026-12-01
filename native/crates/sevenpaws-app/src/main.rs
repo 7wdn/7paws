@@ -571,6 +571,7 @@ struct Pose {
     act: Option<&'static str>,
     act_until: std::time::Instant,
     next_act: std::time::Instant,
+    nod_max: f32,
     tail_sway: f32,
     ear_flick: f32,
     ear_relax: f32,
@@ -626,6 +627,7 @@ impl Pose {
             act: None,
             act_until: std::time::Instant::now(),
             next_act: std::time::Instant::now() + std::time::Duration::from_millis(7000),
+            nod_max: 0.5,
             tail_sway: 0.0,
             ear_flick: 0.0,
             ear_relax: 0.0,
@@ -955,7 +957,9 @@ impl Pose {
             0.0
         };
         let nod_target = if asleep {
-            0.5
+            // The reference caps pitch at 0.5 rad (the dozing head); anything
+            // steeper folds the muzzle into the skull.
+            self.nod_max
         } else if looking {
             0.3
         } else if follow {
@@ -1003,6 +1007,8 @@ impl Pose {
         anim.turn = self.turn;
         anim.nod = self.nod;
         anim.tilt = self.tilt;
+        // Head height: a small breath bob, and the head sinks while dozing.
+        anim.head_drop = 0.018 * anim.breath.sin() - if self.asleep { 0.14 } else { 0.0 };
 
         // Breathing: faster while typing.
         let rate = if self.asleep { 0.9 } else { 1.7 };
@@ -1117,6 +1123,7 @@ fn run_shot(path: String) {
         nod: parse_float("--nod").unwrap_or(0.0),
         tilt: parse_float("--tilt").unwrap_or(0.0),
         breath: parse_float("--breath").unwrap_or(0.0),
+        head_drop: parse_float("--head-drop").unwrap_or(0.0),
     };
     let face = sevenpaws_render::scene_render::FacePose {
         lid: parse_float("--lid").unwrap_or(0.0),

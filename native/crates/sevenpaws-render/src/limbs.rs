@@ -173,7 +173,10 @@ mod tests {
     fn shoulder_rides_the_shear() {
         let at_rest = shoulder_of(-1.0, 0.0, 0.0, 0.0);
         let sheared = shoulder_of(-1.0, 0.1, 0.2, 0.0);
-        assert!((sheared[0] - at_rest[0]).abs() > 0.01, "sideways shear moves x");
+        assert!(
+            (sheared[0] - at_rest[0]).abs() > 0.01,
+            "sideways shear moves x"
+        );
         assert!(sheared[2] > at_rest[2], "forward shear moves z");
         assert!(sheared[1] < at_rest[1], "forward shear squats the shoulder");
     }

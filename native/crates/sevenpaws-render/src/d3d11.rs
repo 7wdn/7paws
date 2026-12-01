@@ -22,7 +22,7 @@ const SHADER: &str = r#"
 cbuffer Uniforms : register(b0) {
     float4x4 view_proj;
     float4 body;   // x: sideways shear, y: forward shear, z: breath
-    float4 head;   // x: turn, y: nod, z: tilt
+    float4 head;   // x: turn, y: nod, z: tilt, w: head drop
     float4 pivot;  // head rotation pivot (world)
 };
 
@@ -45,21 +45,21 @@ VSOut vs_main(VSIn input) {
                    p.y * (1.0 - body.y * body.y * 0.35) * (1.0 + 0.012 * body.z),
                    p.z + body.y * p.y * (1.0 + 0.02 * body.z));
     }
-    // Head: rides the sheared body but keeps its shape, then turns and nods.
+    // Head: rides the sheared body but rotates rigidly about its own centre,
+    // tilt then turn then nod (the reference's Euler XYZ order).
     if (input.group == 4u) {
-        float3 lift = float3(body.x * pivot.y, 0.0, body.y * pivot.y);
-        float3 q = p + lift - pivot.xyz;
-        q.y *= (1.0 + 0.012 * body.z);
+        float3 center = pivot.xyz + float3(body.x * pivot.y, head.w, body.y * (pivot.y - 0.5));
+        float3 q = p - center;
+        float cz = cos(head.z);
+        float sz = sin(head.z);
+        q = float3(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z);
         float cy = cos(head.x);
         float sy = sin(head.x);
         q = float3(q.x * cy + q.z * sy, q.y, -q.x * sy + q.z * cy);
         float cx = cos(head.y);
         float sxr = sin(head.y);
         q = float3(q.x, q.y * cx - q.z * sxr, q.y * sxr + q.z * cx);
-        float cz = cos(head.z);
-        float sz = sin(head.z);
-        q = float3(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z);
-        p = q + pivot.xyz;
+        p = q + center;
     }
     VSOut output;
     output.clip = mul(view_proj, float4(p, 1.0));
@@ -94,7 +94,7 @@ impl Uniforms {
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
             body: [anim.shear_x, anim.fwd, anim.breath, 0.0],
-            head: [anim.turn, anim.nod, anim.tilt, 0.0],
+            head: [anim.turn, anim.nod, anim.tilt, anim.head_drop],
             pivot: [
                 scene::HEAD_PIVOT[0],
                 scene::HEAD_PIVOT[1],
