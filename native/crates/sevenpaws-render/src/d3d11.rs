@@ -9,12 +9,13 @@
 use bytemuck::{Pod, Zeroable};
 
 use super::Anim;
-use crate::face::{self, FacePose};
-use crate::keys::{self, KeyPose};
-use crate::limbs::{self, PawPose};
+use crate::face;
+use crate::keys;
+use crate::limbs;
+use crate::mouse;
 use crate::readback;
 use crate::scene::{self, Scene};
-use crate::tail::{self, TailPose};
+use crate::tail;
 
 const SHADER: &str = r#"
 cbuffer Uniforms : register(b0) {
@@ -484,21 +485,13 @@ impl SceneRenderer {
     /// Draws one frame. `rebuild_meshes` is false while only the uniforms move
     /// (breathing, head turn): the previous dynamic vertices are reused, which
     /// is what keeps an idle cat at a few tenths of a percent CPU.
-    pub fn render(
-        &mut self,
-        anim: Anim,
-        face_pose: &FacePose,
-        key_pose: KeyPose,
-        paws: &PawPose,
-        tail_pose: TailPose,
-        rebuild_meshes: bool,
-    ) -> Vec<u8> {
+    pub fn render(&mut self, frame: &crate::scene_render::Frame) -> Vec<u8> {
         use windows::Win32::Graphics::Direct3D11::*;
 
         let pixels_len = (self.width * self.height * 4) as usize;
         // Safety: every handle was created by this renderer on the same device.
         unsafe {
-            let uniforms = Uniforms::new(self.width, self.height, anim);
+            let uniforms = Uniforms::new(self.width, self.height, frame.anim);
             let uniform = bytemuck::bytes_of(&uniforms);
             self.context.UpdateSubresource(
                 &self.uniform_buffer,
@@ -564,8 +557,7 @@ impl SceneRenderer {
             }
 
             let has_dynamic = self.dyn_front_count > 0 || self.dyn_back_count > 0;
-            let uploaded = (!has_dynamic || rebuild_meshes)
-                && self.upload_dynamic(face_pose, key_pose, paws, tail_pose, anim);
+            let uploaded = (!has_dynamic || frame.rebuild) && self.upload_dynamic(frame);
             if (uploaded || has_dynamic)
                 && let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer)
             {
@@ -646,19 +638,13 @@ impl SceneRenderer {
     /// Rebuilds and uploads everything that moves every frame: face patches
     /// (group CAT, lean) and keycaps (static group). `false` when there is
     /// nothing to draw.
-    unsafe fn upload_dynamic(
-        &mut self,
-        pose: &FacePose,
-        key_pose: KeyPose,
-        paws: &PawPose,
-        tail_pose: TailPose,
-        anim: Anim,
-    ) -> bool {
+    unsafe fn upload_dynamic(&mut self, frame: &crate::scene_render::Frame) -> bool {
         use windows::Win32::Graphics::Direct3D11::*;
-        let mut dynamic = face::build(pose, scene::head_matrix(anim.turn, anim.nod));
-        dynamic.extend(&keys::build(scene::keys(), &key_pose));
-        dynamic.extend(&limbs::build(paws));
-        dynamic.extend(&tail::build(tail_pose));
+        let mut dynamic = face::build(&frame.face, face::head_matrix());
+        dynamic.extend(&keys::build(scene::keys(), &frame.keys));
+        dynamic.extend(&limbs::build(&frame.paws));
+        dynamic.extend(&tail::build(frame.tail));
+        dynamic.extend(&mouse::build(frame.mouse));
         if dynamic.is_empty() {
             return false;
         }

@@ -38,7 +38,6 @@ const KEY_PLAIN: [f32; 3] = hex(0xfbfbf3);
 const KEY_MOD: [f32; 3] = hex(0xe3dfce);
 const KEY_ACCENT: [f32; 3] = hex(0xf2b25c);
 const BOARD: [f32; 3] = hex(0x22231f);
-const INK: [f32; 3] = hex(0x1c1d1a);
 
 const fn hex(rgb: u32) -> [f32; 3] {
     [
@@ -82,8 +81,8 @@ impl Scene {
         with_part(&mut scene, Part::Body, build_body);
         with_part(&mut scene, Part::Head, build_head);
         with_part(&mut scene, Part::Keyboard, build_keyboard);
-        with_part(&mut scene, Part::Mouse, build_mouse);
         scene.parts.push((Part::Tail, crate::tail::bounds()));
+        scene.parts.push((Part::Mouse, crate::mouse::bounds()));
         scene.parts.sort_by_key(|(part, _)| *part);
         scene
     }
@@ -254,38 +253,6 @@ fn key_color(code: &str, width: f64) -> [f32; 3] {
     } else {
         KEY_PLAIN
     }
-}
-
-fn build_mouse(scene: &mut Scene) {
-    scene.group = GROUP_STATIC;
-    let base_center_x = DESK_DX + (7.5 - TOTAL_UNITS / 2.0) * KB_UNIT;
-    let mouse_x = base_center_x - TOTAL_UNITS / 2.0 * KB_UNIT - 0.445;
-    let mouse_at = Mat4::from_translation(Vec3::new(mouse_x as f32, 0.0, 1.08));
-
-    let ball = geometry::uv_sphere(24, 16);
-    let body = mouse_at
-        * Mat4::from_translation(Vec3::new(0.0, 0.1, 0.0))
-        * Mat4::from_scale(Vec3::new(0.21, 0.126, 0.36));
-    push(scene, &ball, body, KEY_PLAIN);
-    let rim = mouse_at
-        * Mat4::from_translation(Vec3::new(0.0, 0.1, 0.0))
-        * Mat4::from_scale(Vec3::new(0.231, 0.141, 0.381));
-    push_back(scene, &ball, rim, INK);
-
-    let button = geometry::box_mesh(0.018, 0.02, 0.16);
-    push(
-        scene,
-        &button,
-        mouse_at * Mat4::from_translation(Vec3::new(0.0, 0.215, 0.24)),
-        INK,
-    );
-    let wheel = geometry::box_mesh(0.04, 0.03, 0.09);
-    push(
-        scene,
-        &wheel,
-        mouse_at * Mat4::from_translation(Vec3::new(0.0, 0.222, 0.16)),
-        KEY_ACCENT,
-    );
 }
 
 fn build_body(scene: &mut Scene) {

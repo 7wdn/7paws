@@ -202,6 +202,7 @@ fn render_loop(
         sevenpaws_render::scene_render::PawPose,
         f32,
     )> = None;
+    let mut last_mouse_drawn: Option<(f32, f32)> = None;
     let simulate = std::env::var_os("SEVENPAWS_TYPING_SIM").is_some();
     if simulate {
         pose.set_simulating(true);
@@ -249,18 +250,30 @@ fn render_loop(
         });
         let tail_changed = last_presented
             .is_none_or(|(_, _, _, prev_tail)| (prev_tail - pose.tail_down).abs() > 0.004);
-        let meshes_moved = got_input || pose.keys_animating() || uniforms_moved || tail_changed;
+        let mouse_moved = last_mouse_drawn
+            .is_none_or(|(x, z)| (x - pose.wig_x).abs() > 0.001 || (z - pose.wig_z).abs() > 0.001);
+        let meshes_moved =
+            got_input || pose.keys_animating() || uniforms_moved || tail_changed || mouse_moved;
         if meshes_moved {
-            let key_pose = pose.key_pose();
             let rebuild = face_changed
                 || paws_changed
                 || tail_changed
+                || mouse_moved
                 || got_input
                 || pose.keys_animating()
                 || last_presented.is_none();
-            let tail_pose = pose.tail();
-            let _ = renderer.render(anim, &face, key_pose, &paws, tail_pose, rebuild);
+            let frame = sevenpaws_render::scene_render::Frame {
+                anim,
+                face,
+                keys: pose.key_pose(),
+                paws,
+                tail: pose.tail(),
+                mouse: pose.mouse_pose(),
+                rebuild,
+            };
+            let _ = renderer.render(&frame);
             last_presented = Some((anim, face, paws, pose.tail_down));
+            last_mouse_drawn = Some((pose.wig_x, pose.wig_z));
             frames += 1;
             if frames == 1 {
                 log_rss("after first frame");
@@ -415,6 +428,7 @@ struct Paw {
     rest: [f64; 3],
     tap_at: Option<std::time::Instant>,
     held: bool,
+    held_at: Option<std::time::Instant>,
     landed: bool,
 }
 
@@ -429,6 +443,7 @@ impl Paw {
             rest,
             tap_at: None,
             held: false,
+            held_at: None,
             landed: true,
         }
     }
@@ -440,7 +455,15 @@ impl Paw {
         self.landed = false;
     }
 
-    fn update(&mut self, now: std::time::Instant, dt: f32) {
+    fn update(&mut self, now: std::time::Instant, dt: f32, hover: Option<[f64; 3]>) {
+        // The system can miss a key-up (another window grabbing focus, a
+        // virtual keyboard): never hold a paw down for more than 1.4 s.
+        if let Some(at) = self.held_at
+            && now.duration_since(at).as_millis() > 1400
+        {
+            self.held = false;
+            self.held_at = None;
+        }
         const RISE: f64 = 30.0;
         const FALL: f64 = 46.0;
         const STRIKE: f64 = RISE + FALL;
@@ -472,6 +495,10 @@ impl Paw {
                     self.pos[axis] += (self.to[axis] - self.pos[axis]) * ease(30.0);
                 }
                 self.pos[1] += (self.to[1] - 0.04 - self.pos[1]) * ease(30.0);
+            } else if let Some(goal) = hover.filter(|_| since > STRIKE + 110.0) {
+                for axis in 0..3 {
+                    self.pos[axis] += (goal[axis] - self.pos[axis]) * ease(16.0);
+                }
             } else if since > STRIKE + 110.0 {
                 for axis in 0..3 {
                     self.pos[axis] += (self.rest[axis] - self.pos[axis]) * ease(9.0);
@@ -518,6 +545,11 @@ struct Pose {
     key_down: Vec<bool>,
     key_glow: Vec<f32>,
     pointer: (f32, f32),
+    last_mouse: std::time::Instant,
+    last_key: std::time::Instant,
+    wig_x: f32,
+    wig_z: f32,
+    last_pointer: Option<(i32, i32)>,
     joy: f32,
     joy_target: f32,
     lid: f32,
@@ -554,6 +586,11 @@ impl Pose {
             key_down: vec![false; sevenpaws_render::key_count()],
             key_glow: vec![0.0; sevenpaws_render::key_count()],
             pointer: (0.0, 0.0),
+            last_mouse: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            last_key: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            wig_x: 0.0,
+            wig_z: 0.0,
+            last_pointer: None,
             joy: 0.0,
             joy_target: 0.0,
             lid: 0.0,
@@ -628,6 +665,13 @@ impl Pose {
         self.simulating || self.left.busy() || self.right.busy() || self.keys_animating()
     }
 
+    fn mouse_pose(&self) -> sevenpaws_render::mouse::MousePose {
+        sevenpaws_render::mouse::MousePose {
+            wig_x: self.wig_x,
+            wig_z: self.wig_z,
+        }
+    }
+
     fn tail(&self) -> sevenpaws_render::tail::TailPose {
         sevenpaws_render::tail::TailPose {
             down: self.tail_down,
@@ -673,6 +717,7 @@ impl Pose {
                     println!("[7paws] key paw={paw} down={down}");
                     if down {
                         self.held.insert(code);
+                        self.last_key = now;
                     } else {
                         self.held.remove(&code);
                     }
@@ -693,6 +738,7 @@ impl Pose {
                         self.look_offset = ((x - 0.2825) / 1.35).clamp(-1.0, 1.0);
                         paw.strike([x, 0.29, z], now);
                         paw.held = true;
+                        paw.held_at = Some(now);
                     }
                     let side_left = paw.side_left;
                     if !down
@@ -702,6 +748,7 @@ impl Pose {
                             .any(|held| sevenpaws_input::keymap::is_left_hand(held) != side_left)
                     {
                         paw.held = false;
+                        paw.held_at = None;
                     }
                     if let Some(index) = sevenpaws_render::key_index(code) {
                         self.key_down[index] = down;
@@ -723,6 +770,15 @@ impl Pose {
                     paw.strike([x, 0.29, 1.35], now);
                 }
                 sevenpaws_input::InputEvent::MouseMoved { x, y } => {
+                    let (dx, dy) = match self.last_pointer {
+                        Some((px, py)) => ((x - px) as f32, (y - py) as f32),
+                        None => (0.0, 0.0),
+                    };
+                    self.last_pointer = Some((x, y));
+                    self.last_mouse = now;
+                    // The mouse nudges under the paw as the cursor moves.
+                    self.wig_x = (self.wig_x + dx * 0.004).clamp(-0.16, 0.16);
+                    self.wig_z = (self.wig_z - dy * 0.004).clamp(-0.12, 0.12);
                     if let Some((wx, wy)) = sevenpaws_platform::window_position(self.window) {
                         let nx = (x - wx) as f32 / self.window.width as f32;
                         let ny = (y - wy) as f32 / self.window.height as f32;
@@ -733,8 +789,24 @@ impl Pose {
             }
         }
 
-        self.left.update(now, dt);
-        self.right.update(now, dt);
+        let decay = (-(dt as f64) * 5.0).exp();
+        self.wig_x = (self.wig_x as f64 * decay) as f32;
+        self.wig_z = (self.wig_z as f64 * decay) as f32;
+        let mouse_on = !self.asleep
+            && now.duration_since(self.last_mouse) < std::time::Duration::from_millis(1600)
+            && self.last_mouse > self.last_key;
+        let mousing = !self.asleep
+            && now.duration_since(self.last_mouse) < std::time::Duration::from_millis(2200)
+            && self.last_mouse > self.last_key;
+        let mouse_goal = {
+            let pose = self.mouse_pose();
+            let [x, _, z] = pose.position();
+            Some([x, 0.3, z + 0.02])
+        };
+        self.left
+            .update(now, dt, if mouse_on { mouse_goal } else { None });
+        self.right.update(now, dt, None);
+        let _ = mousing;
         anim.lean += (self.lean_target - anim.lean) * (dt / 0.12).min(1.0);
 
         // Five minutes without input and the cat falls asleep; sleeping
@@ -871,7 +943,15 @@ fn run_shot(path: String) {
         down: parse_float("--tail-down").unwrap_or(0.0),
         wag: parse_float("--tail-wag").unwrap_or(0.0),
     };
-    let pixels = renderer.render(anim, &face, key_pose, &paws, tail_pose, true);
+    let pixels = renderer.render(&sevenpaws_render::scene_render::Frame {
+        anim,
+        face,
+        keys: key_pose,
+        paws,
+        tail: tail_pose,
+        mouse: sevenpaws_render::mouse::MousePose::default(),
+        rebuild: true,
+    });
 
     let mut bmp = Vec::with_capacity(54 + (width * height * 3) as usize);
     let row_bytes = width * 3;

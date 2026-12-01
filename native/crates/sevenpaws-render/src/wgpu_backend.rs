@@ -314,22 +314,14 @@ impl SceneRenderer {
 
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
     ///
-    /// The face patches are still Windows-only; the wgpu path draws the static
+    /// The dynamic parts are Windows-only; the wgpu path draws the static
     /// scene until the macOS pass lands.
-    pub fn render(
-        &mut self,
-        anim: Anim,
-        _face: &crate::face::FacePose,
-        _keys: crate::keys::KeyPose,
-        _paws: &crate::limbs::PawPose,
-        _tail: crate::tail::TailPose,
-        _rebuild_meshes: bool,
-    ) -> Vec<u8> {
+    pub fn render(&mut self, frame: &crate::scene_render::Frame) -> Vec<u8> {
         // Recompute the projection in case the window size changed.
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
-            bytemuck::bytes_of(&Uniforms::new(self.width, self.height, anim)),
+            bytemuck::bytes_of(&Uniforms::new(self.width, self.height, frame.anim)),
         );
 
         let mut encoder = self

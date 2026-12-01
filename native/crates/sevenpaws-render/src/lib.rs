@@ -10,6 +10,7 @@ mod geometry;
 pub mod keys;
 pub mod limbs;
 mod math;
+pub mod mouse;
 mod readback;
 mod scene;
 pub mod scene_render;

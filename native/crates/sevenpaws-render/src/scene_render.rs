@@ -19,6 +19,20 @@ pub use wgpu_backend::SceneRenderer;
 pub use crate::face::FacePose;
 pub use crate::keys::KeyPose;
 pub use crate::limbs::PawPose;
+pub use crate::mouse::MousePose;
+pub use crate::tail::TailPose;
+
+/// Everything a frame needs, so the render call stays short.
+pub struct Frame<'a> {
+    pub anim: Anim,
+    pub face: FacePose,
+    pub keys: KeyPose<'a>,
+    pub paws: PawPose,
+    pub tail: TailPose,
+    pub mouse: MousePose,
+    /// False while only the uniforms move: reuse the dynamic vertices.
+    pub rebuild: bool,
+}
 
 /// Per-frame pose extras the shader applies to the static mesh.
 #[derive(Clone, Copy, Debug, Default)]

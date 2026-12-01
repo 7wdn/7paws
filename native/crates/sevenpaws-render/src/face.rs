@@ -138,7 +138,7 @@ fn push_patch(mesh: &mut DynamicMesh, patch: Patch, color: [f32; 3], head: Mat4)
         let v = head.transform_point3(Vec3::new(p[0], p[1], p[2]));
         mesh.positions.push(v.to_array());
         mesh.colors.push(color);
-        mesh.groups.push(scene::GROUP_CAT);
+        mesh.groups.push(scene::GROUP_HEAD);
     }
     for i in patch.indices {
         mesh.indices.push(base + i);
@@ -287,12 +287,14 @@ pub(crate) fn push_tube(
     };
     let samples = crate::geometry::sample_curve(path, |_| radius, points.len() - 1);
     let tube = crate::geometry::tube(&samples, [0.0, 0.0, 1.0], 5, 0);
-    mesh.push(&tube, transform, color, scene::GROUP_CAT);
+    mesh.push(&tube, transform, color, scene::GROUP_HEAD);
 }
 
-/// The head matrix the face is generated against.
-pub fn head_matrix(turn: f32, nod: f32) -> Mat4 {
-    scene::head_matrix(turn, nod)
+/// The head matrix the face is generated against. Turn and nod are applied by
+/// the shader for the whole head group, so the patches must be built for the
+/// unrotated head.
+pub fn head_matrix() -> Mat4 {
+    scene::head_matrix(0.0, 0.0)
 }
 
 #[cfg(test)]
