@@ -8,12 +8,76 @@
 pub mod face;
 mod geometry;
 pub mod keys;
+pub mod limbs;
 mod math;
 mod readback;
 mod scene;
 pub mod scene_render;
 
-pub use scene::{key_count, key_index};
+pub use scene::{key_count, key_index, key_position};
+
+use glam::Mat4;
+
+/// Mesh assembled every frame (face, keycaps, limbs) and uploaded into one
+/// dynamic buffer. `indices` are double-sided; `back_indices` are outline
+/// shells drawn with front faces culled.
+#[derive(Debug, Default)]
+pub struct DynamicMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub colors: Vec<[f32; 3]>,
+    pub groups: Vec<u32>,
+    pub indices: Vec<u32>,
+    pub back_indices: Vec<u32>,
+}
+
+impl DynamicMesh {
+    pub fn push(&mut self, mesh: &geometry::Mesh, transform: Mat4, color: [f32; 3], group: u32) {
+        let base = self.positions.len() as u32;
+        for p in &mesh.positions {
+            let v = transform.transform_point3(glam::Vec3::from_array(*p));
+            self.positions.push(v.to_array());
+            self.colors.push(color);
+            self.groups.push(group);
+        }
+        for i in &mesh.indices {
+            self.indices.push(base + *i);
+        }
+    }
+
+    pub fn push_back(
+        &mut self,
+        mesh: &geometry::Mesh,
+        transform: Mat4,
+        color: [f32; 3],
+        group: u32,
+    ) {
+        let base = self.positions.len() as u32;
+        for p in &mesh.positions {
+            let v = transform.transform_point3(glam::Vec3::from_array(*p));
+            self.positions.push(v.to_array());
+            self.colors.push(color);
+            self.groups.push(group);
+        }
+        for i in &mesh.indices {
+            self.back_indices.push(base + *i);
+        }
+    }
+
+    /// Appends another dynamic mesh, rebasing its indices.
+    pub fn extend(&mut self, other: &DynamicMesh) {
+        let base = self.positions.len() as u32;
+        self.positions.extend_from_slice(&other.positions);
+        self.colors.extend_from_slice(&other.colors);
+        self.groups.extend_from_slice(&other.groups);
+        self.indices.extend(other.indices.iter().map(|i| base + *i));
+        self.back_indices
+            .extend(other.back_indices.iter().map(|i| base + *i));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty() && self.back_indices.is_empty()
+    }
+}
 
 /// Prints process RSS during startup probing (Phase 0 metric attribution).
 pub fn rss_probe(stage: &str) {

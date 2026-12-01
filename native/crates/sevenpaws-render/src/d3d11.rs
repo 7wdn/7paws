@@ -11,14 +11,13 @@ use bytemuck::{Pod, Zeroable};
 use super::Anim;
 use crate::face::{self, FacePose};
 use crate::keys::{self, KeyPose};
+use crate::limbs::{self, PawPose};
 use crate::readback;
 use crate::scene::{self, Scene};
 
 const SHADER: &str = r#"
 cbuffer Uniforms : register(b0) {
     float4x4 view_proj;
-    float4 paw_l;
-    float4 paw_r;
     float4 lean;
 };
 
@@ -35,14 +34,6 @@ struct VSOut {
 
 VSOut vs_main(VSIn input) {
     float3 p = input.position;
-    if (input.group == 1u || input.group == 2u) {
-        float4 paw = input.group == 2u ? paw_r : paw_l;
-        float2 pivot = paw.yz;
-        float span = max(pivot.y - 0.12, 0.001);
-        float w = clamp((pivot.y - p.y) / span, 0.0, 1.0);
-        float t = paw.x * w;
-        p = float3(p.x, p.y + 0.30 * t, p.z + 0.10 * t);
-    }
     if (input.group == 3u) {
         float c = cos(lean.x);
         float s = sin(lean.x);
@@ -72,19 +63,13 @@ struct Vertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
-    paw_l: [f32; 4],
-    paw_r: [f32; 4],
     lean: [f32; 4],
 }
 
 impl Uniforms {
     fn new(width: u32, height: u32, anim: Anim) -> Self {
-        const SHOULDER_Y: f32 = 1.47;
-        const SHOULDER_X: f32 = 0.25;
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
-            paw_l: [anim.paw_left, -SHOULDER_X, SHOULDER_Y, 0.0],
-            paw_r: [anim.paw_right, SHOULDER_X, SHOULDER_Y, 0.0],
             lean: [anim.lean, 0.0, 0.0, 0.0],
         }
     }
@@ -119,7 +104,8 @@ pub struct SceneRenderer {
     face_index_buffer: Option<windows::Win32::Graphics::Direct3D11::ID3D11Buffer>,
     face_vertex_capacity: u32,
     face_index_capacity: u32,
-    face_index_count: u32,
+    dyn_front_count: u32,
+    dyn_back_count: u32,
     width: u32,
     height: u32,
 }
@@ -427,7 +413,8 @@ impl SceneRenderer {
                 face_index_buffer: None,
                 face_vertex_capacity: 0,
                 face_index_capacity: 0,
-                face_index_count: 0,
+                dyn_front_count: 0,
+                dyn_back_count: 0,
                 width,
                 height,
             })
@@ -440,7 +427,13 @@ impl SceneRenderer {
     }
 
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
-    pub fn render(&mut self, anim: Anim, face_pose: &FacePose, key_pose: KeyPose) -> Vec<u8> {
+    pub fn render(
+        &mut self,
+        anim: Anim,
+        face_pose: &FacePose,
+        key_pose: KeyPose,
+        paws: &PawPose,
+    ) -> Vec<u8> {
         use windows::Win32::Graphics::Direct3D11::*;
 
         let pixels_len = (self.width * self.height * 4) as usize;
@@ -509,7 +502,7 @@ impl SceneRenderer {
                     .DrawIndexed(self.back_index_count, self.back_index_offset, 0);
             }
 
-            if self.upload_dynamic(face_pose, key_pose)
+            if self.upload_dynamic(face_pose, key_pose, paws)
                 && let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer)
             {
                 let buffers = [Some(vb.clone())];
@@ -528,7 +521,12 @@ impl SceneRenderer {
                     0,
                 );
                 self.context.RSSetState(&self.raster_any);
-                self.context.DrawIndexed(self.face_index_count, 0, 0);
+                self.context.DrawIndexed(self.dyn_front_count, 0, 0);
+                if self.dyn_back_count > 0 {
+                    self.context.RSSetState(&self.raster_back);
+                    self.context
+                        .DrawIndexed(self.dyn_back_count, self.dyn_front_count, 0);
+                }
             }
 
             // Restore the static buffers for the next frame's first draw.
@@ -574,35 +572,33 @@ impl SceneRenderer {
     /// Rebuilds and uploads everything that moves every frame: face patches
     /// (group CAT, lean) and keycaps (static group). `false` when there is
     /// nothing to draw.
-    unsafe fn upload_dynamic(&mut self, pose: &FacePose, key_pose: KeyPose) -> bool {
+    unsafe fn upload_dynamic(
+        &mut self,
+        pose: &FacePose,
+        key_pose: KeyPose,
+        paws: &PawPose,
+    ) -> bool {
         use windows::Win32::Graphics::Direct3D11::*;
-        let face_mesh = face::build(pose, scene::head_matrix());
-        let key_mesh = keys::build(scene::keys(), &key_pose);
-
-        let mut vertices: Vec<Vertex> =
-            Vec::with_capacity(face_mesh.positions.len() + key_mesh.positions.len());
-        let mut indices: Vec<u32> =
-            Vec::with_capacity(face_mesh.indices.len() + key_mesh.indices.len());
-        for (position, color) in face_mesh.positions.iter().zip(&face_mesh.colors) {
-            vertices.push(Vertex {
-                position: *position,
-                color: *color,
-                group: scene::GROUP_CAT,
-            });
-        }
-        indices.extend_from_slice(&face_mesh.indices);
-        let key_base = vertices.len() as u32;
-        for (position, color) in key_mesh.positions.iter().zip(&key_mesh.colors) {
-            vertices.push(Vertex {
-                position: *position,
-                color: *color,
-                group: scene::GROUP_STATIC,
-            });
-        }
-        indices.extend(key_mesh.indices.iter().map(|i| key_base + *i));
-        if indices.is_empty() {
+        let mut dynamic = face::build(pose, scene::head_matrix());
+        dynamic.extend(&keys::build(scene::keys(), &key_pose));
+        dynamic.extend(&limbs::build(paws));
+        if dynamic.is_empty() {
             return false;
         }
+        let vertices: Vec<Vertex> = dynamic
+            .positions
+            .iter()
+            .zip(&dynamic.colors)
+            .zip(&dynamic.groups)
+            .map(|((position, color), group)| Vertex {
+                position: *position,
+                color: *color,
+                group: *group,
+            })
+            .collect();
+        let mut indices = dynamic.indices.clone();
+        let front_count = indices.len() as u32;
+        indices.extend_from_slice(&dynamic.back_indices);
         let vertex_bytes = std::mem::size_of_val(vertices.as_slice()) as u32;
         let index_bytes = std::mem::size_of_val(indices.as_slice()) as u32;
         let recreate =
@@ -678,7 +674,8 @@ impl SceneRenderer {
                 index_bytes as usize,
             );
             self.context.Unmap(ib, 0);
-            self.face_index_count = indices.len() as u32;
+            self.dyn_front_count = front_count;
+            self.dyn_back_count = indices.len() as u32 - front_count;
         }
         true
     }

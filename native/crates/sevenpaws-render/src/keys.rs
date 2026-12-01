@@ -3,16 +3,10 @@
 
 use glam::{Mat4, Vec3};
 
-use crate::geometry::{self, Mesh};
+use crate::DynamicMesh;
+use crate::geometry;
+use crate::scene;
 use crate::scene::KeyDef;
-
-/// Keycap vertices with per-vertex colour.
-#[derive(Debug, Default)]
-pub struct KeysMesh {
-    pub positions: Vec<[f32; 3]>,
-    pub colors: Vec<[f32; 3]>,
-    pub indices: Vec<u32>,
-}
 
 /// Press depth and glow decay from the reference scene.
 const PRESS_DEPTH: f64 = 0.045;
@@ -36,11 +30,11 @@ impl KeyPose<'_> {
 }
 
 /// Builds every keycap for the current key state.
-pub fn build(keys: &[KeyDef], pose: &KeyPose) -> KeysMesh {
-    let mut mesh = KeysMesh::default();
+pub fn build(keys: &[KeyDef], pose: &KeyPose) -> DynamicMesh {
+    let mut mesh = DynamicMesh::default();
     for (index, key) in keys.iter().enumerate() {
         let down = pose.down.get(index).copied().unwrap_or(false);
-        let glow = pose.glow.get(index).copied().unwrap_or(0.0) as f64;
+        let glow = pose.glow.get(index).copied().unwrap_or(0.0);
         let mut cap =
             geometry::rounded_slab(key.width * 0.18 - 0.03, 1.0 * 0.18 - 0.03, 0.035, 0.09, 6);
         for position in &mut cap.positions {
@@ -48,22 +42,10 @@ pub fn build(keys: &[KeyDef], pose: &KeyPose) -> KeysMesh {
         }
         let y = 0.145 - if down { PRESS_DEPTH } else { 0.0 };
         let transform = Mat4::from_translation(Vec3::new(key.wx as f32, y as f32, key.wz as f32));
-        let color = lerp(key.base, HIT_COLOR, glow as f32);
-        push(&mut mesh, &cap, transform, color);
+        let color = lerp(key.base, HIT_COLOR, glow);
+        mesh.push(&cap, transform, color, scene::GROUP_STATIC);
     }
     mesh
-}
-
-fn push(mesh: &mut KeysMesh, source: &Mesh, transform: Mat4, color: [f32; 3]) {
-    let base = mesh.positions.len() as u32;
-    for p in &source.positions {
-        let v = transform.transform_point3(Vec3::from_array(*p));
-        mesh.positions.push(v.to_array());
-        mesh.colors.push(color);
-    }
-    for i in &source.indices {
-        mesh.indices.push(base + *i);
-    }
 }
 
 fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -77,7 +59,6 @@ fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene;
 
     #[test]
     fn every_key_produces_a_cap() {
@@ -116,11 +97,12 @@ mod tests {
                 glow: &glow,
             },
         );
-        let rest_max = rest.positions[..rest.positions.len() / keys.len()]
+        let per_key = rest.positions.len() / keys.len();
+        let rest_max = rest.positions[..per_key]
             .iter()
             .map(|p| p[1])
             .fold(f32::MIN, f32::max);
-        let pressed_max = pressed.positions[..pressed.positions.len() / keys.len()]
+        let pressed_max = pressed.positions[..per_key]
             .iter()
             .map(|p| p[1])
             .fold(f32::MIN, f32::max);

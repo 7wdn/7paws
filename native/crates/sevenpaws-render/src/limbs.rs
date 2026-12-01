@@ -1,0 +1,168 @@
+//! Forelimbs and paws, rebuilt every frame from the current paw positions so a
+//! paw can reach the key it just pressed.
+//!
+//! Ports the reference's `drawLimb`: a tapered tube from the shoulder to the
+//! paw with an outline shell, a fur ball closing the shoulder, and the white
+//! paw inside a dark rim.
+
+use glam::{Mat4, Vec3};
+
+use crate::DynamicMesh;
+use crate::geometry;
+use crate::math;
+use crate::scene::GROUP_STATIC;
+
+const BODY_H_SCALE: f64 = 0.98;
+const FOOT: f64 = 0.89;
+const LEG_R: f64 = 0.1552;
+const KEY_TOP: f64 = 0.2;
+
+const SHOULDER_Y: f64 = 1.5 * BODY_H_SCALE;
+const SHOULDER_X: f64 = 0.25;
+const SHOULDER_Z: f64 = 0.19;
+
+const REST: [[f64; 3]; 2] = [[-0.23, 0.11, 0.76], [0.23, 0.11, 0.76]];
+pub const REST_LEFT: [f64; 3] = REST[0];
+pub const REST_RIGHT: [f64; 3] = REST[1];
+pub const STRIKE_Y: f64 = KEY_TOP + 0.09;
+
+const FUR: [f32; 3] = hex(0x151515);
+const PATCH: [f32; 3] = hex(0xf8f6ef);
+const LINE: [f32; 3] = hex(0x8b8f86);
+
+const fn hex(rgb: u32) -> [f32; 3] {
+    [
+        ((rgb >> 16) & 0xff) as f32 / 255.0,
+        ((rgb >> 8) & 0xff) as f32 / 255.0,
+        (rgb & 0xff) as f32 / 255.0,
+    ]
+}
+
+/// Where each paw currently sits (world space, paw centre).
+#[derive(Clone, Copy, Debug)]
+pub struct PawPose {
+    pub left: [f64; 3],
+    pub right: [f64; 3],
+}
+
+impl Default for PawPose {
+    fn default() -> Self {
+        Self {
+            left: REST_LEFT,
+            right: REST_RIGHT,
+        }
+    }
+}
+
+/// Builds both limbs for the current paw positions.
+pub fn build(pose: &PawPose) -> DynamicMesh {
+    let mut mesh = DynamicMesh::default();
+    let ball = geometry::uv_sphere(40, 28);
+    for (side, paw) in [(-1.0f64, pose.left), (1.0, pose.right)] {
+        draw_limb(&mut mesh, &ball, side, paw);
+    }
+    mesh
+}
+
+fn draw_limb(mesh: &mut DynamicMesh, ball: &geometry::Mesh, side: f64, paw: [f64; 3]) {
+    let shoulder = [side * SHOULDER_X, SHOULDER_Y, SHOULDER_Z];
+    // The paw hangs a touch under the strike point; the leg aims there.
+    let tip = [paw[0], paw[1] + 0.05 * FOOT, paw[2] - 0.1 * FOOT];
+
+    let dx = tip[0] - shoulder[0];
+    let dz = tip[2] - shoulder[2];
+    let drop = shoulder[1] - tip[1];
+    let slack = math::clamp(1.0 - drop / 1.25, 0.0, 1.0);
+    let far = dx.hypot(dz);
+    let mut v1 = [
+        shoulder[0] + dx * 0.5 + side * (0.1 * slack + 0.04 * far),
+        tip[1] + drop * (0.5 - 0.35 * slack) + 0.16 * far,
+        shoulder[2] + dz * 0.5 + 0.08 + 0.45 * slack + 0.1 * far,
+    ];
+
+    // Standing on the desk the leg bows forward so its outline shows; reaching
+    // out, the outline thins and a lifted paw keeps a full one.
+    let out = math::smooth(0.6, 1.0, far);
+    let lifted = math::smooth(0.25, 0.7, paw[1]);
+    let keep = out.max(lifted);
+    v1[2] = mix(v1[2].max(tip[2] + 0.32), v1[2], keep);
+    let rim_w = mix(0.03, 0.013, keep);
+
+    let leg_radius = |t: f64| LEG_R * mix(1.6, 0.8, math::smooth(0.0, 0.8, t));
+    let rim_radius = |t: f64| leg_radius(t) + rim_w * math::smooth(0.3, 0.6, t);
+    let path = |t: f64| geometry::quadratic_bezier_point(shoulder, v1, tip, t);
+
+    let core = geometry::tube(
+        &geometry::sample_curve(path, leg_radius, 48),
+        [1.0, 0.0, 0.0],
+        14,
+        5,
+    );
+    mesh.push(&core, Mat4::IDENTITY, FUR, GROUP_STATIC);
+    let rim = geometry::tube(
+        &geometry::sample_curve(path, rim_radius, 48),
+        [1.0, 0.0, 0.0],
+        14,
+        5,
+    );
+    mesh.push_back(&rim, Mat4::IDENTITY, LINE, GROUP_STATIC);
+
+    let root = Mat4::from_translation(Vec3::new(
+        shoulder[0] as f32,
+        shoulder[1] as f32,
+        shoulder[2] as f32,
+    )) * Mat4::from_scale(Vec3::splat((leg_radius(0.0) * 1.02) as f32));
+    mesh.push(ball, root, FUR, GROUP_STATIC);
+
+    let paw_at = Mat4::from_translation(Vec3::new(paw[0] as f32, paw[1] as f32, paw[2] as f32))
+        * Mat4::from_scale(Vec3::splat(FOOT as f32));
+    let rim_offset = Mat4::from_translation(Vec3::new(
+        0.0,
+        (-0.012 - 0.024 * lifted) as f32,
+        (0.022 * (1.0 - lifted)) as f32,
+    )) * Mat4::from_scale(Vec3::new(
+        (0.216 - 0.01 * lifted) as f32,
+        0.118,
+        (0.325 - 0.01 * lifted) as f32,
+    ));
+    mesh.push_back(ball, paw_at * rim_offset, LINE, GROUP_STATIC);
+    mesh.push(
+        ball,
+        paw_at * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31)),
+        PATCH,
+        GROUP_STATIC,
+    );
+}
+
+fn mix(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rest_pose_builds_two_limbs() {
+        let mesh = build(&PawPose::default());
+        assert!(!mesh.indices.is_empty());
+        assert!(!mesh.back_indices.is_empty(), "outline shells exist");
+        // Both paws are above the desk.
+        assert!(mesh.positions.iter().any(|p| p[0] < 0.0));
+        assert!(mesh.positions.iter().any(|p| p[0] > 0.0));
+    }
+
+    #[test]
+    fn raised_paw_reaches_the_strike_height() {
+        let pose = PawPose {
+            left: [-0.5, STRIKE_Y, 1.2],
+            right: REST_RIGHT,
+        };
+        let mesh = build(&pose);
+        let top = mesh.positions.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+        assert!(
+            top > (STRIKE_Y + FOOT * 0.11) as f32,
+            "lifted paw should sit near the key top, got {top}"
+        );
+    }
+}

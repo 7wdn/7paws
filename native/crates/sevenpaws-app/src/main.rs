@@ -203,6 +203,7 @@ fn render_loop(
     let mut last_presented: Option<(
         sevenpaws_render::scene_render::Anim,
         sevenpaws_render::scene_render::FacePose,
+        sevenpaws_render::scene_render::PawPose,
     )> = None;
     let simulate = std::env::var_os("SEVENPAWS_TYPING_SIM").is_some();
     if simulate {
@@ -223,23 +224,24 @@ fn render_loop(
         }
         let got_input = pose.advance(&input, &mut anim, frame_start);
         let face = pose.face(frame_start);
+        let paws = pose.paws();
 
         // The scene is static unless a pose value moved: skipping the render,
         // readback and layered present is what keeps an idle cat at ~0 % CPU.
-        let moved = last_presented.is_none_or(|(prev, prev_face)| {
-            (prev.paw_left - anim.paw_left).abs() > 0.002
-                || (prev.paw_right - anim.paw_right).abs() > 0.002
-                || (prev.lean - anim.lean).abs() > 0.0005
+        let moved = last_presented.is_none_or(|(prev, prev_face, prev_paws)| {
+            (prev.lean - anim.lean).abs() > 0.0005
                 || (prev_face.lid - face.lid).abs() > 0.01
                 || (prev_face.gaze_x - face.gaze_x).abs() > 0.01
                 || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
                 || (prev_face.joy - face.joy).abs() > 0.01
+                || paw_moved(prev_paws.left, paws.left)
+                || paw_moved(prev_paws.right, paws.right)
         });
         if moved || got_input || pose.keys_animating() {
             let key_pose = pose.key_pose();
-            let pixels = renderer.render(anim, &face, key_pose);
+            let pixels = renderer.render(anim, &face, key_pose, &paws);
             canvas.present(window, &pixels);
-            last_presented = Some((anim, face));
+            last_presented = Some((anim, face, paws));
             frames += 1;
             if frames == 1 {
                 log_rss("after first frame");
@@ -381,14 +383,105 @@ impl FrameStats {
     }
 }
 
-/// Turns input events into the shader's pose extras: each hand drives its paw,
-/// privacy taps pulse it, and the cursor leans the body.
+/// One forepaw: strikes toward a key, holds while a key of that hand is down,
+/// then eases back to rest (RISE 30 ms / FALL 46 ms, as the reference).
+#[cfg(windows)]
+struct Paw {
+    side_left: bool,
+    pos: [f64; 3],
+    from: [f64; 3],
+    to: [f64; 3],
+    rest: [f64; 3],
+    tap_at: Option<std::time::Instant>,
+    held: bool,
+    landed: bool,
+}
+
+#[cfg(windows)]
+impl Paw {
+    fn new(rest: [f64; 3]) -> Self {
+        Self {
+            side_left: rest[0] < 0.0,
+            pos: rest,
+            from: rest,
+            to: rest,
+            rest,
+            tap_at: None,
+            held: false,
+            landed: true,
+        }
+    }
+
+    fn strike(&mut self, to: [f64; 3], now: std::time::Instant) {
+        self.from = self.pos;
+        self.to = to;
+        self.tap_at = Some(now);
+        self.landed = false;
+    }
+
+    fn update(&mut self, now: std::time::Instant, dt: f32) {
+        const RISE: f64 = 30.0;
+        const FALL: f64 = 46.0;
+        const STRIKE: f64 = RISE + FALL;
+        let since = self
+            .tap_at
+            .map(|at| now.duration_since(at).as_secs_f64() * 1000.0)
+            .unwrap_or(1e9);
+
+        if since < STRIKE {
+            let k = 1.0 - (1.0 - (since / 60.0).min(1.0)).powi(3);
+            for axis in 0..3 {
+                self.pos[axis] = self.from[axis] + (self.to[axis] - self.from[axis]) * k;
+            }
+            self.pos[1] = if since < RISE {
+                mix(
+                    self.from[1],
+                    self.from[1].max(self.to[1] + 0.7),
+                    since / RISE,
+                )
+            } else {
+                let u = (since - RISE) / FALL;
+                mix(self.from[1].max(self.to[1] + 0.7), self.to[1] - 0.03, u * u)
+            };
+        } else {
+            self.landed = true;
+            let ease = |speed: f64| 1.0 - (-(dt as f64) * speed).exp();
+            if self.held {
+                for axis in 0..3 {
+                    self.pos[axis] += (self.to[axis] - self.pos[axis]) * ease(30.0);
+                }
+                self.pos[1] += (self.to[1] - 0.04 - self.pos[1]) * ease(30.0);
+            } else if since > STRIKE + 110.0 {
+                for axis in 0..3 {
+                    self.pos[axis] += (self.rest[axis] - self.pos[axis]) * ease(9.0);
+                }
+            }
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.held || paw_moved(self.pos, self.rest)
+    }
+}
+
+#[cfg(windows)]
+fn mix(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+#[cfg(windows)]
+fn paw_moved(a: [f64; 3], b: [f64; 3]) -> bool {
+    (0..3).any(|axis| (a[axis] - b[axis]).abs() > 0.002)
+}
+
+/// Turns input events into the pose extras: each hand works its paw, privacy
+/// taps strike without a key, and the cursor leans the body.
 #[cfg(windows)]
 struct Pose {
     window: sevenpaws_platform::OverlayWindow,
     held: std::collections::HashSet<&'static str>,
-    pulse_left: f32,
-    pulse_right: f32,
+    left: Paw,
+    right: Paw,
     lean_target: f32,
     simulating: bool,
     petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -412,8 +505,8 @@ impl Pose {
             window,
             petting,
             held: std::collections::HashSet::new(),
-            pulse_left: 0.0,
-            pulse_right: 0.0,
+            left: Paw::new(sevenpaws_render::scene_render::PawPose::default().left),
+            right: Paw::new(sevenpaws_render::scene_render::PawPose::default().right),
             lean_target: 0.0,
             simulating: false,
             key_down: vec![false; sevenpaws_render::key_count()],
@@ -478,11 +571,14 @@ impl Pose {
     }
 
     fn busy(&self) -> bool {
-        self.simulating
-            || !self.held.is_empty()
-            || self.pulse_left > 0.0
-            || self.pulse_right > 0.0
-            || self.keys_animating()
+        self.simulating || self.left.busy() || self.right.busy() || self.keys_animating()
+    }
+
+    fn paws(&self) -> sevenpaws_render::scene_render::PawPose {
+        sevenpaws_render::scene_render::PawPose {
+            left: self.left.pos,
+            right: self.right.pos,
+        }
     }
 
     fn advance(
@@ -511,6 +607,30 @@ impl Pose {
                     } else {
                         self.held.remove(&code);
                     }
+                    let paw = if sevenpaws_input::keymap::is_left_hand(code) {
+                        &mut self.right
+                    } else {
+                        &mut self.left
+                    };
+                    if down {
+                        let (mut x, z) = sevenpaws_render::key_index(code)
+                            .and_then(sevenpaws_render::key_position)
+                            .unwrap_or((if paw.side_left { -0.8 } else { 0.8 }, 1.47));
+                        if code == "Space" {
+                            x += if paw.side_left { -0.3 } else { 0.3 };
+                        }
+                        paw.strike([x, 0.29, z], now);
+                        paw.held = true;
+                    }
+                    let side_left = paw.side_left;
+                    if !down
+                        && !self
+                            .held
+                            .iter()
+                            .any(|held| sevenpaws_input::keymap::is_left_hand(held) != side_left)
+                    {
+                        paw.held = false;
+                    }
                     if let Some(index) = sevenpaws_render::key_index(code) {
                         self.key_down[index] = down;
                         if down {
@@ -520,11 +640,15 @@ impl Pose {
                 }
                 sevenpaws_input::InputEvent::Tap { left } => {
                     println!("[7paws] privacy tap left={left}");
-                    if left {
-                        self.pulse_right = 0.12;
+                    // Left-hand tap works the screen-right paw, as in the
+                    // reference's plainTap.
+                    let paw = if left {
+                        &mut self.right
                     } else {
-                        self.pulse_left = 0.12;
-                    }
+                        &mut self.left
+                    };
+                    let x = if paw.side_left { -0.7 } else { 0.7 };
+                    paw.strike([x, 0.29, 1.35], now);
                 }
                 sevenpaws_input::InputEvent::MouseMoved { x, y } => {
                     if let Some((wx, wy)) = sevenpaws_platform::window_position(self.window) {
@@ -537,29 +661,8 @@ impl Pose {
             }
         }
 
-        let left_held = self
-            .held
-            .iter()
-            .any(|code| !sevenpaws_input::keymap::is_left_hand(code));
-        let right_held = self
-            .held
-            .iter()
-            .any(|code| sevenpaws_input::keymap::is_left_hand(code));
-        self.pulse_left = (self.pulse_left - dt).max(0.0);
-        self.pulse_right = (self.pulse_right - dt).max(0.0);
-
-        let target_left = if left_held || self.pulse_left > 0.0 {
-            1.0
-        } else {
-            0.0
-        };
-        let target_right = if right_held || self.pulse_right > 0.0 {
-            1.0
-        } else {
-            0.0
-        };
-        anim.paw_left += (target_left - anim.paw_left) * (dt / 0.075).min(1.0);
-        anim.paw_right += (target_right - anim.paw_right) * (dt / 0.075).min(1.0);
+        self.left.update(now, dt);
+        self.right.update(now, dt);
         anim.lean += (self.lean_target - anim.lean) * (dt / 0.12).min(1.0);
         sevenpaws_render::scene_render::KeyPose::default().decay(
             &mut self.key_glow,
@@ -624,8 +727,6 @@ fn run_shot(path: String) {
     };
     log_rss("after renderer init (shot)");
     let anim = sevenpaws_render::scene_render::Anim {
-        paw_left: parse_float("--paw-left").unwrap_or(0.0),
-        paw_right: parse_float("--paw-right").unwrap_or(0.0),
         lean: parse_float("--lean").unwrap_or(0.0),
     };
     let face = sevenpaws_render::scene_render::FacePose {
@@ -646,7 +747,24 @@ fn run_shot(path: String) {
         down: &key_down,
         glow: &key_glow,
     };
-    let pixels = renderer.render(anim, &face, key_pose);
+    let mut paws = sevenpaws_render::scene_render::PawPose::default();
+    let lift_left = parse_float("--paw-left").unwrap_or(0.0);
+    if lift_left > 0.0 {
+        paws.left = [
+            -0.5 * lift_left as f64 - 0.23 * (1.0 - lift_left as f64),
+            0.11 + 0.18 * lift_left as f64,
+            0.76 + 0.44 * lift_left as f64,
+        ];
+    }
+    let lift_right = parse_float("--paw-right").unwrap_or(0.0);
+    if lift_right > 0.0 {
+        paws.right = [
+            0.5 * lift_right as f64 + 0.23 * (1.0 - lift_right as f64),
+            0.11 + 0.18 * lift_right as f64,
+            0.76 + 0.44 * lift_right as f64,
+        ];
+    }
+    let pixels = renderer.render(anim, &face, key_pose, &paws);
 
     let mut bmp = Vec::with_capacity(54 + (width * height * 3) as usize);
     let row_bytes = width * 3;

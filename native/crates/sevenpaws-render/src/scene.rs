@@ -29,7 +29,6 @@ const EAR_SIZE: f64 = 1.05;
 const EAR_SPREAD: f64 = 0.95;
 const EAR_T: f64 = 0.5;
 const FOOT_SIZE: f64 = 0.89;
-const LEG_R: f64 = 0.1552;
 const TAIL_K: f64 = 0.73;
 
 // --- palette (tuxedo: the default coat) ---
@@ -59,11 +58,9 @@ pub enum Part {
     Mouse,
 }
 
-/// Vertex groups the shader animates: static parts never move; each forelimb
-/// lifts on its own; the cat group leans toward the cursor.
+/// Vertex groups the shader animates: static parts never move; the cat group
+/// leans toward the cursor.
 pub const GROUP_STATIC: u32 = 0;
-pub const GROUP_LEFT: u32 = 1;
-pub const GROUP_RIGHT: u32 = 2;
 pub const GROUP_CAT: u32 = 3;
 
 #[derive(Debug, Default)]
@@ -82,10 +79,7 @@ pub struct Scene {
 impl Scene {
     pub fn build() -> Self {
         let mut scene = Scene::default();
-        with_part(&mut scene, Part::Body, |scene| {
-            build_body(scene);
-            build_forelimbs(scene);
-        });
+        with_part(&mut scene, Part::Body, build_body);
         with_part(&mut scene, Part::Head, build_head);
         with_part(&mut scene, Part::Tail, build_tail);
         with_part(&mut scene, Part::Keyboard, build_keyboard);
@@ -236,6 +230,11 @@ pub fn keys() -> &'static [KeyDef] {
 /// Number of keys in the 65% layout.
 pub fn key_count() -> usize {
     keys().len()
+}
+
+/// World position of a key by index.
+pub fn key_position(index: usize) -> Option<(f64, f64)> {
+    keys().get(index).map(|key| (key.wx, key.wz))
 }
 
 /// Index of a DOM key code in [`keys`], if the layout has it.
@@ -395,95 +394,15 @@ fn build_head(scene: &mut Scene) {
 }
 
 /// Appends a pre-built mesh whose vertices are already in world space.
-fn push_raw(scene: &mut Scene, mesh: &crate::face::FaceMesh) {
+fn push_raw(scene: &mut Scene, mesh: &crate::DynamicMesh) {
     let base = scene.positions.len() as u32;
-    let group = scene.group;
-    for (position, color) in mesh.positions.iter().zip(&mesh.colors) {
-        scene.positions.push(*position);
-        scene.colors.push(*color);
-        scene.groups.push(group);
-    }
-    for index in &mesh.indices {
-        scene.indices.push(base + *index);
-    }
-}
-
-/// Forelimbs at the rest pose: a tapered tube from the shoulder to the paw,
-/// a fur ball closing the shoulder, and the white paw in a dark rim. These are
-/// scene-level (not under the cat matrix), as in the reference.
-fn build_forelimbs(scene: &mut Scene) {
-    let segments = 48;
-    let sides = 14;
-    let cap = 5;
-    let ref_axis = [1.0, 0.0, 0.0];
-    let ball = geometry::uv_sphere(40, 28);
-
-    for side in [-1.0f32, 1.0] {
-        scene.group = if side < 0.0 { GROUP_LEFT } else { GROUP_RIGHT };
-        let s = side as f64;
-        let shoulder = [s * 0.25, 1.5 * BODY_H_SCALE, 0.19];
-        let rest = [s * 0.23, 0.11, 0.76];
-        let tip = [
-            rest[0],
-            rest[1] + 0.05 * FOOT_SIZE,
-            rest[2] - 0.1 * FOOT_SIZE,
-        ];
-
-        let dx = tip[0] - shoulder[0];
-        let dz = tip[2] - shoulder[2];
-        let drop = shoulder[1] - tip[1];
-        let slack = math::clamp(1.0 - drop / 1.25, 0.0, 1.0);
-        let far = dx.hypot(dz);
-        let mut v1 = [
-            shoulder[0] + dx * 0.5 + s * (0.1 * slack + 0.04 * far),
-            tip[1] + drop * (0.5 - 0.35 * slack) + 0.16 * far,
-            shoulder[2] + dz * 0.5 + 0.08 + 0.45 * slack + 0.1 * far,
-        ];
-        v1[2] = v1[2].max(tip[2] + 0.32);
-
-        let leg_radius = |t: f64| LEG_R * mix(1.6, 0.8, math::smooth(0.0, 0.8, t));
-        let rim_radius = |t: f64| leg_radius(t) + 0.03 * math::smooth(0.3, 0.6, t);
-        let path = |t: f64| geometry::quadratic_bezier_point(shoulder, v1, tip, t);
-
-        let core = geometry::tube(
-            &geometry::sample_curve(path, leg_radius, segments),
-            ref_axis,
-            sides,
-            cap,
-        );
-        push(scene, &core, Mat4::IDENTITY, FUR);
-        let rim = geometry::tube(
-            &geometry::sample_curve(path, rim_radius, segments),
-            ref_axis,
-            sides,
-            cap,
-        );
-        push_back(scene, &rim, Mat4::IDENTITY, LINE);
-
-        let root = Mat4::from_translation(Vec3::new(
-            shoulder[0] as f32,
-            shoulder[1] as f32,
-            shoulder[2] as f32,
-        )) * Mat4::from_scale(Vec3::splat((leg_radius(0.0) * 1.02) as f32));
-        push(scene, &ball, root, FUR);
-
-        let paw = Mat4::from_translation(Vec3::new(rest[0] as f32, rest[1] as f32, rest[2] as f32))
-            * Mat4::from_scale(Vec3::splat(FOOT_SIZE as f32));
-        let paw_rim = paw
-            * Mat4::from_translation(Vec3::new(0.0, -0.012, 0.022))
-            * Mat4::from_scale(Vec3::new(0.216, 0.118, 0.325));
-        push_back(scene, &ball, paw_rim, LINE);
-        push(
-            scene,
-            &ball,
-            paw * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31)),
-            PATCH,
-        );
-    }
-}
-
-fn mix(a: f64, b: f64, t: f64) -> f64 {
-    a + (b - a) * t
+    scene.positions.extend_from_slice(&mesh.positions);
+    scene.colors.extend_from_slice(&mesh.colors);
+    scene.groups.extend_from_slice(&mesh.groups);
+    scene.indices.extend(mesh.indices.iter().map(|i| base + *i));
+    scene
+        .back_indices
+        .extend(mesh.back_indices.iter().map(|i| base + *i));
 }
 
 /// Tail: a Catmull-Rom sausage that starts inside the hip and tapers to a
