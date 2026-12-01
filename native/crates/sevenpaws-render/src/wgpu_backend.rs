@@ -313,7 +313,10 @@ impl SceneRenderer {
     }
 
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
-    pub fn render(&mut self, anim: Anim) -> Vec<u8> {
+    ///
+    /// The face patches are still Windows-only; the wgpu path draws the static
+    /// scene until the macOS pass lands.
+    pub fn render(&mut self, anim: Anim, _face: &crate::face::FacePose) -> Vec<u8> {
         // Recompute the projection in case the window size changed.
         self.queue.write_buffer(
             &self.uniform_buffer,

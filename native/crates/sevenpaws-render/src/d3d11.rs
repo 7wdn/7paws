@@ -9,6 +9,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use super::Anim;
+use crate::face::{self, FacePose};
 use crate::readback;
 use crate::scene::{self, Scene};
 
@@ -111,6 +112,13 @@ pub struct SceneRenderer {
     depth_state: windows::Win32::Graphics::Direct3D11::ID3D11DepthStencilState,
     blend_state: windows::Win32::Graphics::Direct3D11::ID3D11BlendState,
     hit_regions: Vec<[f32; 4]>,
+    /// Face patches regenerate per frame, so they live in a dynamic buffer
+    /// drawn with the same pipeline after the static scene.
+    face_vertex_buffer: Option<windows::Win32::Graphics::Direct3D11::ID3D11Buffer>,
+    face_index_buffer: Option<windows::Win32::Graphics::Direct3D11::ID3D11Buffer>,
+    face_vertex_capacity: u32,
+    face_index_capacity: u32,
+    face_index_count: u32,
     width: u32,
     height: u32,
 }
@@ -414,6 +422,11 @@ impl SceneRenderer {
                 depth_state,
                 blend_state,
                 hit_regions,
+                face_vertex_buffer: None,
+                face_index_buffer: None,
+                face_vertex_capacity: 0,
+                face_index_capacity: 0,
+                face_index_count: 0,
                 width,
                 height,
             })
@@ -426,7 +439,7 @@ impl SceneRenderer {
     }
 
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
-    pub fn render(&mut self, anim: Anim) -> Vec<u8> {
+    pub fn render(&mut self, anim: Anim, face_pose: &FacePose) -> Vec<u8> {
         use windows::Win32::Graphics::Direct3D11::*;
 
         let pixels_len = (self.width * self.height * 4) as usize;
@@ -495,6 +508,45 @@ impl SceneRenderer {
                     .DrawIndexed(self.back_index_count, self.back_index_offset, 0);
             }
 
+            if self.upload_face(face_pose)
+                && let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer)
+            {
+                let buffers = [Some(vb.clone())];
+                let strides = [std::mem::size_of::<Vertex>() as u32];
+                let offsets = [0u32];
+                self.context.IASetVertexBuffers(
+                    0,
+                    1,
+                    Some(buffers.as_ptr()),
+                    Some(strides.as_ptr()),
+                    Some(offsets.as_ptr()),
+                );
+                self.context.IASetIndexBuffer(
+                    ib,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                    0,
+                );
+                self.context.RSSetState(&self.raster_any);
+                self.context.DrawIndexed(self.face_index_count, 0, 0);
+            }
+
+            // Restore the static buffers for the next frame's first draw.
+            let buffers = [Some(self.vertex_buffer.clone())];
+            let strides = [std::mem::size_of::<Vertex>() as u32];
+            let offsets = [0u32];
+            self.context.IASetVertexBuffers(
+                0,
+                1,
+                Some(buffers.as_ptr()),
+                Some(strides.as_ptr()),
+                Some(offsets.as_ptr()),
+            );
+            self.context.IASetIndexBuffer(
+                &self.index_buffer,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                0,
+            );
+
             self.context.CopyResource(&self.staging, &self.target);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             if self
@@ -516,6 +568,105 @@ impl SceneRenderer {
             self.context.Unmap(&self.staging, 0);
             pixels
         }
+    }
+
+    /// Rebuilds and uploads the face patches; `false` when there is nothing to
+    /// draw.
+    unsafe fn upload_face(&mut self, pose: &FacePose) -> bool {
+        use windows::Win32::Graphics::Direct3D11::*;
+        let mesh = face::build(pose, scene::head_matrix());
+        if mesh.indices.is_empty() {
+            return false;
+        }
+        let vertices: Vec<Vertex> = mesh
+            .positions
+            .iter()
+            .zip(&mesh.colors)
+            .map(|(position, color)| Vertex {
+                position: *position,
+                color: *color,
+                group: scene::GROUP_CAT,
+            })
+            .collect();
+
+        let vertex_bytes = std::mem::size_of_val(vertices.as_slice()) as u32;
+        let index_bytes = std::mem::size_of_val(mesh.indices.as_slice()) as u32;
+        let recreate =
+            self.face_vertex_capacity < vertex_bytes || self.face_index_capacity < index_bytes;
+
+        unsafe {
+            if recreate {
+                let vdesc = D3D11_BUFFER_DESC {
+                    ByteWidth: vertex_bytes.max(self.face_vertex_capacity),
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                };
+                let mut vb = None;
+                if self
+                    ._device
+                    .CreateBuffer(&vdesc, None, Some(&mut vb))
+                    .is_err()
+                {
+                    return false;
+                }
+                self.face_vertex_buffer = vb;
+                self.face_vertex_capacity = vdesc.ByteWidth;
+
+                let idesc = D3D11_BUFFER_DESC {
+                    ByteWidth: index_bytes.max(self.face_index_capacity),
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_INDEX_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                };
+                let mut ib = None;
+                if self
+                    ._device
+                    .CreateBuffer(&idesc, None, Some(&mut ib))
+                    .is_err()
+                {
+                    return false;
+                }
+                self.face_index_buffer = ib;
+                self.face_index_capacity = idesc.ByteWidth;
+            }
+
+            let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer) else {
+                return false;
+            };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if self
+                .context
+                .Map(vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .is_err()
+            {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(
+                vertices.as_ptr() as *const u8,
+                mapped.pData as *mut u8,
+                vertex_bytes as usize,
+            );
+            self.context.Unmap(vb, 0);
+
+            if self
+                .context
+                .Map(ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .is_err()
+            {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(
+                mesh.indices.as_ptr() as *const u8,
+                mapped.pData as *mut u8,
+                index_bytes as usize,
+            );
+            self.context.Unmap(ib, 0);
+            self.face_index_count = mesh.indices.len() as u32;
+        }
+        true
     }
 }
 

@@ -16,6 +16,8 @@ mod wgpu_backend;
 #[cfg(not(windows))]
 pub use wgpu_backend::SceneRenderer;
 
+pub use crate::face::FacePose;
+
 /// Per-frame pose extras the shader applies to the static mesh.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Anim {

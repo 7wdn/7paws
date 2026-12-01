@@ -5,6 +5,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod face;
 mod geometry;
 mod math;
 mod readback;

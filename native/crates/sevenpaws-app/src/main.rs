@@ -56,13 +56,21 @@ fn run_spike(args: &[String]) {
         }
     };
 
+    let petting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     sevenpaws_platform::set_event_sink(event_sender);
-    std::thread::spawn(move || {
-        for event in event_receiver {
-            println!("[7paws] event: {event:?}");
-        }
-    });
+    {
+        let petting = std::sync::Arc::clone(&petting);
+        std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            for event in event_receiver {
+                if let sevenpaws_platform::OverlayEvent::Pet { pressed } = event {
+                    petting.store(pressed, Ordering::Relaxed);
+                }
+                println!("[7paws] event: {event:?}");
+            }
+        });
+    }
 
     {
         let render_running = Arc::clone(&running);
@@ -92,12 +100,13 @@ fn run_spike(args: &[String]) {
         }
 
         let no_render = std::env::var_os("SEVENPAWS_NO_RENDER").is_some();
+        let petting = std::sync::Arc::clone(&petting);
         let handle = std::thread::spawn(move || {
             if no_render {
                 println!("[7paws] renderer disabled for baseline measurement");
                 return;
             }
-            render_loop(window, &render_running, input_events);
+            render_loop(window, &render_running, input_events, petting);
         });
         *handle_slot.lock().unwrap() = Some(handle);
 
@@ -155,6 +164,7 @@ fn render_loop(
     window: sevenpaws_platform::OverlayWindow,
     running: &std::sync::atomic::AtomicBool,
     input: std::sync::mpsc::Receiver<sevenpaws_input::InputEvent>,
+    petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -188,9 +198,12 @@ fn render_loop(
     let mut next_frame = Instant::now();
     let mut frames: u64 = 0;
     let mut anim = sevenpaws_render::scene_render::Anim::default();
-    let mut pose = Pose::new(window);
+    let mut pose = Pose::new(window, petting);
     let mut stats = FrameStats::new();
-    let mut last_presented: Option<sevenpaws_render::scene_render::Anim> = None;
+    let mut last_presented: Option<(
+        sevenpaws_render::scene_render::Anim,
+        sevenpaws_render::scene_render::FacePose,
+    )> = None;
     let simulate = std::env::var_os("SEVENPAWS_TYPING_SIM").is_some();
     if simulate {
         pose.set_simulating(true);
@@ -209,18 +222,23 @@ fn render_loop(
             }
         }
         let got_input = pose.advance(&input, &mut anim, frame_start);
+        let face = pose.face(frame_start);
 
         // The scene is static unless a pose value moved: skipping the render,
         // readback and layered present is what keeps an idle cat at ~0 % CPU.
-        let moved = last_presented.is_none_or(|prev| {
+        let moved = last_presented.is_none_or(|(prev, prev_face)| {
             (prev.paw_left - anim.paw_left).abs() > 0.002
                 || (prev.paw_right - anim.paw_right).abs() > 0.002
                 || (prev.lean - anim.lean).abs() > 0.0005
+                || (prev_face.lid - face.lid).abs() > 0.01
+                || (prev_face.gaze_x - face.gaze_x).abs() > 0.01
+                || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
+                || (prev_face.joy - face.joy).abs() > 0.01
         });
         if moved || got_input {
-            let pixels = renderer.render(anim);
+            let pixels = renderer.render(anim, &face);
             canvas.present(window, &pixels);
-            last_presented = Some(anim);
+            last_presented = Some((anim, face));
             frames += 1;
             if frames == 1 {
                 log_rss("after first frame");
@@ -372,23 +390,66 @@ struct Pose {
     pulse_right: f32,
     lean_target: f32,
     simulating: bool,
+    petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pointer: (f32, f32),
+    joy: f32,
+    joy_target: f32,
+    lid: f32,
+    blink_until: std::time::Instant,
+    blink_at: std::time::Instant,
 }
 
 #[cfg(windows)]
 impl Pose {
-    fn new(window: sevenpaws_platform::OverlayWindow) -> Self {
+    fn new(
+        window: sevenpaws_platform::OverlayWindow,
+        petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             window,
+            petting,
             held: std::collections::HashSet::new(),
             pulse_left: 0.0,
             pulse_right: 0.0,
             lean_target: 0.0,
             simulating: false,
+            pointer: (0.0, 0.0),
+            joy: 0.0,
+            joy_target: 0.0,
+            lid: 0.0,
+            blink_until: std::time::Instant::now(),
+            blink_at: std::time::Instant::now() + std::time::Duration::from_millis(2500),
         }
     }
 
     /// Blocks for at most `max` waiting for the next input event, which the
     /// following `advance` call will consume.
+    /// Eyelids, gaze and cheeks for the current moment.
+    fn face(&mut self, now: std::time::Instant) -> sevenpaws_render::scene_render::FacePose {
+        use std::time::Duration;
+        if now > self.blink_at {
+            self.blink_until = now + Duration::from_millis(130);
+            // 2.6-5.6 s, deterministic enough without pulling in a RNG.
+            let jitter = (now.elapsed().as_millis() % 3000) as f32 / 1000.0;
+            self.blink_at = now + Duration::from_millis(2600 + (jitter * 1000.0) as u64);
+        }
+        let target = if now < self.blink_until { 1.0 } else { 0.0 };
+        self.lid += (target - self.lid) * if target > self.lid { 0.55 } else { 0.30 };
+
+        self.joy_target = if self.petting.load(std::sync::atomic::Ordering::Relaxed) {
+            1.0
+        } else {
+            0.0
+        };
+        self.joy += (self.joy_target - self.joy) * 0.12;
+        sevenpaws_render::scene_render::FacePose {
+            lid: self.lid,
+            gaze_x: (self.pointer.0 * 1.2).clamp(-1.0, 1.0),
+            gaze_y: (self.pointer.1 * 1.3).clamp(-1.0, 1.0),
+            joy: self.joy,
+        }
+    }
+
     fn wait_event(
         &self,
         input: &std::sync::mpsc::Receiver<sevenpaws_input::InputEvent>,
@@ -453,8 +514,9 @@ impl Pose {
                 sevenpaws_input::InputEvent::MouseMoved { x, y } => {
                     if let Some((wx, wy)) = sevenpaws_platform::window_position(self.window) {
                         let nx = (x - wx) as f32 / self.window.width as f32;
-                        let _ = y - wy;
-                        self.lean_target = ((nx * 2.0) - 1.0).clamp(-1.0, 1.0) * 0.10;
+                        let ny = (y - wy) as f32 / self.window.height as f32;
+                        self.pointer = (nx * 2.0 - 1.0, ny * 2.0 - 1.0);
+                        self.lean_target = self.pointer.0.clamp(-1.0, 1.0) * 0.10;
                     }
                 }
             }
@@ -535,7 +597,13 @@ fn run_shot(path: String) {
         paw_right: parse_float("--paw-right").unwrap_or(0.0),
         lean: parse_float("--lean").unwrap_or(0.0),
     };
-    let pixels = renderer.render(anim);
+    let face = sevenpaws_render::scene_render::FacePose {
+        lid: parse_float("--lid").unwrap_or(0.0),
+        gaze_x: parse_float("--gaze-x").unwrap_or(0.0),
+        gaze_y: parse_float("--gaze-y").unwrap_or(0.0),
+        joy: parse_float("--joy").unwrap_or(0.0),
+    };
+    let pixels = renderer.render(anim, &face);
 
     let mut bmp = Vec::with_capacity(54 + (width * height * 3) as usize);
     let row_bytes = width * 3;

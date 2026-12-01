@@ -323,19 +323,24 @@ fn build_body(scene: &mut Scene) {
     }
 }
 
-fn build_head(scene: &mut Scene) {
-    scene.group = GROUP_CAT;
-    let cat = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08));
-    let ball = geometry::uv_sphere(40, 28);
-
-    // Head: the ellipsoid under the head scale (size x width/height).
-    let head_at = cat
+/// Head placement (cat offset, neck height and head scale). The face is
+/// generated against the same matrix.
+pub fn head_matrix() -> Mat4 {
+    Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08))
         * Mat4::from_translation(Vec3::new(0.0, 2.3, 0.1))
         * Mat4::from_scale(Vec3::new(
             (HEAD_SIZE * HEAD_W) as f32,
             (HEAD_SIZE * HEAD_H) as f32,
             HEAD_SIZE as f32,
-        ));
+        ))
+}
+
+fn build_head(scene: &mut Scene) {
+    scene.group = GROUP_CAT;
+    let ball = geometry::uv_sphere(40, 28);
+
+    // Head: the ellipsoid under the head scale (size x width/height).
+    let head_at = head_matrix();
     push(
         scene,
         &ball,
@@ -367,6 +372,22 @@ fn build_head(scene: &mut Scene) {
                 (EAR_SIZE * EAR_T) as f32,
             ));
         push(scene, &ear, ear_at, FUR);
+    }
+
+    push_raw(scene, &crate::face::whiskers(head_at));
+}
+
+/// Appends a pre-built mesh whose vertices are already in world space.
+fn push_raw(scene: &mut Scene, mesh: &crate::face::FaceMesh) {
+    let base = scene.positions.len() as u32;
+    let group = scene.group;
+    for (position, color) in mesh.positions.iter().zip(&mesh.colors) {
+        scene.positions.push(*position);
+        scene.colors.push(*color);
+        scene.groups.push(group);
+    }
+    for index in &mesh.indices {
+        scene.indices.push(base + *index);
     }
 }
 
