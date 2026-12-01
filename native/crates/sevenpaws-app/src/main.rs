@@ -169,22 +169,18 @@ fn render_loop(
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    let mut renderer =
-        match sevenpaws_render::scene_render::SceneRenderer::new(window.width, window.height) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                eprintln!("[7paws] renderer init failed: {err}");
-                return;
-            }
-        };
-    log_rss("after renderer init");
-    let mut canvas = match sevenpaws_platform::LayeredCanvas::new(window.width, window.height) {
-        Ok(canvas) => canvas,
+    let mut renderer = match sevenpaws_render::scene_render::SceneRenderer::new_for_window(
+        window.hwnd_raw(),
+        window.width,
+        window.height,
+    ) {
+        Ok(renderer) => renderer,
         Err(err) => {
-            eprintln!("[7paws] layered canvas init failed: {err}");
+            eprintln!("[7paws] renderer init failed: {err}");
             return;
         }
     };
+    log_rss("after renderer init");
     sevenpaws_platform::set_hit_regions(renderer.hit_regions());
     println!(
         "[7paws] hit regions: {:?}",
@@ -226,9 +222,10 @@ fn render_loop(
         let face = pose.face(frame_start);
         let paws = pose.paws();
 
-        // The scene is static unless a pose value moved: skipping the render,
-        // readback and layered present is what keeps an idle cat at ~0 % CPU.
-        let moved = last_presented.is_none_or(|(prev, prev_face, prev_paws)| {
+        // Uniform-only frames (breathing, head turn) reuse the dynamic mesh;
+        // face/keys/paws changes rebuild it. Nothing at all is drawn when the
+        // pose is completely still.
+        let uniforms_moved = last_presented.is_none_or(|(prev, prev_face, prev_paws)| {
             (prev.lean - anim.lean).abs() > 0.0005
                 || (prev.turn - anim.turn).abs() > 0.001
                 || (prev.nod - anim.nod).abs() > 0.001
@@ -240,10 +237,24 @@ fn render_loop(
                 || paw_moved(prev_paws.left, paws.left)
                 || paw_moved(prev_paws.right, paws.right)
         });
-        if moved || got_input || pose.keys_animating() {
+        let meshes_moved = got_input || pose.keys_animating() || uniforms_moved;
+        let face_changed = last_presented.is_none_or(|(_, prev_face, _)| {
+            (prev_face.lid - face.lid).abs() > 0.01
+                || (prev_face.gaze_x - face.gaze_x).abs() > 0.01
+                || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
+                || (prev_face.joy - face.joy).abs() > 0.01
+        });
+        let paws_changed = last_presented.is_none_or(|(_, _, prev_paws)| {
+            paw_moved(prev_paws.left, paws.left) || paw_moved(prev_paws.right, paws.right)
+        });
+        if meshes_moved {
             let key_pose = pose.key_pose();
-            let pixels = renderer.render(anim, &face, key_pose, &paws);
-            canvas.present(window, &pixels);
+            let rebuild = face_changed
+                || paws_changed
+                || got_input
+                || pose.keys_animating()
+                || last_presented.is_none();
+            let _ = renderer.render(anim, &face, key_pose, &paws, rebuild);
             last_presented = Some((anim, face, paws));
             frames += 1;
             if frames == 1 {
@@ -799,7 +810,7 @@ fn run_shot(path: String) {
             0.76 + 0.44 * lift_right as f64,
         ];
     }
-    let pixels = renderer.render(anim, &face, key_pose, &paws);
+    let pixels = renderer.render(anim, &face, key_pose, &paws, true);
 
     let mut bmp = Vec::with_capacity(54 + (width * height * 3) as usize);
     let row_bytes = width * 3;

@@ -116,6 +116,9 @@ pub struct SceneRenderer {
     raster_back: windows::Win32::Graphics::Direct3D11::ID3D11RasterizerState,
     depth_state: windows::Win32::Graphics::Direct3D11::ID3D11DepthStencilState,
     blend_state: windows::Win32::Graphics::Direct3D11::ID3D11BlendState,
+    /// Present mode (window) draws straight into a DirectComposition swap
+    /// chain; offscreen mode (screenshots) renders to a texture and reads back.
+    swapchain: Option<SwapTarget>,
     hit_regions: Vec<[f32; 4]>,
     /// Face patches regenerate per frame, so they live in a dynamic buffer
     /// drawn with the same pipeline after the static scene.
@@ -129,8 +132,27 @@ pub struct SceneRenderer {
     height: u32,
 }
 
+struct SwapTarget {
+    swapchain: windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    view: windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView,
+    _composition: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
+    _visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+    _target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
+}
+
 impl SceneRenderer {
+    /// Offscreen renderer used for screenshots.
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        Self::build(width, height, None)
+    }
+
+    /// Window renderer: draws into a DirectComposition swap chain, so frames
+    /// go to the desktop without any GPU-to-CPU readback.
+    pub fn new_for_window(hwnd_raw: isize, width: u32, height: u32) -> Result<Self, String> {
+        Self::build(width, height, Some(hwnd_raw))
+    }
+
+    fn build(width: u32, height: u32, window: Option<isize>) -> Result<Self, String> {
         use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
         use windows::Win32::Graphics::Direct3D::{
             D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
@@ -281,6 +303,17 @@ impl SceneRenderer {
                 .map_err(|err| format!("staging texture failed: {err}"))?;
             let staging = staging.ok_or("staging texture missing")?;
 
+            let swapchain = match window {
+                Some(hwnd_raw) => Some(create_swap_target(
+                    &device,
+                    hwnd_raw,
+                    width,
+                    height,
+                    dxgi_format,
+                )?),
+                None => None,
+            };
+
             let mut vertex_blob = None;
             let mut pixel_blob = None;
             let mut errors = None;
@@ -427,6 +460,7 @@ impl SceneRenderer {
                 raster_back,
                 depth_state,
                 blend_state,
+                swapchain,
                 hit_regions,
                 face_vertex_buffer: None,
                 face_index_buffer: None,
@@ -446,12 +480,16 @@ impl SceneRenderer {
     }
 
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
+    /// Draws one frame. `rebuild_meshes` is false while only the uniforms move
+    /// (breathing, head turn): the previous dynamic vertices are reused, which
+    /// is what keeps an idle cat at a few tenths of a percent CPU.
     pub fn render(
         &mut self,
         anim: Anim,
         face_pose: &FacePose,
         key_pose: KeyPose,
         paws: &PawPose,
+        rebuild_meshes: bool,
     ) -> Vec<u8> {
         use windows::Win32::Graphics::Direct3D11::*;
 
@@ -469,14 +507,16 @@ impl SceneRenderer {
                 0,
             );
 
+            let draw_view = match &self.swapchain {
+                Some(swap) => swap.view.clone(),
+                None => self.target_view.clone(),
+            };
             self.context
-                .ClearRenderTargetView(&self.target_view, &[0.0, 0.0, 0.0, 0.0]);
+                .ClearRenderTargetView(&draw_view, &[0.0, 0.0, 0.0, 0.0]);
             self.context
                 .ClearDepthStencilView(&self.depth_view, D3D11_CLEAR_DEPTH.0, 1.0, 0);
-            self.context.OMSetRenderTargets(
-                Some(&[Some(self.target_view.clone())]),
-                Some(&self.depth_view),
-            );
+            self.context
+                .OMSetRenderTargets(Some(&[Some(draw_view.clone())]), Some(&self.depth_view));
             self.context.OMSetDepthStencilState(&self.depth_state, 0);
             self.context
                 .OMSetBlendState(&self.blend_state, None, u32::MAX);
@@ -521,7 +561,10 @@ impl SceneRenderer {
                     .DrawIndexed(self.back_index_count, self.back_index_offset, 0);
             }
 
-            if self.upload_dynamic(face_pose, key_pose, paws, anim)
+            let has_dynamic = self.dyn_front_count > 0 || self.dyn_back_count > 0;
+            let uploaded = (!has_dynamic || rebuild_meshes)
+                && self.upload_dynamic(face_pose, key_pose, paws, anim);
+            if (uploaded || has_dynamic)
                 && let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer)
             {
                 let buffers = [Some(vb.clone())];
@@ -564,6 +607,16 @@ impl SceneRenderer {
                 windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                 0,
             );
+
+            if let Some(swap) = &self.swapchain {
+                // Premultiplied composition surface: DWM blends it with the
+                // desktop; Present(0) does not wait for vsync, the frame loop
+                // paces itself.
+                let _ = swap
+                    .swapchain
+                    .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+                return Vec::new();
+            }
 
             self.context.CopyResource(&self.staging, &self.target);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -748,4 +801,87 @@ unsafe fn create_rasterizer(
             .map_err(|err| format!("rasterizer state failed: {err}"))?;
     }
     state.ok_or_else(|| "rasterizer state missing".into())
+}
+
+/// Builds a premultiplied composition swap chain and roots it in a
+/// DirectComposition target for the window.
+fn create_swap_target(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    hwnd_raw: isize,
+    width: u32,
+    height: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Result<SwapTarget, String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+    use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+        IDXGIFactory2,
+    };
+    use windows::core::Interface;
+    // Safety: every object here is created on the render thread and owns its
+    // own COM reference; the HWND outlives the renderer in the app.
+    unsafe {
+        let factory: IDXGIFactory2 =
+            CreateDXGIFactory1().map_err(|err| format!("CreateDXGIFactory1 failed: {err}"))?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: format,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+            Stereo: windows::core::BOOL(0),
+        };
+        let swapchain = factory
+            .CreateSwapChainForComposition(device, &desc, None)
+            .map_err(|err| format!("CreateSwapChainForComposition failed: {err}"))?;
+
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .map_err(|err| format!("device as IDXGIDevice failed: {err}"))?;
+        let composition: windows::Win32::Graphics::DirectComposition::IDCompositionDevice =
+            DCompositionCreateDevice(&dxgi_device)
+                .map_err(|err| format!("DCompositionCreateDevice failed: {err}"))?;
+        let visual = composition
+            .CreateVisual()
+            .map_err(|err| format!("CreateVisual failed: {err}"))?;
+        visual
+            .SetContent(&swapchain)
+            .map_err(|err| format!("SetContent failed: {err}"))?;
+        let target = composition
+            .CreateTargetForHwnd(HWND(hwnd_raw as *mut _), true)
+            .map_err(|err| format!("CreateTargetForHwnd failed: {err}"))?;
+        target
+            .SetRoot(&visual)
+            .map_err(|err| format!("SetRoot failed: {err}"))?;
+        composition
+            .Commit()
+            .map_err(|err| format!("Composition commit failed: {err}"))?;
+
+        let back: ID3D11Texture2D = swapchain
+            .GetBuffer(0)
+            .map_err(|err| format!("swap chain buffer failed: {err}"))?;
+        let mut view = None;
+        device
+            .CreateRenderTargetView(&back, None, Some(&mut view))
+            .map_err(|err| format!("swap chain view failed: {err}"))?;
+        Ok(SwapTarget {
+            swapchain,
+            view: view.ok_or("swap chain view missing")?,
+            _composition: composition,
+            _visual: visual,
+            _target: target,
+        })
+    }
 }

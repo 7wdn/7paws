@@ -322,6 +322,7 @@ impl SceneRenderer {
         _face: &crate::face::FacePose,
         _keys: crate::keys::KeyPose,
         _paws: &crate::limbs::PawPose,
+        _rebuild_meshes: bool,
     ) -> Vec<u8> {
         // Recompute the projection in case the window size changed.
         self.queue.write_buffer(

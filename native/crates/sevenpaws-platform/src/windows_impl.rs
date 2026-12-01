@@ -3,14 +3,8 @@
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
-};
-use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HDC, HGDIOBJ,
-    ScreenToClient, SelectObject,
-};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
@@ -22,9 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow,
     IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -88,6 +82,11 @@ impl OverlayWindow {
     fn hwnd(&self) -> HWND {
         HWND(self.hwnd_raw as *mut std::ffi::c_void)
     }
+
+    /// The raw HWND for the renderer's DirectComposition swap chain.
+    pub fn hwnd_raw(&self) -> isize {
+        self.hwnd_raw
+    }
 }
 
 pub fn create_overlay(
@@ -105,7 +104,7 @@ pub fn create_overlay(
 
         let (x, y) = position.unwrap_or((120, 120));
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             w!("SevenPawsOverlay"),
             w!("7paws"),
             WS_POPUP,
@@ -395,109 +394,6 @@ pub fn close_after(window: OverlayWindow, seconds: u64) {
             let _ = PostMessageW(Some(window.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     });
-}
-
-pub struct LayeredCanvas {
-    mem_dc: HDC,
-    dib: windows::Win32::Graphics::Gdi::HBITMAP,
-    previous: HGDIOBJ,
-    bits: *mut u8,
-    width: usize,
-    height: usize,
-    row_bytes: usize,
-}
-
-// Safety: the canvas (and its GDI objects) is created on, and only used from,
-// the single render thread that owns it.
-unsafe impl Send for LayeredCanvas {}
-
-impl LayeredCanvas {
-    pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        // Safety: standard GDI setup for an UpdateLayeredWindow surface.
-        unsafe {
-            let mem_dc = CreateCompatibleDC(None);
-            if mem_dc.is_invalid() {
-                return Err("CreateCompatibleDC failed".into());
-            }
-
-            let row_bytes = width as usize * 4;
-            let header = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32), // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            };
-            let info = BITMAPINFO {
-                bmiHeader: header,
-                ..Default::default()
-            };
-
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(Some(mem_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                .map_err(|err| format!("CreateDIBSection failed: {err}"))?;
-            if bits.is_null() {
-                return Err("CreateDIBSection returned no pixels".into());
-            }
-            let previous = SelectObject(mem_dc, HGDIOBJ(dib.0));
-
-            Ok(Self {
-                mem_dc,
-                dib,
-                previous,
-                bits: bits.cast(),
-                width: width as usize,
-                height: height as usize,
-                row_bytes,
-            })
-        }
-    }
-
-    pub fn present(&mut self, window: OverlayWindow, pixels: &[u8]) {
-        debug_assert_eq!(pixels.len(), self.row_bytes * self.height);
-        // Safety: the DIB pixels are owned by this canvas and overwritten wholesale
-        // each frame; the blend mode matches the premultiplied BGRA source.
-        unsafe {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits, pixels.len());
-
-            let size = SIZE {
-                cx: self.width as i32,
-                cy: self.height as i32,
-            };
-            let source = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-
-            let _ = UpdateLayeredWindow(
-                window.hwnd(),
-                Some(HDC(std::ptr::null_mut())),
-                None,
-                Some(&size),
-                Some(self.mem_dc),
-                Some(&source),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-        }
-    }
-}
-
-impl Drop for LayeredCanvas {
-    fn drop(&mut self) {
-        // Safety: releases the GDI objects allocated in `new`.
-        unsafe {
-            let _ = SelectObject(self.mem_dc, self.previous);
-            let _ = DeleteObject(HGDIOBJ(self.dib.0));
-            let _ = DeleteDC(self.mem_dc);
-        }
-    }
 }
 
 /// Current process memory and CPU-time counters, for the Phase 0 metric run.

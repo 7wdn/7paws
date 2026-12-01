@@ -41,25 +41,3 @@ pub fn start_topmost_guard(_window: OverlayWindow) {}
 pub fn close_after(_window: OverlayWindow, _seconds: u64) {}
 
 pub fn run_message_loop() {}
-
-pub struct LayeredCanvas;
-
-impl LayeredCanvas {
-    pub fn new(_width: u32, _height: u32) -> Result<Self, String> {
-        Err("the Phase 0 spike is Windows-only (ADR-N10)".into())
-    }
-
-    pub fn present(&mut self, _window: OverlayWindow, _pixels: &[u8]) {}
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ProcessMetrics {
-    pub working_set_bytes: u64,
-    pub cpu_time_100ns: u64,
-}
-
-impl ProcessMetrics {
-    pub fn sample() -> Self {
-        Self::default()
-    }
-}
