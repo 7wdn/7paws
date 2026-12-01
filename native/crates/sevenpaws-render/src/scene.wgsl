@@ -1,7 +1,9 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
-    /// x: lean, y: head turn, z: head nod, w: breath
-    pose: vec4<f32>,
+    /// x: sideways shear, y: forward shear, z: breath, w: unused
+    body: vec4<f32>,
+    /// x: head turn, y: head nod, z: head tilt, w: unused
+    head: vec4<f32>,
     /// head rotation pivot (world)
     pivot: vec4<f32>,
 };
@@ -22,25 +24,37 @@ struct VertexOut {
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     var p = in.position;
-    // The cat leans toward the cursor around its base and breathes.
-    if (in.group == 3u || in.group == 4u) {
-        let c = cos(u.pose.x);
-        let s = sin(u.pose.x);
-        let d = p.xy - vec2<f32>(0.0, 0.1);
-        p = vec3<f32>(d.x * c - d.y * s, 0.1 + d.x * s + d.y * c, p.z);
-        p = vec3<f32>(p.x, p.y * (1.0 + 0.012 * u.pose.w), p.z * (1.0 + 0.02 * u.pose.w));
+    let sx = u.body.x;
+    let fwd = u.body.y;
+    let breath = u.body.z;
+
+    // The body shears — its base stays planted — and breathes about the desk.
+    if (in.group == 3u) {
+        p = vec3<f32>(
+            p.x + sx * p.y,
+            p.y * (1.0 - fwd * fwd * 0.35) * (1.0 + 0.012 * breath),
+            p.z + fwd * p.y * (1.0 + 0.02 * breath),
+        );
     }
-    // The head turns toward the cursor and nods at the keys.
+
+    // The head travels with the sheared body but keeps its own shape: it turns
+    // on the neck and nods; the shear is undone before the head rotation.
     if (in.group == 4u) {
-        var q = p - u.pivot.xyz;
-        let cy = cos(u.pose.y);
-        let sy = sin(u.pose.y);
+        let lift = vec3<f32>(sx * u.pivot.y, 0.0, fwd * u.pivot.y);
+        var q = p + lift - u.pivot.xyz;
+        q.y = q.y * (1.0 + 0.012 * breath);
+        let cy = cos(u.head.x);
+        let sy = sin(u.head.x);
         q = vec3<f32>(q.x * cy + q.z * sy, q.y, -q.x * sy + q.z * cy);
-        let cx = cos(u.pose.z);
-        let sx = sin(u.pose.z);
-        q = vec3<f32>(q.x, q.y * cx - q.z * sx, q.y * sx + q.z * cx);
+        let cx = cos(u.head.y);
+        let sxr = sin(u.head.y);
+        q = vec3<f32>(q.x, q.y * cx - q.z * sxr, q.y * sxr + q.z * cx);
+        let cz = cos(u.head.z);
+        let sz = sin(u.head.z);
+        q = vec3<f32>(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z);
         p = q + u.pivot.xyz;
     }
+
     var out: VertexOut;
     out.clip = u.view_proj * vec4<f32>(p, 1.0);
     out.color = in.color;

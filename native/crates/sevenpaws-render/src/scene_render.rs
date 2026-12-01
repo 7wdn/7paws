@@ -16,6 +16,7 @@ mod wgpu_backend;
 #[cfg(not(windows))]
 pub use wgpu_backend::SceneRenderer;
 
+pub use crate::ears::EarPose;
 pub use crate::face::FacePose;
 pub use crate::keys::KeyPose;
 pub use crate::limbs::PawPose;
@@ -30,6 +31,7 @@ pub struct Frame<'a> {
     pub paws: PawPose,
     pub tail: TailPose,
     pub mouse: MousePose,
+    pub ears: EarPose,
     /// False while only the uniforms move: reuse the dynamic vertices.
     pub rebuild: bool,
 }
@@ -37,12 +39,16 @@ pub struct Frame<'a> {
 /// Per-frame pose extras the shader applies to the static mesh.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Anim {
-    /// Small body lean toward the cursor, in radians.
-    pub lean: f32,
-    /// Head yaw toward the cursor or the key being pressed.
+    /// Sideways body shear (the base stays planted), as in the reference.
+    pub shear_x: f32,
+    /// Forward body shear toward the keyboard.
+    pub fwd: f32,
+    /// Breathing phase in [-1, 1].
+    pub breath: f32,
+    /// Head yaw: negative looks toward the viewer's left.
     pub turn: f32,
     /// Head pitch: positive looks down at the keyboard.
     pub nod: f32,
-    /// Breathing phase in [-1, 1].
-    pub breath: f32,
+    /// Head roll.
+    pub tilt: f32,
 }

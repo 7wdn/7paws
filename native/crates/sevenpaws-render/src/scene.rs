@@ -25,9 +25,6 @@ const HEAD_SIZE: f64 = 0.86;
 const HEAD_W: f64 = 0.94;
 const HEAD_H: f64 = 1.01;
 const HEAD_R: [f64; 3] = [0.86, 0.66, 0.7];
-const EAR_SIZE: f64 = 1.05;
-const EAR_SPREAD: f64 = 0.95;
-const EAR_T: f64 = 0.5;
 const FOOT_SIZE: f64 = 0.89;
 
 // --- palette (tuxedo: the default coat) ---
@@ -341,27 +338,6 @@ fn build_head(scene: &mut Scene) {
         FUR,
     );
 
-    // Ears: lathed cones seated inside the head, tilted outwards.
-    let ear_spline = spline_table(EAR_POINTS, 120);
-    let ear_points: Vec<(f64, f64)> = (0..29)
-        .map(|i| {
-            let y = i as f64 / 28.0 * 0.588;
-            (spline_lookup(&ear_spline, y).max(0.0), y)
-        })
-        .collect();
-    let ear = geometry::lathe(&ear_points, 32);
-    for side in [-1.0f32, 1.0] {
-        let ear_at = head_at
-            * Mat4::from_translation(Vec3::new(side * (0.46 * EAR_SPREAD) as f32, 0.3, -0.04))
-            * Mat4::from_rotation_z(-side * 0.24)
-            * Mat4::from_scale(Vec3::new(
-                EAR_SIZE as f32,
-                EAR_SIZE as f32,
-                (EAR_SIZE * EAR_T) as f32,
-            ));
-        push(scene, &ear, ear_at, FUR);
-    }
-
     push_raw(scene, &crate::face::whiskers(head_matrix(0.0, 0.0)));
 }
 
@@ -489,15 +465,6 @@ const BACK_Z_POINTS: &[(f64, f64)] = &[
     (1.9, -0.56),
     (2.02, -0.5),
     (2.5, -0.44),
-];
-
-const EAR_POINTS: &[(f64, f64)] = &[
-    (0.0, 0.3),
-    (0.12, 0.285),
-    (0.32, 0.22),
-    (0.48, 0.13),
-    (0.56, 0.062),
-    (0.588, 0.0),
 ];
 
 pub fn view_proj(width: u32, height: u32) -> Mat4 {

@@ -228,8 +228,10 @@ fn render_loop(
         // face/keys/paws changes rebuild it. Nothing at all is drawn when the
         // pose is completely still.
         let uniforms_moved = last_presented.is_none_or(|(prev, prev_face, prev_paws, _)| {
-            (prev.lean - anim.lean).abs() > 0.0005
+            (prev.shear_x - anim.shear_x).abs() > 0.001
+                || (prev.fwd - anim.fwd).abs() > 0.001
                 || (prev.turn - anim.turn).abs() > 0.001
+                || (prev.tilt - anim.tilt).abs() > 0.001
                 || (prev.nod - anim.nod).abs() > 0.001
                 || (prev.breath - anim.breath).abs() > 0.002
                 || (prev_face.lid - face.lid).abs() > 0.01
@@ -269,6 +271,7 @@ fn render_loop(
                 paws,
                 tail: pose.tail(),
                 mouse: pose.mouse_pose(),
+                ears: pose.ears(),
                 rebuild,
             };
             let _ = renderer.render(&frame);
@@ -530,11 +533,20 @@ struct Pose {
     held: std::collections::HashSet<&'static str>,
     left: Paw,
     right: Paw,
-    lean_target: f32,
+    /// Body shear: sideways (arms reaching) and forward (typing).
+    shear: f32,
+    fwd: f32,
+    fwd_goal: f32,
+    /// Eased "pay attention to the mouse" weight.
+    mouse_lean: f32,
     turn: f32,
     nod: f32,
+    tilt: f32,
+    gaze_x: f32,
+    gaze_y: f32,
     look_offset: f64,
     phase: f32,
+    started: std::time::Instant,
     last_input: std::time::Instant,
     asleep: bool,
     tail_down: f32,
@@ -545,6 +557,7 @@ struct Pose {
     key_down: Vec<bool>,
     key_glow: Vec<f32>,
     pointer: (f32, f32),
+    pointer_valid: bool,
     last_mouse: std::time::Instant,
     last_key: std::time::Instant,
     wig_x: f32,
@@ -555,6 +568,12 @@ struct Pose {
     lid: f32,
     blink_until: std::time::Instant,
     blink_at: std::time::Instant,
+    act: Option<&'static str>,
+    act_until: std::time::Instant,
+    next_act: std::time::Instant,
+    tail_sway: f32,
+    ear_flick: f32,
+    ear_relax: f32,
 }
 
 #[cfg(windows)]
@@ -569,11 +588,18 @@ impl Pose {
             held: std::collections::HashSet::new(),
             left: Paw::new(sevenpaws_render::scene_render::PawPose::default().left),
             right: Paw::new(sevenpaws_render::scene_render::PawPose::default().right),
-            lean_target: 0.0,
+            shear: 0.0,
+            fwd: 0.0,
+            fwd_goal: 0.0,
+            mouse_lean: 0.0,
             turn: 0.0,
             nod: 0.0,
+            tilt: 0.0,
+            gaze_x: 0.0,
+            gaze_y: 0.0,
             look_offset: 0.0,
             phase: 0.0,
+            started: std::time::Instant::now(),
             last_input: std::time::Instant::now(),
             asleep: false,
             tail_down: 0.0,
@@ -586,6 +612,7 @@ impl Pose {
             key_down: vec![false; sevenpaws_render::key_count()],
             key_glow: vec![0.0; sevenpaws_render::key_count()],
             pointer: (0.0, 0.0),
+            pointer_valid: false,
             last_mouse: std::time::Instant::now() - std::time::Duration::from_secs(10),
             last_key: std::time::Instant::now() - std::time::Duration::from_secs(10),
             wig_x: 0.0,
@@ -596,6 +623,12 @@ impl Pose {
             lid: 0.0,
             blink_until: std::time::Instant::now(),
             blink_at: std::time::Instant::now() + std::time::Duration::from_millis(2500),
+            act: None,
+            act_until: std::time::Instant::now(),
+            next_act: std::time::Instant::now() + std::time::Duration::from_millis(7000),
+            tail_sway: 0.0,
+            ear_flick: 0.0,
+            ear_relax: 0.0,
         }
     }
 
@@ -625,8 +658,8 @@ impl Pose {
         self.joy += (self.joy_target - self.joy) * 0.12;
         sevenpaws_render::scene_render::FacePose {
             lid: self.lid,
-            gaze_x: (self.pointer.0 * 1.2).clamp(-1.0, 1.0),
-            gaze_y: (self.pointer.1 * 1.3).clamp(-1.0, 1.0),
+            gaze_x: self.gaze_x,
+            gaze_y: self.gaze_y,
             joy: self.joy,
         }
     }
@@ -675,7 +708,15 @@ impl Pose {
     fn tail(&self) -> sevenpaws_render::tail::TailPose {
         sevenpaws_render::tail::TailPose {
             down: self.tail_down,
-            wag: 0.0,
+            wag: if self.act == Some("tail") { 0.9 } else { 0.0 },
+            sway: self.tail_sway,
+        }
+    }
+
+    fn ears(&self) -> sevenpaws_render::ears::EarPose {
+        sevenpaws_render::ears::EarPose {
+            flick: self.ear_flick,
+            relax: self.ear_relax,
         }
     }
 
@@ -783,7 +824,7 @@ impl Pose {
                         let nx = (x - wx) as f32 / self.window.width as f32;
                         let ny = (y - wy) as f32 / self.window.height as f32;
                         self.pointer = (nx * 2.0 - 1.0, ny * 2.0 - 1.0);
-                        self.lean_target = self.pointer.0.clamp(-1.0, 1.0) * 0.10;
+                        self.pointer_valid = true;
                     }
                 }
             }
@@ -792,47 +833,217 @@ impl Pose {
         let decay = (-(dt as f64) * 5.0).exp();
         self.wig_x = (self.wig_x as f64 * decay) as f32;
         self.wig_z = (self.wig_z as f64 * decay) as f32;
-        let mouse_on = !self.asleep
-            && now.duration_since(self.last_mouse) < std::time::Duration::from_millis(1600)
-            && self.last_mouse > self.last_key;
-        let mousing = !self.asleep
-            && now.duration_since(self.last_mouse) < std::time::Duration::from_millis(2200)
-            && self.last_mouse > self.last_key;
-        let mouse_goal = {
-            let pose = self.mouse_pose();
-            let [x, _, z] = pose.position();
-            Some([x, 0.3, z + 0.02])
-        };
-        self.left
-            .update(now, dt, if mouse_on { mouse_goal } else { None });
-        self.right.update(now, dt, None);
-        let _ = mousing;
-        anim.lean += (self.lean_target - anim.lean) * (dt / 0.12).min(1.0);
+        let ease = |speed: f64| 1.0 - (-(dt as f64) * speed).exp();
 
-        // Five minutes without input and the cat falls asleep; sleeping
-        // breaths are slower and the tail curls down.
-        if !self.asleep && now.duration_since(self.last_input).as_secs_f32() > self.sleep_after {
+        let since = |at: std::time::Instant| now.duration_since(at);
+        let typing = since(self.last_key) < std::time::Duration::from_millis(3000);
+        let hover = since(self.last_key) < std::time::Duration::from_millis(900);
+        let asleep = self.asleep;
+        // Paw on the mouse / whole attention on the mouse.
+        let mouse_on = !asleep
+            && since(self.last_mouse) < std::time::Duration::from_millis(1600)
+            && self.last_mouse > self.last_key;
+        let mousing = !asleep
+            && since(self.last_mouse) < std::time::Duration::from_millis(2200)
+            && self.last_mouse > self.last_key;
+        self.mouse_lean += ((mousing as u8 as f32) - self.mouse_lean) * ease(6.0) as f32;
+
+        if !self.asleep && since(self.last_input).as_secs_f32() > self.sleep_after {
             self.asleep = true;
         }
-        self.phase += dt * if self.asleep { 0.9 } else { 1.7 };
-        anim.breath = self.phase.sin();
-        let typing = !self.held.is_empty();
-        let (turn_target, nod_target) = if self.asleep {
-            (0.0, 0.5)
-        } else if typing {
-            (self.look_offset as f32 * 0.3, 0.3)
-        } else {
-            (
-                self.pointer.0 * 0.22,
-                (self.pointer.1 * 0.2).clamp(-0.16, 0.2),
-            )
+
+        // Paws: the mouse paw rests on the mouse, the other one returns to the
+        // desk; while typing both hover over the keys.
+        let mouse_goal = {
+            let [x, _, z] = self.mouse_pose().position();
+            [x, 0.3, z + 0.02]
         };
-        self.turn += (turn_target - self.turn) * (dt * 7.0).min(1.0);
-        self.nod += (nod_target - self.nod) * (dt * 6.0).min(1.0);
+        let hover_goal = |paw: &Paw| {
+            if hover {
+                Some([paw.rest[0] * 2.0, 1.1, 0.9])
+            } else {
+                None
+            }
+        };
+        let left_hover = hover_goal(&self.left);
+        let right_hover = hover_goal(&self.right);
+        self.left.update(
+            now,
+            dt,
+            if mouse_on && self.left.rest[0] < 0.0 {
+                Some(mouse_goal)
+            } else {
+                left_hover
+            },
+        );
+        self.right.update(
+            now,
+            dt,
+            if mouse_on && self.right.rest[0] > 0.0 {
+                Some(mouse_goal)
+            } else {
+                right_hover
+            },
+        );
+
+        // Body: shear toward a far-reaching paw and toward the mouse, lean
+        // forward over the keys while typing. Never from plain cursor motion.
+        let reach = (if self.left.pos[2] > 0.86 {
+            self.left.pos[0] - self.left.rest[0]
+        } else {
+            0.0
+        }) + (if self.right.pos[2] > 0.86 {
+            self.right.pos[0] - self.right.rest[0]
+        } else {
+            0.0
+        });
+        let target_shear = (reach * 0.13).clamp(-0.2, 0.2) as f32 - self.mouse_lean * 0.24;
+        self.shear += (target_shear - self.shear) * ease(9.0) as f32;
+
+        let mut far_z: f64 = 0.0;
+        for paw in [&self.left, &self.right] {
+            if paw.held
+                || since(paw.tap_at.unwrap_or(self.started)) < std::time::Duration::from_millis(260)
+            {
+                far_z = far_z.max(paw.to[2]);
+            }
+        }
+        if far_z > 0.0 {
+            self.fwd_goal = (0.14 + (far_z - 0.92) * 0.32).clamp(0.14, 0.42) as f32;
+        }
+        let fwd_target = if asleep {
+            0.0
+        } else if mousing {
+            0.2
+        } else if hover {
+            self.fwd_goal
+        } else {
+            0.0
+        };
+        self.fwd += (fwd_target - self.fwd) * ease(7.0) as f32;
+
+        // Head: watch the cursor relative to where the head sits on screen.
+        let looking = typing && since(self.last_key) < std::time::Duration::from_millis(1000);
+        let look = if looking {
+            self.look_offset.clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let follow = mousing && self.pointer_valid;
+        let (pdx, pdy) = if follow {
+            let (hx, hy) = sevenpaws_render::head_screen(self.window.width, self.window.height);
+            (self.pointer.0 - hx, self.pointer.1 - hy)
+        } else {
+            (0.0, 0.0)
+        };
+        let turn_target = if asleep {
+            0.0
+        } else if follow {
+            (pdx * 0.5).clamp(-0.4, 0.4)
+        } else if mousing {
+            -0.36
+        } else if looking {
+            look * 0.3
+        } else if self.act == Some("lookL") {
+            -0.45
+        } else if self.act == Some("lookR") {
+            0.45
+        } else if self.pointer_valid && !typing {
+            self.pointer.0.clamp(-1.0, 1.0) * 0.22
+        } else {
+            0.0
+        };
+        let nod_target = if asleep {
+            0.5
+        } else if looking {
+            0.3
+        } else if follow {
+            (pdy * 0.5).clamp(-0.28, 0.4)
+        } else if mousing {
+            0.22
+        } else if self.pointer_valid && !typing {
+            (self.pointer.1 * 0.2).clamp(-0.16, 0.2)
+        } else {
+            0.0
+        };
+        let tilt_target = if asleep {
+            0.16
+        } else if self.act == Some("tilt") {
+            0.2
+        } else if self.joy > 0.05 {
+            (self.joy * 0.1).clamp(-0.2, 0.2)
+        } else {
+            0.0
+        };
+        self.turn += (turn_target - self.turn) * ease(7.0) as f32;
+        self.nod += (nod_target - self.nod) * ease(6.0) as f32;
+        self.tilt += (tilt_target - self.tilt) * ease(5.0) as f32;
+
+        // Eyes: at the cursor (relative), at the pressed key, or at the mouse.
+        let (gx, gy) = if follow {
+            ((pdx * 2.2).clamp(-1.0, 1.0), (pdy * 2.2).clamp(-1.0, 1.0))
+        } else if mousing {
+            (-0.8, 1.0)
+        } else if looking {
+            (look * 0.5, 1.0)
+        } else if self.pointer_valid && !typing {
+            (
+                (self.pointer.0 * 1.2).clamp(-1.0, 1.0),
+                (self.pointer.1 * 1.3).clamp(-1.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        self.gaze_x += (gx - self.gaze_x) * ease(9.0) as f32;
+        self.gaze_y += (gy - self.gaze_y) * ease(9.0) as f32;
+
+        anim.shear_x = self.shear;
+        anim.fwd = self.fwd;
         anim.turn = self.turn;
         anim.nod = self.nod;
-        let tail_target = if self.asleep { 1.0 } else { 0.0 };
-        self.tail_down += (tail_target - self.tail_down) * (dt * 2.6).min(1.0);
+        anim.tilt = self.tilt;
+
+        // Breathing: faster while typing.
+        let rate = if self.asleep { 0.9 } else { 1.7 };
+        self.phase += dt * rate;
+        anim.breath = self.phase.sin();
+
+        // Tail: curls when asleep, sways slowly, wags faster while typing.
+        let tail_target = if asleep { 1.0 } else { 0.0 };
+        self.tail_down += (tail_target - self.tail_down) * ease(2.6) as f32;
+        let t_ms = self.started.elapsed().as_millis() as f64;
+        self.tail_sway = ((t_ms / 900.0).sin() * 0.05 * (1.0 - self.tail_down as f64)
+            + if typing {
+                (t_ms / 160.0).sin() * 0.03
+            } else {
+                0.0
+            }) as f32;
+
+        // Ears: flick during the idle ear action, relax outward when petted.
+        self.ear_flick = if self.act == Some("ear") {
+            let left = self.act_until.saturating_duration_since(now).as_millis() as f64;
+            ((left / 420.0 * std::f64::consts::TAU).sin() * 0.28) as f32
+        } else {
+            0.0
+        };
+        self.ear_relax = if self.joy > 0.5 { 0.2 } else { 0.0 };
+
+        // Idle actions: every 7-15 s a look, a tilt, an ear flick or a tail wag.
+        let calm = !typing
+            && !asleep
+            && self.joy < 0.05
+            && since(self.last_input) > std::time::Duration::from_millis(3500);
+        if calm && now > self.next_act {
+            const POOL: [&str; 5] = ["lookL", "lookR", "tilt", "ear", "tail"];
+            let pick = (now.elapsed().as_millis() as usize / 7) % POOL.len();
+            self.act = Some(POOL[pick]);
+            self.act_until = now + std::time::Duration::from_millis(1700);
+            self.next_act = now + std::time::Duration::from_millis(7000);
+        }
+        if self.act.is_some() && (!calm || now > self.act_until) {
+            self.act = None;
+        }
+
         sevenpaws_render::scene_render::KeyPose::default().decay(
             &mut self.key_glow,
             &self.key_down,
@@ -899,9 +1110,11 @@ fn run_shot(path: String) {
     };
     log_rss("after renderer init (shot)");
     let anim = sevenpaws_render::scene_render::Anim {
-        lean: parse_float("--lean").unwrap_or(0.0),
+        shear_x: parse_float("--shear").unwrap_or(0.0),
+        fwd: parse_float("--fwd").unwrap_or(0.0),
         turn: parse_float("--turn").unwrap_or(0.0),
         nod: parse_float("--nod").unwrap_or(0.0),
+        tilt: parse_float("--tilt").unwrap_or(0.0),
         breath: parse_float("--breath").unwrap_or(0.0),
     };
     let face = sevenpaws_render::scene_render::FacePose {
@@ -942,6 +1155,7 @@ fn run_shot(path: String) {
     let tail_pose = sevenpaws_render::tail::TailPose {
         down: parse_float("--tail-down").unwrap_or(0.0),
         wag: parse_float("--tail-wag").unwrap_or(0.0),
+        sway: 0.0,
     };
     let pixels = renderer.render(&sevenpaws_render::scene_render::Frame {
         anim,
@@ -950,6 +1164,7 @@ fn run_shot(path: String) {
         paws,
         tail: tail_pose,
         mouse: sevenpaws_render::mouse::MousePose::default(),
+        ears: sevenpaws_render::ears::EarPose::default(),
         rebuild: true,
     });
 

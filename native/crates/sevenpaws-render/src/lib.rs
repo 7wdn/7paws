@@ -5,6 +5,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ears;
 pub mod face;
 mod geometry;
 pub mod keys;
@@ -17,6 +18,15 @@ pub mod scene_render;
 pub mod tail;
 
 pub use scene::{key_count, key_index, key_position};
+
+/// Where the head sits on screen, in the same normalized, down-positive
+/// coordinates the cursor is reported in. Used for "watch the cursor".
+pub fn head_screen(width: u32, height: u32) -> (f32, f32) {
+    let view_proj = scene::view_proj(width, height);
+    let p = view_proj * glam::Vec3::new(0.0, 2.3, 0.18).extend(1.0);
+    let n = p.truncate() / p.w;
+    (n.x, -n.y)
+}
 
 use glam::Mat4;
 

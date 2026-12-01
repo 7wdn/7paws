@@ -9,6 +9,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use super::Anim;
+use crate::ears;
 use crate::face;
 use crate::keys;
 use crate::limbs;
@@ -20,7 +21,8 @@ use crate::tail;
 const SHADER: &str = r#"
 cbuffer Uniforms : register(b0) {
     float4x4 view_proj;
-    float4 pose;   // x: lean, y: head turn, z: head nod, w: breath
+    float4 body;   // x: sideways shear, y: forward shear, z: breath
+    float4 head;   // x: turn, y: nod, z: tilt
     float4 pivot;  // head rotation pivot (world)
 };
 
@@ -37,21 +39,26 @@ struct VSOut {
 
 VSOut vs_main(VSIn input) {
     float3 p = input.position;
-    if (input.group == 3u || input.group == 4u) {
-        float c = cos(pose.x);
-        float s = sin(pose.x);
-        float2 d = p.xy - float2(0.0, 0.1);
-        p = float3(d.x * c - d.y * s, 0.1 + d.x * s + d.y * c, p.z);
-        p = float3(p.x, p.y * (1.0 + 0.012 * pose.w), p.z * (1.0 + 0.02 * pose.w));
+    // Body: shear about the desk line plus breathing.
+    if (input.group == 3u) {
+        p = float3(p.x + body.x * p.y,
+                   p.y * (1.0 - body.y * body.y * 0.35) * (1.0 + 0.012 * body.z),
+                   p.z + body.y * p.y * (1.0 + 0.02 * body.z));
     }
+    // Head: rides the sheared body but keeps its shape, then turns and nods.
     if (input.group == 4u) {
-        float3 q = p - pivot.xyz;
-        float cy = cos(pose.y);
-        float sy = sin(pose.y);
+        float3 lift = float3(body.x * pivot.y, 0.0, body.y * pivot.y);
+        float3 q = p + lift - pivot.xyz;
+        q.y *= (1.0 + 0.012 * body.z);
+        float cy = cos(head.x);
+        float sy = sin(head.x);
         q = float3(q.x * cy + q.z * sy, q.y, -q.x * sy + q.z * cy);
-        float cx = cos(pose.z);
-        float sx = sin(pose.z);
-        q = float3(q.x, q.y * cx - q.z * sx, q.y * sx + q.z * cx);
+        float cx = cos(head.y);
+        float sxr = sin(head.y);
+        q = float3(q.x, q.y * cx - q.z * sxr, q.y * sxr + q.z * cx);
+        float cz = cos(head.z);
+        float sz = sin(head.z);
+        q = float3(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z);
         p = q + pivot.xyz;
     }
     VSOut output;
@@ -77,7 +84,8 @@ struct Vertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
-    pose: [f32; 4],
+    body: [f32; 4],
+    head: [f32; 4],
     pivot: [f32; 4],
 }
 
@@ -85,7 +93,8 @@ impl Uniforms {
     fn new(width: u32, height: u32, anim: Anim) -> Self {
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
-            pose: [anim.lean, anim.turn, anim.nod, anim.breath],
+            body: [anim.shear_x, anim.fwd, anim.breath, 0.0],
+            head: [anim.turn, anim.nod, anim.tilt, 0.0],
             pivot: [
                 scene::HEAD_PIVOT[0],
                 scene::HEAD_PIVOT[1],
@@ -645,6 +654,7 @@ impl SceneRenderer {
         dynamic.extend(&limbs::build(&frame.paws));
         dynamic.extend(&tail::build(frame.tail));
         dynamic.extend(&mouse::build(frame.mouse));
+        dynamic.extend(&ears::build(frame.ears));
         if dynamic.is_empty() {
             return false;
         }

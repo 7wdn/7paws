@@ -45,6 +45,8 @@ pub struct TailPose {
     pub down: f32,
     /// Tip wag, roughly -1..1.
     pub wag: f32,
+    /// Whole-tail sway around its root, radians (the reference's idle wag).
+    pub sway: f32,
 }
 
 /// World-space AABB covering both tail poses, for the hit region.
@@ -76,6 +78,18 @@ pub fn build(pose: TailPose) -> DynamicMesh {
         point[1] += (pose.wag as f64).abs() * 0.05 * tip;
     }
 
+    // Idle sway rotates the whole tail around the hip.
+    if pose.sway != 0.0 {
+        let (sin, cos) = (pose.sway as f64).sin_cos();
+        let root = [0.3f64, 0.36, -0.75];
+        for point in &mut points {
+            let dx = point[0] - root[0];
+            let dy = point[1] - root[1];
+            point[0] = root[0] + dx * cos - dy * sin;
+            point[1] = root[1] + dx * sin + dy * cos;
+        }
+    }
+
     let path = |t: f64| geometry::catmull_rom_point(&points, t, 0.5);
     let radius = |t: f64| 0.16 * TAIL_K * (1.0 + 0.7 * (1.0 - math::smooth(0.0, 0.16, t)).powi(2));
     let samples = geometry::sample_curve(path, radius, 48);
@@ -101,6 +115,7 @@ mod tests {
         let down = build(TailPose {
             down: 1.0,
             wag: 0.0,
+            sway: 0.0,
         });
         assert_eq!(up.indices.len(), down.indices.len());
         let up_top = up.positions.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
@@ -117,6 +132,7 @@ mod tests {
         let wag = build(TailPose {
             down: 0.0,
             wag: 1.0,
+            sway: 0.0,
         });
         let drift = still
             .positions
