@@ -196,34 +196,51 @@ fn build_keyboard(scene: &mut Scene) {
         Mat4::from_translation(Vec3::new(base_center_x as f32, 0.0, base_z as f32)),
         BOARD,
     );
+    // Keycaps animate per frame; see `keys::build`.
+}
 
-    for (row_index, row) in ROWS_65.iter().enumerate() {
-        let mut u_start = 0.0;
-        for (code, width) in *row {
-            let span = 1.0;
-            let wx = DESK_DX + (7.5 - (u_start + width / 2.0)) * KB_UNIT;
-            let wz = KB_Z0 + (TOTAL_ROWS - (row_index as f64 + span / 2.0)) * KB_UNIT;
+/// One keycap: its code, where it sits and the colour it returns to.
+#[derive(Clone, Debug)]
+pub struct KeyDef {
+    pub code: &'static str,
+    pub wx: f64,
+    pub wz: f64,
+    pub width: f64,
+    pub base: [f32; 3],
+}
 
-            let mut cap = geometry::rounded_slab(
-                width * KB_UNIT - 0.03,
-                span * KB_UNIT - 0.03,
-                0.035,
-                0.09,
-                6,
-            );
-            for position in &mut cap.positions {
-                position[1] -= 0.045;
+/// The 65% layout in draw order; `keys::build` renders it from this table.
+pub fn keys() -> &'static [KeyDef] {
+    static KEYS: std::sync::OnceLock<Vec<KeyDef>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys = Vec::with_capacity(60);
+        for (row_index, row) in ROWS_65.iter().enumerate() {
+            let mut u_start = 0.0;
+            for (code, width) in *row {
+                let wx = DESK_DX + (7.5 - (u_start + width / 2.0)) * KB_UNIT;
+                let wz = KB_Z0 + (TOTAL_ROWS - (row_index as f64 + 0.5)) * KB_UNIT;
+                keys.push(KeyDef {
+                    code,
+                    wx,
+                    wz,
+                    width: *width,
+                    base: key_color(code, *width),
+                });
+                u_start += width;
             }
-            push(
-                scene,
-                &cap,
-                Mat4::from_translation(Vec3::new(wx as f32, 0.145, wz as f32)),
-                key_color(code, *width),
-            );
-
-            u_start += width;
         }
-    }
+        keys
+    })
+}
+
+/// Number of keys in the 65% layout.
+pub fn key_count() -> usize {
+    keys().len()
+}
+
+/// Index of a DOM key code in [`keys`], if the layout has it.
+pub fn key_index(code: &str) -> Option<usize> {
+    keys().iter().position(|key| key.code == code)
 }
 
 fn key_color(code: &str, width: f64) -> [f32; 3] {

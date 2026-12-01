@@ -10,6 +10,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::Anim;
 use crate::face::{self, FacePose};
+use crate::keys::{self, KeyPose};
 use crate::readback;
 use crate::scene::{self, Scene};
 
@@ -439,7 +440,7 @@ impl SceneRenderer {
     }
 
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
-    pub fn render(&mut self, anim: Anim, face_pose: &FacePose) -> Vec<u8> {
+    pub fn render(&mut self, anim: Anim, face_pose: &FacePose, key_pose: KeyPose) -> Vec<u8> {
         use windows::Win32::Graphics::Direct3D11::*;
 
         let pixels_len = (self.width * self.height * 4) as usize;
@@ -508,7 +509,7 @@ impl SceneRenderer {
                     .DrawIndexed(self.back_index_count, self.back_index_offset, 0);
             }
 
-            if self.upload_face(face_pose)
+            if self.upload_dynamic(face_pose, key_pose)
                 && let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer)
             {
                 let buffers = [Some(vb.clone())];
@@ -570,27 +571,40 @@ impl SceneRenderer {
         }
     }
 
-    /// Rebuilds and uploads the face patches; `false` when there is nothing to
-    /// draw.
-    unsafe fn upload_face(&mut self, pose: &FacePose) -> bool {
+    /// Rebuilds and uploads everything that moves every frame: face patches
+    /// (group CAT, lean) and keycaps (static group). `false` when there is
+    /// nothing to draw.
+    unsafe fn upload_dynamic(&mut self, pose: &FacePose, key_pose: KeyPose) -> bool {
         use windows::Win32::Graphics::Direct3D11::*;
-        let mesh = face::build(pose, scene::head_matrix());
-        if mesh.indices.is_empty() {
-            return false;
-        }
-        let vertices: Vec<Vertex> = mesh
-            .positions
-            .iter()
-            .zip(&mesh.colors)
-            .map(|(position, color)| Vertex {
+        let face_mesh = face::build(pose, scene::head_matrix());
+        let key_mesh = keys::build(scene::keys(), &key_pose);
+
+        let mut vertices: Vec<Vertex> =
+            Vec::with_capacity(face_mesh.positions.len() + key_mesh.positions.len());
+        let mut indices: Vec<u32> =
+            Vec::with_capacity(face_mesh.indices.len() + key_mesh.indices.len());
+        for (position, color) in face_mesh.positions.iter().zip(&face_mesh.colors) {
+            vertices.push(Vertex {
                 position: *position,
                 color: *color,
                 group: scene::GROUP_CAT,
-            })
-            .collect();
-
+            });
+        }
+        indices.extend_from_slice(&face_mesh.indices);
+        let key_base = vertices.len() as u32;
+        for (position, color) in key_mesh.positions.iter().zip(&key_mesh.colors) {
+            vertices.push(Vertex {
+                position: *position,
+                color: *color,
+                group: scene::GROUP_STATIC,
+            });
+        }
+        indices.extend(key_mesh.indices.iter().map(|i| key_base + *i));
+        if indices.is_empty() {
+            return false;
+        }
         let vertex_bytes = std::mem::size_of_val(vertices.as_slice()) as u32;
-        let index_bytes = std::mem::size_of_val(mesh.indices.as_slice()) as u32;
+        let index_bytes = std::mem::size_of_val(indices.as_slice()) as u32;
         let recreate =
             self.face_vertex_capacity < vertex_bytes || self.face_index_capacity < index_bytes;
 
@@ -659,12 +673,12 @@ impl SceneRenderer {
                 return false;
             }
             std::ptr::copy_nonoverlapping(
-                mesh.indices.as_ptr() as *const u8,
+                indices.as_ptr() as *const u8,
                 mapped.pData as *mut u8,
                 index_bytes as usize,
             );
             self.context.Unmap(ib, 0);
-            self.face_index_count = mesh.indices.len() as u32;
+            self.face_index_count = indices.len() as u32;
         }
         true
     }

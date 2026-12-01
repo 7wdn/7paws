@@ -7,10 +7,13 @@
 
 pub mod face;
 mod geometry;
+pub mod keys;
 mod math;
 mod readback;
 mod scene;
 pub mod scene_render;
+
+pub use scene::{key_count, key_index};
 
 /// Prints process RSS during startup probing (Phase 0 metric attribution).
 pub fn rss_probe(stage: &str) {

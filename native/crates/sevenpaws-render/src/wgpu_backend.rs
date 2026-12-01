@@ -316,7 +316,12 @@ impl SceneRenderer {
     ///
     /// The face patches are still Windows-only; the wgpu path draws the static
     /// scene until the macOS pass lands.
-    pub fn render(&mut self, anim: Anim, _face: &crate::face::FacePose) -> Vec<u8> {
+    pub fn render(
+        &mut self,
+        anim: Anim,
+        _face: &crate::face::FacePose,
+        _keys: crate::keys::KeyPose,
+    ) -> Vec<u8> {
         // Recompute the projection in case the window size changed.
         self.queue.write_buffer(
             &self.uniform_buffer,

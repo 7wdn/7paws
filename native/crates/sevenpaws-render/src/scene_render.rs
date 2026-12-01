@@ -17,6 +17,7 @@ mod wgpu_backend;
 pub use wgpu_backend::SceneRenderer;
 
 pub use crate::face::FacePose;
+pub use crate::keys::KeyPose;
 
 /// Per-frame pose extras the shader applies to the static mesh.
 #[derive(Clone, Copy, Debug, Default)]

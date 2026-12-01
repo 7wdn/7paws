@@ -235,8 +235,9 @@ fn render_loop(
                 || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
                 || (prev_face.joy - face.joy).abs() > 0.01
         });
-        if moved || got_input {
-            let pixels = renderer.render(anim, &face);
+        if moved || got_input || pose.keys_animating() {
+            let key_pose = pose.key_pose();
+            let pixels = renderer.render(anim, &face, key_pose);
             canvas.present(window, &pixels);
             last_presented = Some((anim, face));
             frames += 1;
@@ -391,6 +392,8 @@ struct Pose {
     lean_target: f32,
     simulating: bool,
     petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    key_down: Vec<bool>,
+    key_glow: Vec<f32>,
     pointer: (f32, f32),
     joy: f32,
     joy_target: f32,
@@ -413,6 +416,8 @@ impl Pose {
             pulse_right: 0.0,
             lean_target: 0.0,
             simulating: false,
+            key_down: vec![false; sevenpaws_render::key_count()],
+            key_glow: vec![0.0; sevenpaws_render::key_count()],
             pointer: (0.0, 0.0),
             joy: 0.0,
             joy_target: 0.0,
@@ -473,7 +478,11 @@ impl Pose {
     }
 
     fn busy(&self) -> bool {
-        self.simulating || !self.held.is_empty() || self.pulse_left > 0.0 || self.pulse_right > 0.0
+        self.simulating
+            || !self.held.is_empty()
+            || self.pulse_left > 0.0
+            || self.pulse_right > 0.0
+            || self.keys_animating()
     }
 
     fn advance(
@@ -501,6 +510,12 @@ impl Pose {
                         self.held.insert(code);
                     } else {
                         self.held.remove(&code);
+                    }
+                    if let Some(index) = sevenpaws_render::key_index(code) {
+                        self.key_down[index] = down;
+                        if down {
+                            self.key_glow[index] = 1.0;
+                        }
                     }
                 }
                 sevenpaws_input::InputEvent::Tap { left } => {
@@ -546,8 +561,24 @@ impl Pose {
         anim.paw_left += (target_left - anim.paw_left) * (dt / 0.075).min(1.0);
         anim.paw_right += (target_right - anim.paw_right) * (dt / 0.075).min(1.0);
         anim.lean += (self.lean_target - anim.lean) * (dt / 0.12).min(1.0);
+        sevenpaws_render::scene_render::KeyPose::default().decay(
+            &mut self.key_glow,
+            &self.key_down,
+            dt,
+        );
         let _ = now;
         got_input
+    }
+
+    fn key_pose(&self) -> sevenpaws_render::scene_render::KeyPose<'_> {
+        sevenpaws_render::scene_render::KeyPose {
+            down: &self.key_down,
+            glow: &self.key_glow,
+        }
+    }
+
+    fn keys_animating(&self) -> bool {
+        self.key_glow.iter().any(|glow| *glow > 0.0)
     }
 }
 
@@ -603,7 +634,19 @@ fn run_shot(path: String) {
         gaze_y: parse_float("--gaze-y").unwrap_or(0.0),
         joy: parse_float("--joy").unwrap_or(0.0),
     };
-    let pixels = renderer.render(anim, &face);
+    let mut key_down = vec![false; sevenpaws_render::key_count()];
+    let mut key_glow = vec![0.0f32; sevenpaws_render::key_count()];
+    if let Some(code) = parse_value(&std::env::args().skip(1).collect::<Vec<_>>(), "--key")
+        && let Some(index) = sevenpaws_render::key_index(&code)
+    {
+        key_down[index] = true;
+        key_glow[index] = 1.0;
+    }
+    let key_pose = sevenpaws_render::scene_render::KeyPose {
+        down: &key_down,
+        glow: &key_glow,
+    };
+    let pixels = renderer.render(anim, &face, key_pose);
 
     let mut bmp = Vec::with_capacity(54 + (width * height * 3) as usize);
     let row_bytes = width * 3;
