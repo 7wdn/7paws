@@ -19,12 +19,12 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow,
+    IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -163,10 +163,14 @@ pub fn hide(window: OverlayWindow) {
     }
 }
 
-/// Re-asserts topmost every 150 ms so fullscreen-ish windows cannot bury the
-/// pet; it only pokes the Z order, never activates.
+/// Restores topmost after focus changes: a foreground switch re-asserts at
+/// once, and a 900 ms fallback covers anything else. The reference line does
+/// the same and it keeps an idle pet at a few wakeups per second instead of
+/// seven Z-order pokes per second.
 pub fn start_topmost_guard(window: OverlayWindow) {
     std::thread::spawn(move || {
+        let mut last_foreground: isize = 0;
+        let mut last_assert = std::time::Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(150));
             // Safety: handle validity is checked first.
@@ -175,6 +179,12 @@ pub fn start_topmost_guard(window: OverlayWindow) {
                     return;
                 }
                 if !IsWindowVisible(window.hwnd()).as_bool() {
+                    continue;
+                }
+                let foreground = GetForegroundWindow().0 as isize;
+                let switched = foreground != last_foreground;
+                last_foreground = foreground;
+                if !switched && last_assert.elapsed() < Duration::from_millis(900) {
                     continue;
                 }
                 let _ = SetWindowPos(
@@ -186,6 +196,7 @@ pub fn start_topmost_guard(window: OverlayWindow) {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
+                last_assert = std::time::Instant::now();
             }
         }
     });
