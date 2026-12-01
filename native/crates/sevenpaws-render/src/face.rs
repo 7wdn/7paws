@@ -290,10 +290,9 @@ pub(crate) fn push_tube(
     mesh.push(&tube, transform, color, scene::GROUP_CAT);
 }
 
-/// The head matrix the face is generated against; `scene::head_matrix` calls
-/// this so both stay in sync.
-pub fn head_matrix() -> Mat4 {
-    scene::head_matrix()
+/// The head matrix the face is generated against.
+pub fn head_matrix(turn: f32, nod: f32) -> Mat4 {
+    scene::head_matrix(turn, nod)
 }
 
 #[cfg(test)]

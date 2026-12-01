@@ -25,4 +25,10 @@ pub use crate::limbs::PawPose;
 pub struct Anim {
     /// Small body lean toward the cursor, in radians.
     pub lean: f32,
+    /// Head yaw toward the cursor or the key being pressed.
+    pub turn: f32,
+    /// Head pitch: positive looks down at the keyboard.
+    pub nod: f32,
+    /// Breathing phase in [-1, 1].
+    pub breath: f32,
 }

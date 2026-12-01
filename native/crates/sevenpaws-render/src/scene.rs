@@ -59,9 +59,10 @@ pub enum Part {
 }
 
 /// Vertex groups the shader animates: static parts never move; the cat group
-/// leans toward the cursor.
+/// leans and breathes; the head group additionally turns and nods.
 pub const GROUP_STATIC: u32 = 0;
 pub const GROUP_CAT: u32 = 3;
+pub const GROUP_HEAD: u32 = 4;
 
 #[derive(Debug, Default)]
 pub struct Scene {
@@ -339,11 +340,13 @@ fn build_body(scene: &mut Scene) {
     }
 }
 
-/// Head placement (cat offset, neck height and head scale). The face is
-/// generated against the same matrix.
-pub fn head_matrix() -> Mat4 {
+/// Head placement (cat offset, neck height, head scale) including the current
+/// turn and nod. The face is generated against the same matrix.
+pub fn head_matrix(turn: f32, nod: f32) -> Mat4 {
     Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08))
         * Mat4::from_translation(Vec3::new(0.0, 2.3, 0.1))
+        * Mat4::from_rotation_x(nod)
+        * Mat4::from_rotation_y(turn)
         * Mat4::from_scale(Vec3::new(
             (HEAD_SIZE * HEAD_W) as f32,
             (HEAD_SIZE * HEAD_H) as f32,
@@ -351,12 +354,15 @@ pub fn head_matrix() -> Mat4 {
         ))
 }
 
+/// World-space pivot the head rotates around (the neck top).
+pub const HEAD_PIVOT: [f32; 3] = [0.0, 2.3, 0.18];
+
 fn build_head(scene: &mut Scene) {
-    scene.group = GROUP_CAT;
+    scene.group = GROUP_HEAD;
     let ball = geometry::uv_sphere(40, 28);
 
     // Head: the ellipsoid under the head scale (size x width/height).
-    let head_at = head_matrix();
+    let head_at = head_matrix(0.0, 0.0);
     push(
         scene,
         &ball,
@@ -390,7 +396,7 @@ fn build_head(scene: &mut Scene) {
         push(scene, &ear, ear_at, FUR);
     }
 
-    push_raw(scene, &crate::face::whiskers(head_at));
+    push_raw(scene, &crate::face::whiskers(head_matrix(0.0, 0.0)));
 }
 
 /// Appends a pre-built mesh whose vertices are already in world space.

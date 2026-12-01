@@ -18,7 +18,8 @@ use crate::scene::{self, Scene};
 const SHADER: &str = r#"
 cbuffer Uniforms : register(b0) {
     float4x4 view_proj;
-    float4 lean;
+    float4 pose;   // x: lean, y: head turn, z: head nod, w: breath
+    float4 pivot;  // head rotation pivot (world)
 };
 
 struct VSIn {
@@ -34,11 +35,22 @@ struct VSOut {
 
 VSOut vs_main(VSIn input) {
     float3 p = input.position;
-    if (input.group == 3u) {
-        float c = cos(lean.x);
-        float s = sin(lean.x);
+    if (input.group == 3u || input.group == 4u) {
+        float c = cos(pose.x);
+        float s = sin(pose.x);
         float2 d = p.xy - float2(0.0, 0.1);
         p = float3(d.x * c - d.y * s, 0.1 + d.x * s + d.y * c, p.z);
+        p = float3(p.x, p.y * (1.0 + 0.012 * pose.w), p.z * (1.0 + 0.02 * pose.w));
+    }
+    if (input.group == 4u) {
+        float3 q = p - pivot.xyz;
+        float cy = cos(pose.y);
+        float sy = sin(pose.y);
+        q = float3(q.x * cy + q.z * sy, q.y, -q.x * sy + q.z * cy);
+        float cx = cos(pose.z);
+        float sx = sin(pose.z);
+        q = float3(q.x, q.y * cx - q.z * sx, q.y * sx + q.z * cx);
+        p = q + pivot.xyz;
     }
     VSOut output;
     output.clip = mul(view_proj, float4(p, 1.0));
@@ -63,14 +75,21 @@ struct Vertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
-    lean: [f32; 4],
+    pose: [f32; 4],
+    pivot: [f32; 4],
 }
 
 impl Uniforms {
     fn new(width: u32, height: u32, anim: Anim) -> Self {
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
-            lean: [anim.lean, 0.0, 0.0, 0.0],
+            pose: [anim.lean, anim.turn, anim.nod, anim.breath],
+            pivot: [
+                scene::HEAD_PIVOT[0],
+                scene::HEAD_PIVOT[1],
+                scene::HEAD_PIVOT[2],
+                0.0,
+            ],
         }
     }
 }
@@ -502,7 +521,7 @@ impl SceneRenderer {
                     .DrawIndexed(self.back_index_count, self.back_index_offset, 0);
             }
 
-            if self.upload_dynamic(face_pose, key_pose, paws)
+            if self.upload_dynamic(face_pose, key_pose, paws, anim)
                 && let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer)
             {
                 let buffers = [Some(vb.clone())];
@@ -577,9 +596,10 @@ impl SceneRenderer {
         pose: &FacePose,
         key_pose: KeyPose,
         paws: &PawPose,
+        anim: Anim,
     ) -> bool {
         use windows::Win32::Graphics::Direct3D11::*;
-        let mut dynamic = face::build(pose, scene::head_matrix());
+        let mut dynamic = face::build(pose, scene::head_matrix(anim.turn, anim.nod));
         dynamic.extend(&keys::build(scene::keys(), &key_pose));
         dynamic.extend(&limbs::build(paws));
         if dynamic.is_empty() {

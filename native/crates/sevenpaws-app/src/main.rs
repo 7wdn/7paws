@@ -230,6 +230,9 @@ fn render_loop(
         // readback and layered present is what keeps an idle cat at ~0 % CPU.
         let moved = last_presented.is_none_or(|(prev, prev_face, prev_paws)| {
             (prev.lean - anim.lean).abs() > 0.0005
+                || (prev.turn - anim.turn).abs() > 0.001
+                || (prev.nod - anim.nod).abs() > 0.001
+                || (prev.breath - anim.breath).abs() > 0.002
                 || (prev_face.lid - face.lid).abs() > 0.01
                 || (prev_face.gaze_x - face.gaze_x).abs() > 0.01
                 || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
@@ -483,6 +486,10 @@ struct Pose {
     left: Paw,
     right: Paw,
     lean_target: f32,
+    turn: f32,
+    nod: f32,
+    look_offset: f64,
+    phase: f32,
     simulating: bool,
     petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
     key_down: Vec<bool>,
@@ -508,6 +515,10 @@ impl Pose {
             left: Paw::new(sevenpaws_render::scene_render::PawPose::default().left),
             right: Paw::new(sevenpaws_render::scene_render::PawPose::default().right),
             lean_target: 0.0,
+            turn: 0.0,
+            nod: 0.0,
+            look_offset: 0.0,
+            phase: 0.0,
             simulating: false,
             key_down: vec![false; sevenpaws_render::key_count()],
             key_glow: vec![0.0; sevenpaws_render::key_count()],
@@ -619,6 +630,9 @@ impl Pose {
                         if code == "Space" {
                             x += if paw.side_left { -0.3 } else { 0.3 };
                         }
+                        // Eyes follow the key: remember its offset from the
+                        // keyboard centre (0 = middle of the board).
+                        self.look_offset = ((x - 0.2825) / 1.35).clamp(-1.0, 1.0);
                         paw.strike([x, 0.29, z], now);
                         paw.held = true;
                     }
@@ -664,6 +678,24 @@ impl Pose {
         self.left.update(now, dt);
         self.right.update(now, dt);
         anim.lean += (self.lean_target - anim.lean) * (dt / 0.12).min(1.0);
+
+        // Breathing keeps the cat alive at idle; the head turns toward the
+        // key being pressed or toward the resting cursor.
+        self.phase += dt * 1.7;
+        anim.breath = self.phase.sin();
+        let typing = !self.held.is_empty();
+        let (turn_target, nod_target) = if typing {
+            (self.look_offset as f32 * 0.3, 0.3)
+        } else {
+            (
+                self.pointer.0 * 0.22,
+                (self.pointer.1 * 0.2).clamp(-0.16, 0.2),
+            )
+        };
+        self.turn += (turn_target - self.turn) * (dt * 7.0).min(1.0);
+        self.nod += (nod_target - self.nod) * (dt * 6.0).min(1.0);
+        anim.turn = self.turn;
+        anim.nod = self.nod;
         sevenpaws_render::scene_render::KeyPose::default().decay(
             &mut self.key_glow,
             &self.key_down,
@@ -728,6 +760,9 @@ fn run_shot(path: String) {
     log_rss("after renderer init (shot)");
     let anim = sevenpaws_render::scene_render::Anim {
         lean: parse_float("--lean").unwrap_or(0.0),
+        turn: parse_float("--turn").unwrap_or(0.0),
+        nod: parse_float("--nod").unwrap_or(0.0),
+        breath: parse_float("--breath").unwrap_or(0.0),
     };
     let face = sevenpaws_render::scene_render::FacePose {
         lid: parse_float("--lid").unwrap_or(0.0),
