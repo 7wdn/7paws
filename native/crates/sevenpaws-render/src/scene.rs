@@ -29,7 +29,6 @@ const EAR_SIZE: f64 = 1.05;
 const EAR_SPREAD: f64 = 0.95;
 const EAR_T: f64 = 0.5;
 const FOOT_SIZE: f64 = 0.89;
-const TAIL_K: f64 = 0.73;
 
 // --- palette (tuxedo: the default coat) ---
 const FUR: [f32; 3] = hex(0x151515);
@@ -82,9 +81,9 @@ impl Scene {
         let mut scene = Scene::default();
         with_part(&mut scene, Part::Body, build_body);
         with_part(&mut scene, Part::Head, build_head);
-        with_part(&mut scene, Part::Tail, build_tail);
         with_part(&mut scene, Part::Keyboard, build_keyboard);
         with_part(&mut scene, Part::Mouse, build_mouse);
+        scene.parts.push((Part::Tail, crate::tail::bounds()));
         scene.parts.sort_by_key(|(part, _)| *part);
         scene
     }
@@ -413,29 +412,6 @@ fn push_raw(scene: &mut Scene, mesh: &crate::DynamicMesh) {
 
 /// Tail: a Catmull-Rom sausage that starts inside the hip and tapers to a
 /// rounded tip, under the cat matrix.
-fn build_tail(scene: &mut Scene) {
-    scene.group = GROUP_CAT;
-    const TAIL_POINTS: &[[f64; 3]] = &[
-        [0.3, 0.36, -0.75],
-        [0.82, 0.2, -0.64],
-        [1.16, 0.3, -0.5],
-        [1.3, 0.58, -0.42],
-        [1.46, 0.8, -0.37],
-        [1.66, 0.87, -0.35],
-    ];
-    let path = |t: f64| geometry::catmull_rom_point(TAIL_POINTS, t, 0.5);
-    let radius = |t: f64| 0.16 * TAIL_K * (1.0 + 0.7 * (1.0 - math::smooth(0.0, 0.16, t)).powi(2));
-    let samples = geometry::sample_curve(path, radius, 48);
-    let mesh = geometry::tube(&samples, [0.0, 0.0, 1.0], 14, 5);
-    push(
-        scene,
-        &mesh,
-        Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08)),
-        FUR,
-    );
-}
-
-// --- 65% layout rows: (code, width in units) ---
 const ROWS_65: &[&[(&str, f64)]] = &[
     &[
         ("Backquote", 1.0),

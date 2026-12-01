@@ -200,6 +200,7 @@ fn render_loop(
         sevenpaws_render::scene_render::Anim,
         sevenpaws_render::scene_render::FacePose,
         sevenpaws_render::scene_render::PawPose,
+        f32,
     )> = None;
     let simulate = std::env::var_os("SEVENPAWS_TYPING_SIM").is_some();
     if simulate {
@@ -225,7 +226,7 @@ fn render_loop(
         // Uniform-only frames (breathing, head turn) reuse the dynamic mesh;
         // face/keys/paws changes rebuild it. Nothing at all is drawn when the
         // pose is completely still.
-        let uniforms_moved = last_presented.is_none_or(|(prev, prev_face, prev_paws)| {
+        let uniforms_moved = last_presented.is_none_or(|(prev, prev_face, prev_paws, _)| {
             (prev.lean - anim.lean).abs() > 0.0005
                 || (prev.turn - anim.turn).abs() > 0.001
                 || (prev.nod - anim.nod).abs() > 0.001
@@ -237,25 +238,29 @@ fn render_loop(
                 || paw_moved(prev_paws.left, paws.left)
                 || paw_moved(prev_paws.right, paws.right)
         });
-        let meshes_moved = got_input || pose.keys_animating() || uniforms_moved;
-        let face_changed = last_presented.is_none_or(|(_, prev_face, _)| {
+        let face_changed = last_presented.is_none_or(|(_, prev_face, _, _)| {
             (prev_face.lid - face.lid).abs() > 0.01
                 || (prev_face.gaze_x - face.gaze_x).abs() > 0.01
                 || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
                 || (prev_face.joy - face.joy).abs() > 0.01
         });
-        let paws_changed = last_presented.is_none_or(|(_, _, prev_paws)| {
+        let paws_changed = last_presented.is_none_or(|(_, _, prev_paws, _)| {
             paw_moved(prev_paws.left, paws.left) || paw_moved(prev_paws.right, paws.right)
         });
+        let tail_changed = last_presented
+            .is_none_or(|(_, _, _, prev_tail)| (prev_tail - pose.tail_down).abs() > 0.004);
+        let meshes_moved = got_input || pose.keys_animating() || uniforms_moved || tail_changed;
         if meshes_moved {
             let key_pose = pose.key_pose();
             let rebuild = face_changed
                 || paws_changed
+                || tail_changed
                 || got_input
                 || pose.keys_animating()
                 || last_presented.is_none();
-            let _ = renderer.render(anim, &face, key_pose, &paws, rebuild);
-            last_presented = Some((anim, face, paws));
+            let tail_pose = pose.tail();
+            let _ = renderer.render(anim, &face, key_pose, &paws, tail_pose, rebuild);
+            last_presented = Some((anim, face, paws, pose.tail_down));
             frames += 1;
             if frames == 1 {
                 log_rss("after first frame");
@@ -263,10 +268,12 @@ fn render_loop(
             stats.record(frame_start.elapsed(), pose.busy());
         }
 
-        // Busy frames run at 60 fps; a resting cat idles at ~18 fps, which is
-        // enough for the breathing loop and keeps the CPU near zero.
+        // Busy frames run at 60 fps; a resting cat idles at ~18 fps and a
+        // sleeping one at ~12 fps, as the reference schedules them.
         let budget = if pose.busy() {
             Duration::from_millis(16)
+        } else if pose.is_asleep() {
+            Duration::from_millis(85)
         } else {
             Duration::from_millis(55)
         };
@@ -501,6 +508,10 @@ struct Pose {
     nod: f32,
     look_offset: f64,
     phase: f32,
+    last_input: std::time::Instant,
+    asleep: bool,
+    tail_down: f32,
+    sleep_after: f32,
     simulating: bool,
     petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
     key_down: Vec<bool>,
@@ -530,6 +541,13 @@ impl Pose {
             nod: 0.0,
             look_offset: 0.0,
             phase: 0.0,
+            last_input: std::time::Instant::now(),
+            asleep: false,
+            tail_down: 0.0,
+            sleep_after: std::env::var("SEVENPAWS_SLEEP_SECS")
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(300.0),
             simulating: false,
             key_down: vec![false; sevenpaws_render::key_count()],
             key_glow: vec![0.0; sevenpaws_render::key_count()],
@@ -553,7 +571,11 @@ impl Pose {
             let jitter = (now.elapsed().as_millis() % 3000) as f32 / 1000.0;
             self.blink_at = now + Duration::from_millis(2600 + (jitter * 1000.0) as u64);
         }
-        let target = if now < self.blink_until { 1.0 } else { 0.0 };
+        let target = if self.asleep || now < self.blink_until {
+            1.0
+        } else {
+            0.0
+        };
         self.lid += (target - self.lid) * if target > self.lid { 0.55 } else { 0.30 };
 
         self.joy_target = if self.petting.load(std::sync::atomic::Ordering::Relaxed) {
@@ -596,6 +618,13 @@ impl Pose {
         self.simulating || self.left.busy() || self.right.busy() || self.keys_animating()
     }
 
+    fn tail(&self) -> sevenpaws_render::tail::TailPose {
+        sevenpaws_render::tail::TailPose {
+            down: self.tail_down,
+            wag: 0.0,
+        }
+    }
+
     fn paws(&self) -> sevenpaws_render::scene_render::PawPose {
         sevenpaws_render::scene_render::PawPose {
             left: self.left.pos,
@@ -613,6 +642,12 @@ impl Pose {
         let mut got_input = false;
         while let Ok(event) = input.try_recv() {
             got_input = true;
+            self.last_input = now;
+            if self.asleep {
+                self.asleep = false;
+                self.blink_until = now + std::time::Duration::from_millis(320);
+                self.blink_at = now + std::time::Duration::from_millis(620);
+            }
             match event {
                 sevenpaws_input::InputEvent::Key { code, down } => {
                     // Screen-right paw is the owner's left hand: the keyboard
@@ -690,12 +725,17 @@ impl Pose {
         self.right.update(now, dt);
         anim.lean += (self.lean_target - anim.lean) * (dt / 0.12).min(1.0);
 
-        // Breathing keeps the cat alive at idle; the head turns toward the
-        // key being pressed or toward the resting cursor.
-        self.phase += dt * 1.7;
+        // Five minutes without input and the cat falls asleep; sleeping
+        // breaths are slower and the tail curls down.
+        if !self.asleep && now.duration_since(self.last_input).as_secs_f32() > self.sleep_after {
+            self.asleep = true;
+        }
+        self.phase += dt * if self.asleep { 0.9 } else { 1.7 };
         anim.breath = self.phase.sin();
         let typing = !self.held.is_empty();
-        let (turn_target, nod_target) = if typing {
+        let (turn_target, nod_target) = if self.asleep {
+            (0.0, 0.5)
+        } else if typing {
             (self.look_offset as f32 * 0.3, 0.3)
         } else {
             (
@@ -707,12 +747,13 @@ impl Pose {
         self.nod += (nod_target - self.nod) * (dt * 6.0).min(1.0);
         anim.turn = self.turn;
         anim.nod = self.nod;
+        let tail_target = if self.asleep { 1.0 } else { 0.0 };
+        self.tail_down += (tail_target - self.tail_down) * (dt * 2.6).min(1.0);
         sevenpaws_render::scene_render::KeyPose::default().decay(
             &mut self.key_glow,
             &self.key_down,
             dt,
         );
-        let _ = now;
         got_input
     }
 
@@ -721,6 +762,10 @@ impl Pose {
             down: &self.key_down,
             glow: &self.key_glow,
         }
+    }
+
+    fn is_asleep(&self) -> bool {
+        self.asleep
     }
 
     fn keys_animating(&self) -> bool {
@@ -810,7 +855,11 @@ fn run_shot(path: String) {
             0.76 + 0.44 * lift_right as f64,
         ];
     }
-    let pixels = renderer.render(anim, &face, key_pose, &paws, true);
+    let tail_pose = sevenpaws_render::tail::TailPose {
+        down: parse_float("--tail-down").unwrap_or(0.0),
+        wag: parse_float("--tail-wag").unwrap_or(0.0),
+    };
+    let pixels = renderer.render(anim, &face, key_pose, &paws, tail_pose, true);
 
     let mut bmp = Vec::with_capacity(54 + (width * height * 3) as usize);
     let row_bytes = width * 3;

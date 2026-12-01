@@ -14,6 +14,7 @@ use crate::keys::{self, KeyPose};
 use crate::limbs::{self, PawPose};
 use crate::readback;
 use crate::scene::{self, Scene};
+use crate::tail::{self, TailPose};
 
 const SHADER: &str = r#"
 cbuffer Uniforms : register(b0) {
@@ -489,6 +490,7 @@ impl SceneRenderer {
         face_pose: &FacePose,
         key_pose: KeyPose,
         paws: &PawPose,
+        tail_pose: TailPose,
         rebuild_meshes: bool,
     ) -> Vec<u8> {
         use windows::Win32::Graphics::Direct3D11::*;
@@ -563,7 +565,7 @@ impl SceneRenderer {
 
             let has_dynamic = self.dyn_front_count > 0 || self.dyn_back_count > 0;
             let uploaded = (!has_dynamic || rebuild_meshes)
-                && self.upload_dynamic(face_pose, key_pose, paws, anim);
+                && self.upload_dynamic(face_pose, key_pose, paws, tail_pose, anim);
             if (uploaded || has_dynamic)
                 && let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer)
             {
@@ -649,12 +651,14 @@ impl SceneRenderer {
         pose: &FacePose,
         key_pose: KeyPose,
         paws: &PawPose,
+        tail_pose: TailPose,
         anim: Anim,
     ) -> bool {
         use windows::Win32::Graphics::Direct3D11::*;
         let mut dynamic = face::build(pose, scene::head_matrix(anim.turn, anim.nod));
         dynamic.extend(&keys::build(scene::keys(), &key_pose));
         dynamic.extend(&limbs::build(paws));
+        dynamic.extend(&tail::build(tail_pose));
         if dynamic.is_empty() {
             return false;
         }
