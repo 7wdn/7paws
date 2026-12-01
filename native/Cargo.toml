@@ -38,6 +38,8 @@ sevenpaws-integrations = { path = "crates/sevenpaws-integrations" }
 # windows is pinned to the known-good API baseline; upgrades are tracked separately.
 wgpu = "=30.0.2"
 pollster = "=1.0.3"
+glam = "=0.34.3"
+bytemuck = { version = "=1.25.2", features = ["derive"] }
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

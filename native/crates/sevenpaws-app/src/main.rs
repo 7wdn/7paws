@@ -14,6 +14,10 @@ fn main() {
             run_spike(&args);
             return;
         }
+        if let Some(path) = parse_value(&args, "--shot") {
+            run_shot(path);
+            return;
+        }
     }
 
     #[cfg(not(windows))]
@@ -73,13 +77,14 @@ fn render_loop(window: sevenpaws_platform::OverlayWindow, running: &std::sync::a
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    let mut renderer = match sevenpaws_render::spike::Offscreen::new(window.width, window.height) {
-        Ok(renderer) => renderer,
-        Err(err) => {
-            eprintln!("[7paws] renderer init failed: {err}");
-            return;
-        }
-    };
+    let mut renderer =
+        match sevenpaws_render::scene_render::SceneRenderer::new(window.width, window.height) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                eprintln!("[7paws] renderer init failed: {err}");
+                return;
+            }
+        };
     let mut canvas = match sevenpaws_platform::LayeredCanvas::new(window.width, window.height) {
         Ok(canvas) => canvas,
         Err(err) => {
@@ -93,8 +98,7 @@ fn render_loop(window: sevenpaws_platform::OverlayWindow, running: &std::sync::a
     let mut frames: u64 = 0;
 
     while running.load(Ordering::Acquire) {
-        // Premultiplied amber at ~55% alpha: visibly translucent over the desktop.
-        let pixels = renderer.clear_with([0.45, 0.16, 0.05, 0.55]);
+        let pixels = renderer.render();
         canvas.present(window, &pixels);
         frames += 1;
         if frames.is_multiple_of(60) {
@@ -118,4 +122,64 @@ fn parse_seconds(args: &[String]) -> Option<u64> {
         .position(|arg| arg == "--seconds")
         .and_then(|index| args.get(index + 1))
         .and_then(|value| value.parse().ok())
+}
+
+#[cfg(windows)]
+fn parse_value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+}
+
+/// Renders one frame offscreen and writes a 24-bit BMP composited over white,
+/// so the layout can be compared against captures without a desktop.
+#[cfg(windows)]
+fn run_shot(path: String) {
+    let (width, height) = parse_value(&std::env::args().skip(1).collect::<Vec<_>>(), "--size")
+        .and_then(|value| {
+            let (w, h) = value.split_once('x')?;
+            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+        })
+        .unwrap_or((660, 480));
+
+    let mut renderer = match sevenpaws_render::scene_render::SceneRenderer::new(width, height) {
+        Ok(renderer) => renderer,
+        Err(err) => {
+            eprintln!("[7paws] renderer init failed: {err}");
+            std::process::exit(1);
+        }
+    };
+    let pixels = renderer.render();
+
+    let mut bmp = Vec::with_capacity(54 + (width * height * 3) as usize);
+    let row_bytes = width * 3;
+    let padding = (4 - row_bytes % 4) % 4;
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(54 + (row_bytes + padding) * height).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(width as i32).to_le_bytes());
+    bmp.extend_from_slice(&(height as i32).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 24]);
+    for row in (0..height).rev() {
+        for col in 0..width {
+            let i = ((row * width + col) * 4) as usize;
+            let a = pixels[i + 3] as f32 / 255.0;
+            for channel in 0..3 {
+                let premultiplied = pixels[i + channel] as f32;
+                let composited = premultiplied + (1.0 - a) * 255.0;
+                bmp.push(composited.round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        bmp.extend(std::iter::repeat_n(0u8, padding as usize));
+    }
+
+    match std::fs::write(&path, &bmp) {
+        Ok(()) => println!("[7paws] wrote {path} ({width}x{height})"),
+        Err(err) => eprintln!("[7paws] failed to write {path}: {err}"),
+    }
 }
