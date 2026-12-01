@@ -651,7 +651,12 @@ impl SceneRenderer {
         use windows::Win32::Graphics::Direct3D11::*;
         let mut dynamic = face::build(&frame.face, face::head_matrix());
         dynamic.extend(&keys::build(scene::keys(), &frame.keys));
-        dynamic.extend(&limbs::build(&frame.paws));
+        dynamic.extend(&limbs::build(
+            &frame.paws,
+            frame.anim.shear_x,
+            frame.anim.fwd,
+            frame.anim.breath,
+        ));
         dynamic.extend(&tail::build(frame.tail));
         dynamic.extend(&mouse::build(frame.mouse));
         dynamic.extend(&ears::build(frame.ears));

@@ -458,7 +458,7 @@ impl Paw {
         self.landed = false;
     }
 
-    fn update(&mut self, now: std::time::Instant, dt: f32, hover: Option<[f64; 3]>) {
+    fn update(&mut self, now: std::time::Instant, dt: f32, goal: Option<([f64; 3], f64)>) {
         // The system can miss a key-up (another window grabbing focus, a
         // virtual keyboard): never hold a paw down for more than 1.4 s.
         if let Some(at) = self.held_at
@@ -498,9 +498,9 @@ impl Paw {
                     self.pos[axis] += (self.to[axis] - self.pos[axis]) * ease(30.0);
                 }
                 self.pos[1] += (self.to[1] - 0.04 - self.pos[1]) * ease(30.0);
-            } else if let Some(goal) = hover.filter(|_| since > STRIKE + 110.0) {
+            } else if let Some((goal, speed)) = goal.filter(|_| since > STRIKE + 110.0) {
                 for axis in 0..3 {
-                    self.pos[axis] += (goal[axis] - self.pos[axis]) * ease(16.0);
+                    self.pos[axis] += (goal[axis] - self.pos[axis]) * ease(speed);
                 }
             } else if since > STRIKE + 110.0 {
                 for axis in 0..3 {
@@ -858,33 +858,34 @@ impl Pose {
             let [x, _, z] = self.mouse_pose().position();
             [x, 0.3, z + 0.02]
         };
-        let hover_goal = |paw: &Paw| {
+        // The mouse sits under the owner's right hand, so the screen-left paw
+        // works it (the reference's MOUSE_PAW = 'L').
+        let mouse_paw_left = true;
+        let t_secs = self.started.elapsed().as_secs_f64();
+        let hover_goal = |paw: &Paw, phase: f64| {
             if hover {
-                Some([paw.rest[0] * 2.0, 1.1, 0.9])
+                let bob = (t_secs * 1000.0 / 240.0 + phase).sin() * 0.004;
+                // While typing the paws float a little closer to the keys.
+                Some((
+                    [paw.rest[0] * 2.0, 1.1 + bob, 0.9 + self.fwd as f64 * 0.6],
+                    20.0,
+                ))
             } else {
                 None
             }
         };
-        let left_hover = hover_goal(&self.left);
-        let right_hover = hover_goal(&self.right);
-        self.left.update(
-            now,
-            dt,
-            if mouse_on && self.left.rest[0] < 0.0 {
-                Some(mouse_goal)
-            } else {
-                left_hover
-            },
-        );
-        self.right.update(
-            now,
-            dt,
-            if mouse_on && self.right.rest[0] > 0.0 {
-                Some(mouse_goal)
-            } else {
-                right_hover
-            },
-        );
+        let left_goal = if mouse_on && mouse_paw_left {
+            Some((mouse_goal, 16.0))
+        } else {
+            hover_goal(&self.left, 0.0)
+        };
+        let right_goal = if mouse_on && !mouse_paw_left {
+            Some((mouse_goal, 16.0))
+        } else {
+            hover_goal(&self.right, 1.8)
+        };
+        self.left.update(now, dt, left_goal);
+        self.right.update(now, dt, right_goal);
 
         // Body: shear toward a far-reaching paw and toward the mouse, lean
         // forward over the keys while typing. Never from plain cursor motion.
