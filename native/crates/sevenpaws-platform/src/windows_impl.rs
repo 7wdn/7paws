@@ -18,9 +18,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowRect, HWND_TOPMOST, IsWindow, IsWindowVisible, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+    GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
     UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -199,6 +199,7 @@ fn ensure_window_class(instance: HINSTANCE) -> Result<(), String> {
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance,
                 lpszClassName: w!("SevenPawsOverlay"),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
                 ..Default::default()
             };
             // Safety: registers the process-wide window class exactly once.

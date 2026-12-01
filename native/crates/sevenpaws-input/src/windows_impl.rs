@@ -1,0 +1,309 @@
+//! Windows global hooks: WH_KEYBOARD_LL and WH_MOUSE_LL.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
+
+use crate::InputEvent;
+use crate::keymap;
+
+#[derive(Clone, Copy, Debug)]
+enum Raw {
+    Key {
+        vk: u32,
+        scan: u32,
+        extended: bool,
+        down: bool,
+    },
+    Mouse {
+        x: i32,
+        y: i32,
+    },
+}
+
+static RAW_TX: OnceLock<SyncSender<Raw>> = OnceLock::new();
+
+/// Starts both hooks and returns the consumer side. Repeat detection matches
+/// the Tauri line: a key seen down twice inside 2 s is a repeat, not a press.
+pub fn start(privacy: Arc<AtomicBool>) -> Result<Receiver<InputEvent>, String> {
+    let (raw_tx, raw_rx) = mpsc::sync_channel::<Raw>(1024);
+    RAW_TX
+        .set(raw_tx)
+        .map_err(|_| "input hooks already started".to_string())?;
+
+    let (event_tx, event_rx) = mpsc::channel::<InputEvent>();
+    std::thread::spawn(move || run_consumer(raw_rx, event_tx, privacy));
+    std::thread::spawn(run_hook_loop);
+    Ok(event_rx)
+}
+
+fn run_hook_loop() {
+    // Safety: installs low-level hooks and pumps this thread's message queue;
+    // the hooks stay for the process lifetime, so they are never unhooked.
+    unsafe {
+        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);
+        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
+        if keyboard.is_err() || mouse.is_err() {
+            eprintln!(
+                "[7paws] failed to install input hooks: keyboard={:?} mouse={:?}",
+                keyboard.err(),
+                mouse.err()
+            );
+            return;
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+    }
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        // Safety: the OS passes a valid KBDLLHOOKSTRUCT while code >= 0.
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let message = wparam.0 as u32;
+        let down = match message {
+            WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+            WM_KEYUP | WM_SYSKEYUP => Some(false),
+            _ => None,
+        };
+        if let Some(down) = down
+            && let Some(tx) = RAW_TX.get()
+        {
+            let raw = Raw::Key {
+                vk: kb.vkCode,
+                scan: kb.scanCode,
+                extended: (kb.flags.0 & 0x01) != 0,
+                down,
+            };
+            // Never block the hook: a full queue drops the sample.
+            let _ = tx.try_send(raw);
+        }
+    }
+    // Safety: mandatory pass-through; the system must see every event.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && wparam.0 as u32 == WM_MOUSEMOVE {
+        // Safety: the OS passes a valid MSLLHOOKSTRUCT while code >= 0.
+        let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if let Some(tx) = RAW_TX.get() {
+            let raw = Raw::Mouse {
+                x: ms.pt.x,
+                y: ms.pt.y,
+            };
+            let _ = tx.try_send(raw);
+        }
+    }
+    // Safety: mandatory pass-through.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Turns raw hook samples into pet events: dedupe, privacy taps and a 30 Hz
+/// mouse stream with a 1 px jitter filter.
+struct Filter {
+    pressed_at: [Option<Instant>; 1024],
+    last_mouse_emit: Option<Instant>,
+    last_mouse_xy: Option<(i32, i32)>,
+}
+
+const REPEAT_WINDOW: Duration = Duration::from_secs(2);
+const MOUSE_INTERVAL: Duration = Duration::from_millis(33);
+
+impl Filter {
+    fn new() -> Self {
+        Self {
+            pressed_at: [None; 1024],
+            last_mouse_emit: None,
+            last_mouse_xy: None,
+        }
+    }
+
+    fn key(&mut self, raw: Raw, privacy: bool, now: Instant) -> Option<InputEvent> {
+        let Raw::Key {
+            vk,
+            scan,
+            extended,
+            down,
+        } = raw
+        else {
+            return None;
+        };
+        let code = keymap::code_for(vk, scan, extended);
+        let slot = (vk as usize) % self.pressed_at.len();
+        if down {
+            let repeat =
+                self.pressed_at[slot].is_some_and(|at| now.duration_since(at) < REPEAT_WINDOW);
+            self.pressed_at[slot] = Some(now);
+            if repeat || code == "Unidentified" {
+                return None;
+            }
+            if privacy {
+                Some(InputEvent::Tap {
+                    left: keymap::is_left_hand(code),
+                })
+            } else {
+                Some(InputEvent::Key { code, down: true })
+            }
+        } else {
+            self.pressed_at[slot] = None;
+            if privacy {
+                None
+            } else {
+                Some(InputEvent::Key { code, down: false })
+            }
+        }
+    }
+
+    fn mouse(&mut self, x: i32, y: i32, now: Instant) -> Option<InputEvent> {
+        if let Some((lx, ly)) = self.last_mouse_xy
+            && (x - lx).abs() <= 1
+            && (y - ly).abs() <= 1
+        {
+            return None;
+        }
+        if let Some(last) = self.last_mouse_emit
+            && now.duration_since(last) < MOUSE_INTERVAL
+        {
+            return None;
+        }
+        self.last_mouse_emit = Some(now);
+        self.last_mouse_xy = Some((x, y));
+        Some(InputEvent::MouseMoved { x, y })
+    }
+}
+
+fn run_consumer(
+    raw_rx: Receiver<Raw>,
+    event_tx: mpsc::Sender<InputEvent>,
+    privacy: Arc<AtomicBool>,
+) {
+    let mut filter = Filter::new();
+    while let Ok(raw) = raw_rx.recv() {
+        let now = Instant::now();
+        let event = match raw {
+            Raw::Key { .. } => filter.key(raw, privacy.load(Ordering::Relaxed), now),
+            Raw::Mouse { x, y } => filter.mouse(x, y, now),
+        };
+        if let Some(event) = event
+            && event_tx.send(event).is_err()
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_within_two_seconds_is_ignored() {
+        let mut filter = Filter::new();
+        let t0 = Instant::now();
+        let key_down = |down| Raw::Key {
+            vk: 0x41,
+            scan: 0x1E,
+            extended: false,
+            down,
+        };
+        assert_eq!(
+            filter.key(key_down(true), false, t0),
+            Some(InputEvent::Key {
+                code: "KeyA",
+                down: true
+            })
+        );
+        assert_eq!(
+            filter.key(key_down(true), false, t0 + Duration::from_millis(80)),
+            None,
+            "auto-repeat is swallowed"
+        );
+        assert_eq!(
+            filter.key(key_down(false), false, t0 + Duration::from_millis(160)),
+            Some(InputEvent::Key {
+                code: "KeyA",
+                down: false
+            })
+        );
+        assert_eq!(
+            filter.key(key_down(true), false, t0 + Duration::from_millis(240)),
+            Some(InputEvent::Key {
+                code: "KeyA",
+                down: true
+            }),
+            "a fresh press after key-up is delivered"
+        );
+    }
+
+    #[test]
+    fn privacy_mode_reports_only_the_hand() {
+        let mut filter = Filter::new();
+        let t0 = Instant::now();
+        let q = Raw::Key {
+            vk: 0x51,
+            scan: 0x10,
+            extended: false,
+            down: true,
+        };
+        let p = Raw::Key {
+            vk: 0x50,
+            scan: 0x19,
+            extended: false,
+            down: true,
+        };
+        assert_eq!(
+            filter.key(q, true, t0),
+            Some(InputEvent::Tap { left: true })
+        );
+        assert_eq!(
+            filter.key(p, true, t0),
+            Some(InputEvent::Tap { left: false })
+        );
+        assert_eq!(
+            filter.key(
+                Raw::Key {
+                    vk: 0x51,
+                    scan: 0x10,
+                    extended: false,
+                    down: false
+                },
+                true,
+                t0
+            ),
+            None,
+            "key-up exposes nothing in privacy mode"
+        );
+    }
+
+    #[test]
+    fn mouse_is_throttled_and_jitter_filtered() {
+        let mut filter = Filter::new();
+        let t0 = Instant::now();
+        assert!(filter.mouse(100, 100, t0).is_some());
+        assert!(
+            filter
+                .mouse(101, 100, t0 + Duration::from_millis(100))
+                .is_none(),
+            "1 px jitter is dropped"
+        );
+        assert!(
+            filter
+                .mouse(140, 100, t0 + Duration::from_millis(10))
+                .is_none(),
+            "inside the 33 ms window"
+        );
+        assert!(
+            filter
+                .mouse(140, 100, t0 + Duration::from_millis(40))
+                .is_some()
+        );
+    }
+}

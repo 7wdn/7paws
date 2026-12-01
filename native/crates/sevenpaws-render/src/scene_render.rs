@@ -14,18 +14,38 @@ use crate::scene::{self, Scene};
 struct Vertex {
     position: [f32; 3],
     color: [f32; 3],
+    group: u32,
+}
+
+/// Per-frame pose extras the shader applies to the static mesh.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Anim {
+    /// 0 = paw resting, 1 = fully lifted.
+    pub paw_left: f32,
+    pub paw_right: f32,
+    /// Small body lean toward the cursor, in radians.
+    pub lean: f32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
+    paw_l: [f32; 4],
+    paw_r: [f32; 4],
+    lean: [f32; 4],
 }
 
 impl Uniforms {
-    fn new(width: u32, height: u32) -> Self {
+    fn new(width: u32, height: u32, anim: Anim) -> Self {
+        // Shoulders in world space; the shader rotates limbs around them.
+        const SHOULDER_Y: f32 = 1.47;
+        const SHOULDER_X: f32 = 0.25;
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
+            paw_l: [anim.paw_left, -SHOULDER_X, SHOULDER_Y, 0.0],
+            paw_r: [anim.paw_right, SHOULDER_X, SHOULDER_Y, 0.0],
+            lean: [anim.lean, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -81,9 +101,11 @@ impl SceneRenderer {
             .positions
             .iter()
             .zip(&scene.colors)
-            .map(|(position, color)| Vertex {
+            .zip(&scene.groups)
+            .map(|((position, color), group)| Vertex {
                 position: *position,
                 color: *color,
+                group: *group,
             })
             .collect();
 
@@ -116,7 +138,7 @@ impl SceneRenderer {
         queue.write_buffer(
             &uniform_buffer,
             0,
-            bytemuck::bytes_of(&Uniforms::new(width, height)),
+            bytemuck::bytes_of(&Uniforms::new(width, height, Anim::default())),
         );
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -176,6 +198,11 @@ impl SceneRenderer {
                                 format: wgpu::VertexFormat::Float32x3,
                                 offset: 12,
                                 shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Uint32,
+                                offset: 24,
+                                shader_location: 2,
                             },
                         ],
                     })],
@@ -283,12 +310,12 @@ impl SceneRenderer {
     }
 
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
-    pub fn render(&mut self) -> Vec<u8> {
+    pub fn render(&mut self, anim: Anim) -> Vec<u8> {
         // Recompute the projection in case the window size changed.
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
-            bytemuck::bytes_of(&Uniforms::new(self.width, self.height)),
+            bytemuck::bytes_of(&Uniforms::new(self.width, self.height, anim)),
         );
 
         let mut encoder = self

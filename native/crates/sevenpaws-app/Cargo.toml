@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 sevenpaws-config.workspace = true
+sevenpaws-input.workspace = true
 sevenpaws-platform.workspace = true
 sevenpaws-render.workspace = true
 sevenpaws-ui.workspace = true

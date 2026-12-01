@@ -59,15 +59,24 @@ pub enum Part {
     Mouse,
 }
 
+/// Vertex groups the shader animates: static parts never move; each forelimb
+/// lifts on its own; the cat group leans toward the cursor.
+pub const GROUP_STATIC: u32 = 0;
+pub const GROUP_LEFT: u32 = 1;
+pub const GROUP_RIGHT: u32 = 2;
+pub const GROUP_CAT: u32 = 3;
+
 #[derive(Debug, Default)]
 pub struct Scene {
     pub positions: Vec<[f32; 3]>,
     pub colors: Vec<[f32; 3]>,
+    pub groups: Vec<u32>,
     pub indices: Vec<u32>,
     /// Indices for back-side shells, drawn with front faces culled.
     pub back_indices: Vec<u32>,
     /// World-space AABB per interactive part, in `Part` order.
     pub parts: Vec<(Part, [f32; 6])>,
+    group: u32,
 }
 
 impl Scene {
@@ -141,10 +150,12 @@ fn with_part(scene: &mut Scene, part: Part, build: impl FnOnce(&mut Scene)) {
 
 fn push(scene: &mut Scene, mesh: &Mesh, transform: Mat4, color: [f32; 3]) {
     let base = scene.positions.len() as u32;
+    let group = scene.group;
     for p in &mesh.positions {
         let v = transform.transform_point3(Vec3::from_array(*p));
         scene.positions.push(v.to_array());
         scene.colors.push(color);
+        scene.groups.push(group);
     }
     for i in &mesh.indices {
         scene.indices.push(base + *i);
@@ -155,10 +166,12 @@ fn push(scene: &mut Scene, mesh: &Mesh, transform: Mat4, color: [f32; 3]) {
 /// slightly larger rim reads as an outline around the shell in front of it.
 fn push_back(scene: &mut Scene, mesh: &Mesh, transform: Mat4, color: [f32; 3]) {
     let base = scene.positions.len() as u32;
+    let group = scene.group;
     for p in &mesh.positions {
         let v = transform.transform_point3(Vec3::from_array(*p));
         scene.positions.push(v.to_array());
         scene.colors.push(color);
+        scene.groups.push(group);
     }
     for i in &mesh.indices {
         scene.back_indices.push(base + *i);
@@ -166,6 +179,7 @@ fn push_back(scene: &mut Scene, mesh: &Mesh, transform: Mat4, color: [f32; 3]) {
 }
 
 fn build_keyboard(scene: &mut Scene) {
+    scene.group = GROUP_STATIC;
     let base_center_x = DESK_DX + (7.5 - TOTAL_UNITS / 2.0) * KB_UNIT;
     let base_z = KB_Z0 + TOTAL_ROWS / 2.0 * KB_UNIT;
 
@@ -227,6 +241,7 @@ fn key_color(code: &str, width: f64) -> [f32; 3] {
 }
 
 fn build_mouse(scene: &mut Scene) {
+    scene.group = GROUP_STATIC;
     let base_center_x = DESK_DX + (7.5 - TOTAL_UNITS / 2.0) * KB_UNIT;
     let mouse_x = base_center_x - TOTAL_UNITS / 2.0 * KB_UNIT - 0.445;
     let mouse_at = Mat4::from_translation(Vec3::new(mouse_x as f32, 0.0, 1.08));
@@ -258,6 +273,7 @@ fn build_mouse(scene: &mut Scene) {
 }
 
 fn build_body(scene: &mut Scene) {
+    scene.group = GROUP_CAT;
     let cat = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08));
 
     // Body: one lofted surface, an ellipse per height, under the torso scale.
@@ -308,6 +324,7 @@ fn build_body(scene: &mut Scene) {
 }
 
 fn build_head(scene: &mut Scene) {
+    scene.group = GROUP_CAT;
     let cat = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08));
     let ball = geometry::uv_sphere(40, 28);
 
@@ -364,6 +381,7 @@ fn build_forelimbs(scene: &mut Scene) {
     let ball = geometry::uv_sphere(40, 28);
 
     for side in [-1.0f32, 1.0] {
+        scene.group = if side < 0.0 { GROUP_LEFT } else { GROUP_RIGHT };
         let s = side as f64;
         let shoulder = [s * 0.25, 1.5 * BODY_H_SCALE, 0.19];
         let rest = [s * 0.23, 0.11, 0.76];
@@ -433,6 +451,7 @@ fn mix(a: f64, b: f64, t: f64) -> f64 {
 /// Tail: a Catmull-Rom sausage that starts inside the hip and tapers to a
 /// rounded tip, under the cat matrix.
 fn build_tail(scene: &mut Scene) {
+    scene.group = GROUP_CAT;
     const TAIL_POINTS: &[[f64; 3]] = &[
         [0.3, 0.36, -0.75],
         [0.82, 0.2, -0.64],

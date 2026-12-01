@@ -43,6 +43,17 @@ fn run_spike(args: &[String]) {
         .and_then(sevenpaws_config::load_window_position)
         .map(|p| (p.x, p.y));
 
+    let privacy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        args.iter().any(|arg| arg == "--privacy"),
+    ));
+    let input_events = match sevenpaws_input::start(std::sync::Arc::clone(&privacy)) {
+        Ok(receiver) => receiver,
+        Err(err) => {
+            eprintln!("[7paws] failed to start input hooks: {err}");
+            std::process::exit(1);
+        }
+    };
+
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     sevenpaws_platform::set_event_sink(event_sender);
     std::thread::spawn(move || {
@@ -54,6 +65,7 @@ fn run_spike(args: &[String]) {
     {
         let render_running = Arc::clone(&running);
         let handle_slot = Arc::clone(&render_handle);
+        let input_events = input_events;
 
         sevenpaws_ui::run(move |_cx| {
             let window = match sevenpaws_platform::create_overlay(396, 288, start_position) {
@@ -78,7 +90,7 @@ fn run_spike(args: &[String]) {
             }
 
             let handle = std::thread::spawn(move || {
-                render_loop(window, &render_running);
+                render_loop(window, &render_running, input_events);
             });
             *handle_slot.lock().unwrap() = Some(handle);
         });
@@ -129,7 +141,11 @@ fn start_position_watcher(
 }
 
 #[cfg(windows)]
-fn render_loop(window: sevenpaws_platform::OverlayWindow, running: &std::sync::atomic::AtomicBool) {
+fn render_loop(
+    window: sevenpaws_platform::OverlayWindow,
+    running: &std::sync::atomic::AtomicBool,
+    input: std::sync::mpsc::Receiver<sevenpaws_input::InputEvent>,
+) {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -161,9 +177,13 @@ fn render_loop(window: sevenpaws_platform::OverlayWindow, running: &std::sync::a
     let frame_budget = Duration::from_millis(16);
     let mut next_frame = Instant::now();
     let mut frames: u64 = 0;
+    let mut anim = sevenpaws_render::scene_render::Anim::default();
+    let mut pose = Pose::new(window);
 
     while running.load(Ordering::Acquire) {
-        let pixels = renderer.render();
+        let frame_start = Instant::now();
+        pose.advance(&input, &mut anim, frame_start);
+        let pixels = renderer.render(anim);
         canvas.present(window, &pixels);
         frames += 1;
         if frames.is_multiple_of(60) {
@@ -181,11 +201,111 @@ fn render_loop(window: sevenpaws_platform::OverlayWindow, running: &std::sync::a
     println!("[7paws] render loop stopped after {frames} frames");
 }
 
+/// Turns input events into the shader's pose extras: each hand drives its paw,
+/// privacy taps pulse it, and the cursor leans the body.
+#[cfg(windows)]
+struct Pose {
+    window: sevenpaws_platform::OverlayWindow,
+    held: std::collections::HashSet<&'static str>,
+    pulse_left: f32,
+    pulse_right: f32,
+    lean_target: f32,
+}
+
+#[cfg(windows)]
+impl Pose {
+    fn new(window: sevenpaws_platform::OverlayWindow) -> Self {
+        Self {
+            window,
+            held: std::collections::HashSet::new(),
+            pulse_left: 0.0,
+            pulse_right: 0.0,
+            lean_target: 0.0,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        input: &std::sync::mpsc::Receiver<sevenpaws_input::InputEvent>,
+        anim: &mut sevenpaws_render::scene_render::Anim,
+        now: std::time::Instant,
+    ) {
+        let dt = 0.016f32;
+        while let Ok(event) = input.try_recv() {
+            match event {
+                sevenpaws_input::InputEvent::Key { code, down } => {
+                    // Screen-right paw is the owner's left hand: the keyboard
+                    // faces the cat.
+                    let paw = if sevenpaws_input::keymap::is_left_hand(code) {
+                        "right"
+                    } else {
+                        "left"
+                    };
+                    // Never log the key itself: only the hand it implies.
+                    println!("[7paws] key paw={paw} down={down}");
+                    if down {
+                        self.held.insert(code);
+                    } else {
+                        self.held.remove(&code);
+                    }
+                }
+                sevenpaws_input::InputEvent::Tap { left } => {
+                    println!("[7paws] privacy tap left={left}");
+                    if left {
+                        self.pulse_right = 0.12;
+                    } else {
+                        self.pulse_left = 0.12;
+                    }
+                }
+                sevenpaws_input::InputEvent::MouseMoved { x, y } => {
+                    if let Some((wx, wy)) = sevenpaws_platform::window_position(self.window) {
+                        let nx = (x - wx) as f32 / self.window.width as f32;
+                        let _ = y - wy;
+                        self.lean_target = ((nx * 2.0) - 1.0).clamp(-1.0, 1.0) * 0.10;
+                    }
+                }
+            }
+        }
+
+        let left_held = self
+            .held
+            .iter()
+            .any(|code| !sevenpaws_input::keymap::is_left_hand(code));
+        let right_held = self
+            .held
+            .iter()
+            .any(|code| sevenpaws_input::keymap::is_left_hand(code));
+        self.pulse_left = (self.pulse_left - dt).max(0.0);
+        self.pulse_right = (self.pulse_right - dt).max(0.0);
+
+        let target_left = if left_held || self.pulse_left > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let target_right = if right_held || self.pulse_right > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        anim.paw_left += (target_left - anim.paw_left) * (dt / 0.075).min(1.0);
+        anim.paw_right += (target_right - anim.paw_right) * (dt / 0.075).min(1.0);
+        anim.lean += (self.lean_target - anim.lean) * (dt / 0.12).min(1.0);
+        let _ = now;
+    }
+}
+
 #[cfg(windows)]
 fn parse_seconds(args: &[String]) -> Option<u64> {
     args.iter()
         .position(|arg| arg == "--seconds")
         .and_then(|index| args.get(index + 1))
+        .and_then(|value| value.parse().ok())
+}
+
+#[cfg(windows)]
+fn parse_float(name: &str) -> Option<f32> {
+    parse_value(&std::env::args().skip(1).collect::<Vec<_>>(), name)
         .and_then(|value| value.parse().ok())
 }
 
@@ -215,7 +335,12 @@ fn run_shot(path: String) {
             std::process::exit(1);
         }
     };
-    let pixels = renderer.render();
+    let anim = sevenpaws_render::scene_render::Anim {
+        paw_left: parse_float("--paw-left").unwrap_or(0.0),
+        paw_right: parse_float("--paw-right").unwrap_or(0.0),
+        lean: parse_float("--lean").unwrap_or(0.0),
+    };
+    let pixels = renderer.render(anim);
 
     let mut bmp = Vec::with_capacity(54 + (width * height * 3) as usize);
     let row_bytes = width * 3;

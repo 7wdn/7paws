@@ -5659,6 +5659,7 @@ name = "sevenpaws-app"
 version = "0.1.0"
 dependencies = [
  "sevenpaws-config",
+ "sevenpaws-input",
  "sevenpaws-platform",
  "sevenpaws-render",
  "sevenpaws-ui",
@@ -5682,6 +5683,9 @@ version = "0.1.0"
 [[package]]
 name = "sevenpaws-input"
 version = "0.1.0"
+dependencies = [
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "sevenpaws-integrations"
