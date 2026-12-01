@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     ScreenToClient, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -485,5 +486,60 @@ impl Drop for LayeredCanvas {
             let _ = DeleteObject(HGDIOBJ(self.dib.0));
             let _ = DeleteDC(self.mem_dc);
         }
+    }
+}
+
+/// Current process memory and CPU-time counters, for the Phase 0 metric run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessMetrics {
+    pub working_set_bytes: u64,
+    pub cpu_time_100ns: u64,
+}
+
+impl ProcessMetrics {
+    pub fn sample() -> Self {
+        use windows::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        unsafe {
+            let mut counters = PROCESS_MEMORY_COUNTERS {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb).as_bool() {
+                let times = process_times().unwrap_or((0, 0));
+                return Self {
+                    working_set_bytes: counters.WorkingSetSize as u64,
+                    cpu_time_100ns: times.0 + times.1,
+                };
+            }
+        }
+        Self::default()
+    }
+}
+
+/// (kernel, user) CPU time of this process in 100 ns units.
+fn process_times() -> Option<(u64, u64)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // Safety: opens and reads this process's own timing counters.
+    unsafe {
+        let process = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            GetCurrentProcessId(),
+        )
+        .ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user);
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        ok.ok()?;
+        let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+        Some((to_u64(kernel), to_u64(user)))
     }
 }

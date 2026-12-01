@@ -1,5 +1,7 @@
 //! 7paws native entry point (Phase 0 scaffold).
 
+use std::time::Duration;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -68,6 +70,10 @@ fn run_spike(args: &[String]) {
         let input_events = input_events;
 
         sevenpaws_ui::run(move |_cx| {
+            if std::env::var_os("SEVENPAWS_GPUI_ONLY").is_some() {
+                log_rss("gpui app only (no window)");
+                std::process::exit(0);
+            }
             let window = match sevenpaws_platform::create_overlay(396, 288, start_position) {
                 Ok(window) => window,
                 Err(err) => {
@@ -79,6 +85,7 @@ fn run_spike(args: &[String]) {
                 "[7paws] overlay created ({}x{}) on the GPUI main thread, auto-close in {seconds}s",
                 window.width, window.height
             );
+            log_rss("after overlay");
 
             if seconds > 0 {
                 sevenpaws_platform::close_after(window, seconds);
@@ -89,7 +96,12 @@ fn run_spike(args: &[String]) {
                 start_position_watcher(window, path, Arc::clone(&render_running));
             }
 
+            let no_render = std::env::var_os("SEVENPAWS_NO_RENDER").is_some();
             let handle = std::thread::spawn(move || {
+                if no_render {
+                    println!("[7paws] renderer disabled for baseline measurement");
+                    return;
+                }
                 render_loop(window, &render_running, input_events);
             });
             *handle_slot.lock().unwrap() = Some(handle);
@@ -157,6 +169,7 @@ fn render_loop(
                 return;
             }
         };
+    log_rss("after renderer init");
     let mut canvas = match sevenpaws_platform::LayeredCanvas::new(window.width, window.height) {
         Ok(canvas) => canvas,
         Err(err) => {
@@ -174,31 +187,181 @@ fn render_loop(
             .collect::<Vec<_>>()
     );
 
-    let frame_budget = Duration::from_millis(16);
     let mut next_frame = Instant::now();
     let mut frames: u64 = 0;
     let mut anim = sevenpaws_render::scene_render::Anim::default();
     let mut pose = Pose::new(window);
+    let mut stats = FrameStats::new();
+    let mut last_presented: Option<sevenpaws_render::scene_render::Anim> = None;
+    let simulate = std::env::var_os("SEVENPAWS_TYPING_SIM").is_some();
+    if simulate {
+        pose.set_simulating(true);
+    }
+    let mut sim_tick: u64 = 0;
 
     while running.load(Ordering::Acquire) {
         let frame_start = Instant::now();
-        pose.advance(&input, &mut anim, frame_start);
-        let pixels = renderer.render(anim);
-        canvas.present(window, &pixels);
-        frames += 1;
-        if frames.is_multiple_of(60) {
-            println!("[7paws] presented {frames} frames");
+        if simulate {
+            // ~6 keys/s alternating hands: the reference's steady typing load.
+            sim_tick += 1;
+            if sim_tick.is_multiple_of(6) {
+                pose.simulate_key((sim_tick / 6).is_multiple_of(2), true);
+            } else if sim_tick % 6 == 3 {
+                pose.simulate_key((sim_tick / 6).is_multiple_of(2), false);
+            }
+        }
+        let got_input = pose.advance(&input, &mut anim, frame_start);
+
+        // The scene is static unless a pose value moved: skipping the render,
+        // readback and layered present is what keeps an idle cat at ~0 % CPU.
+        let moved = last_presented.is_none_or(|prev| {
+            (prev.paw_left - anim.paw_left).abs() > 0.002
+                || (prev.paw_right - anim.paw_right).abs() > 0.002
+                || (prev.lean - anim.lean).abs() > 0.0005
+        });
+        if moved || got_input {
+            let pixels = renderer.render(anim);
+            canvas.present(window, &pixels);
+            last_presented = Some(anim);
+            frames += 1;
+            if frames == 1 {
+                log_rss("after first frame");
+            }
+            stats.record(frame_start.elapsed(), pose.busy());
         }
 
-        next_frame += frame_budget;
+        // Busy frames run at 60 fps; a resting cat idles at ~18 fps, which is
+        // enough for the breathing loop and keeps the CPU near zero.
+        let budget = if pose.busy() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(55)
+        };
+        next_frame += budget;
         let now = Instant::now();
         if next_frame > now {
-            std::thread::sleep(next_frame - now);
+            if pose.busy() {
+                std::thread::sleep(next_frame - now);
+            } else {
+                // Idle: block until an event arrives or the slow tick elapses,
+                // instead of spinning on the clock.
+                pose.wait_event(&input, next_frame - now);
+            }
         } else {
             next_frame = now;
         }
+        stats.maybe_report();
     }
+    stats.finish();
     println!("[7paws] render loop stopped after {frames} frames");
+}
+
+#[cfg(windows)]
+fn log_rss(stage: &str) {
+    let metrics = sevenpaws_platform::ProcessMetrics::sample();
+    println!(
+        "[7paws] rss {stage}: {:.1} MB",
+        metrics.working_set_bytes as f64 / (1024.0 * 1024.0)
+    );
+}
+
+/// Frame-time percentiles plus idle RSS/CPU sampling for the metric run.
+#[cfg(windows)]
+struct FrameStats {
+    frame_times: Vec<Duration>,
+    last_metrics_at: std::time::Instant,
+    last_cpu_100ns: u64,
+    last_wall: std::time::Instant,
+    busy_frames: u64,
+    idle_frames: u64,
+    last_report: std::time::Instant,
+    total_frames: u64,
+}
+
+#[cfg(windows)]
+impl FrameStats {
+    fn new() -> Self {
+        let metrics = sevenpaws_platform::ProcessMetrics::sample();
+        Self {
+            frame_times: Vec::with_capacity(4096),
+            last_metrics_at: std::time::Instant::now(),
+            last_cpu_100ns: metrics.cpu_time_100ns,
+            last_wall: std::time::Instant::now(),
+            busy_frames: 0,
+            idle_frames: 0,
+            last_report: std::time::Instant::now(),
+            total_frames: 0,
+        }
+    }
+
+    fn record(&mut self, elapsed: Duration, busy: bool) {
+        self.total_frames += 1;
+        if self.frame_times.len() >= 4096 {
+            self.frame_times.drain(..2048);
+        }
+        self.frame_times.push(elapsed);
+        if busy {
+            self.busy_frames += 1;
+        } else {
+            self.idle_frames += 1;
+        }
+    }
+
+    fn maybe_report(&mut self) {
+        if self.last_report.elapsed() < std::time::Duration::from_secs(10) {
+            return;
+        }
+        let total = self.total_frames;
+        self.report(total);
+        self.last_report = std::time::Instant::now();
+    }
+
+    fn report(&mut self, frames: u64) {
+        let mut sorted = self.frame_times.clone();
+        sorted.sort_unstable();
+        let percentile = |p: f64| {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            let index = ((sorted.len() - 1) as f64 * p).round() as usize;
+            sorted[index].as_secs_f64() * 1000.0
+        };
+
+        let now = std::time::Instant::now();
+        let metrics = sevenpaws_platform::ProcessMetrics::sample();
+        let wall = now.duration_since(self.last_wall).as_secs_f64();
+        let cpu_seconds = (metrics.cpu_time_100ns - self.last_cpu_100ns) as f64 / 1e7;
+        let cpu_percent = if wall > 0.0 {
+            cpu_seconds / wall * 100.0
+        } else {
+            0.0
+        };
+        let rss_mb = metrics.working_set_bytes as f64 / (1024.0 * 1024.0);
+        let busy_share = if self.busy_frames + self.idle_frames > 0 {
+            self.busy_frames as f64 / (self.busy_frames + self.idle_frames) as f64 * 100.0
+        } else {
+            0.0
+        };
+
+        println!(
+            "[7paws] metrics frames={frames} rss={rss_mb:.1}MB cpu={cpu_percent:.2}%              frame p50={:.1}ms p95={:.1}ms max={:.1}ms busy={busy_share:.0}%",
+            percentile(0.50),
+            percentile(0.95),
+            percentile(1.0),
+        );
+
+        self.last_cpu_100ns = metrics.cpu_time_100ns;
+        self.last_wall = now;
+        self.last_metrics_at = now;
+        self.busy_frames = 0;
+        self.idle_frames = 0;
+        self.frame_times.clear();
+    }
+
+    fn finish(&mut self) {
+        let total = self.total_frames;
+        self.report(total);
+    }
 }
 
 /// Turns input events into the shader's pose extras: each hand drives its paw,
@@ -210,6 +373,7 @@ struct Pose {
     pulse_left: f32,
     pulse_right: f32,
     lean_target: f32,
+    simulating: bool,
 }
 
 #[cfg(windows)]
@@ -221,7 +385,36 @@ impl Pose {
             pulse_left: 0.0,
             pulse_right: 0.0,
             lean_target: 0.0,
+            simulating: false,
         }
+    }
+
+    /// Blocks for at most `max` waiting for the next input event, which the
+    /// following `advance` call will consume.
+    fn wait_event(
+        &self,
+        input: &std::sync::mpsc::Receiver<sevenpaws_input::InputEvent>,
+        max: std::time::Duration,
+    ) {
+        let _ = input.recv_timeout(max);
+    }
+
+    fn set_simulating(&mut self, simulating: bool) {
+        self.simulating = simulating;
+    }
+
+    /// Synthetic key state for the metric run; never used in production paths.
+    fn simulate_key(&mut self, left_hand: bool, down: bool) {
+        let code = if left_hand { "KeyQ" } else { "KeyP" };
+        if down {
+            self.held.insert(code);
+        } else {
+            self.held.remove(&code);
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.simulating || !self.held.is_empty() || self.pulse_left > 0.0 || self.pulse_right > 0.0
     }
 
     fn advance(
@@ -229,9 +422,11 @@ impl Pose {
         input: &std::sync::mpsc::Receiver<sevenpaws_input::InputEvent>,
         anim: &mut sevenpaws_render::scene_render::Anim,
         now: std::time::Instant,
-    ) {
+    ) -> bool {
         let dt = 0.016f32;
+        let mut got_input = false;
         while let Ok(event) = input.try_recv() {
+            got_input = true;
             match event {
                 sevenpaws_input::InputEvent::Key { code, down } => {
                     // Screen-right paw is the owner's left hand: the keyboard
@@ -292,6 +487,7 @@ impl Pose {
         anim.paw_right += (target_right - anim.paw_right) * (dt / 0.075).min(1.0);
         anim.lean += (self.lean_target - anim.lean) * (dt / 0.12).min(1.0);
         let _ = now;
+        got_input
     }
 }
 
@@ -335,6 +531,7 @@ fn run_shot(path: String) {
             std::process::exit(1);
         }
     };
+    log_rss("after renderer init (shot)");
     let anim = sevenpaws_render::scene_render::Anim {
         paw_left: parse_float("--paw-left").unwrap_or(0.0),
         paw_right: parse_float("--paw-right").unwrap_or(0.0),

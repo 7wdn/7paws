@@ -36,15 +36,23 @@ sevenpaws-integrations = { path = "crates/sevenpaws-integrations" }
 # External deps are pinned exactly; upgrade commits must include a lockfile diff.
 # wgpu 30 / pollster 1.0 resolved at scaffold time (2026-12-01).
 # windows is pinned to the known-good API baseline; upgrades are tracked separately.
-wgpu = "=30.0.2"
+# wgpu is the non-Windows backend; Windows renders through D3D11.
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "dx12", "wgsl"] }
 pollster = "=1.0.3"
 glam = "=0.34.3"
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 serde_json = "=1.0.154"
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",

@@ -51,3 +51,15 @@ impl LayeredCanvas {
 
     pub fn present(&mut self, _window: OverlayWindow, _pixels: &[u8]) {}
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessMetrics {
+    pub working_set_bytes: u64,
+    pub cpu_time_100ns: u64,
+}
+
+impl ProcessMetrics {
+    pub fn sample() -> Self {
+        Self::default()
+    }
+}
