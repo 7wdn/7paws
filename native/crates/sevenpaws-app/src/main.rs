@@ -512,6 +512,7 @@ struct Pose {
     asleep: bool,
     tail_down: f32,
     sleep_after: f32,
+    pending: Vec<sevenpaws_input::InputEvent>,
     simulating: bool,
     petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
     key_down: Vec<bool>,
@@ -544,6 +545,7 @@ impl Pose {
             last_input: std::time::Instant::now(),
             asleep: false,
             tail_down: 0.0,
+            pending: Vec::new(),
             sleep_after: std::env::var("SEVENPAWS_SLEEP_SECS")
                 .ok()
                 .and_then(|value| value.parse::<f32>().ok())
@@ -592,12 +594,20 @@ impl Pose {
         }
     }
 
+    /// Blocks for at most `max` waiting for the next input event. The event is
+    /// parked in `pending` so the next `advance` still sees it.
     fn wait_event(
-        &self,
+        &mut self,
         input: &std::sync::mpsc::Receiver<sevenpaws_input::InputEvent>,
         max: std::time::Duration,
-    ) {
-        let _ = input.recv_timeout(max);
+    ) -> bool {
+        match input.recv_timeout(max) {
+            Ok(event) => {
+                self.pending.push(event);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn set_simulating(&mut self, simulating: bool) {
@@ -639,8 +649,10 @@ impl Pose {
         now: std::time::Instant,
     ) -> bool {
         let dt = 0.016f32;
-        let mut got_input = false;
-        while let Ok(event) = input.try_recv() {
+        let mut got_input = !self.pending.is_empty();
+        let parked = std::mem::take(&mut self.pending);
+        let events = parked.into_iter().chain(input.try_iter());
+        for event in events {
             got_input = true;
             self.last_input = now;
             if self.asleep {
