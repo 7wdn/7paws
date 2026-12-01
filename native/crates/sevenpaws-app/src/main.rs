@@ -64,68 +64,46 @@ fn run_spike(args: &[String]) {
         }
     });
 
-    let plain = args.iter().any(|arg| arg == "--plain");
     {
         let render_running = Arc::clone(&running);
         let handle_slot = Arc::clone(&render_handle);
         let input_events = input_events;
-        let settings_path = settings_path.clone();
 
-        let setup = move |window: sevenpaws_platform::OverlayWindow| {
-            println!(
-                "[7paws] overlay created ({}x{}) loop={}, auto-close in {seconds}s",
-                window.width,
-                window.height,
-                if plain { "win32" } else { "gpui" }
-            );
-            log_rss("after overlay");
-
-            if seconds > 0 {
-                sevenpaws_platform::close_after(window, seconds);
+        let window = match sevenpaws_platform::create_overlay(396, 288, start_position) {
+            Ok(window) => window,
+            Err(err) => {
+                eprintln!("[7paws] failed to create overlay window: {err}");
+                std::process::exit(1);
             }
-            sevenpaws_platform::start_topmost_guard(window);
-
-            if let Some(path) = settings_path {
-                start_position_watcher(window, path, Arc::clone(&render_running));
-            }
-
-            let no_render = std::env::var_os("SEVENPAWS_NO_RENDER").is_some();
-            let handle = std::thread::spawn(move || {
-                if no_render {
-                    println!("[7paws] renderer disabled for baseline measurement");
-                    return;
-                }
-                render_loop(window, &render_running, input_events);
-            });
-            *handle_slot.lock().unwrap() = Some(handle);
         };
+        println!(
+            "[7paws] overlay created ({}x{}) on the win32 loop, auto-close in {seconds}s",
+            window.width, window.height
+        );
+        log_rss("after overlay");
 
-        if plain {
-            let window = match sevenpaws_platform::create_overlay(396, 288, start_position) {
-                Ok(window) => window,
-                Err(err) => {
-                    eprintln!("[7paws] failed to create overlay window: {err}");
-                    std::process::exit(1);
-                }
-            };
-            setup(window);
-            sevenpaws_platform::run_message_loop();
-        } else {
-            sevenpaws_ui::run(move |_cx| {
-                if std::env::var_os("SEVENPAWS_GPUI_ONLY").is_some() {
-                    log_rss("gpui app only (no window)");
-                    std::process::exit(0);
-                }
-                let window = match sevenpaws_platform::create_overlay(396, 288, start_position) {
-                    Ok(window) => window,
-                    Err(err) => {
-                        eprintln!("[7paws] failed to create overlay window: {err}");
-                        std::process::exit(1);
-                    }
-                };
-                setup(window);
-            });
+        if seconds > 0 {
+            sevenpaws_platform::close_after(window, seconds);
         }
+        sevenpaws_platform::start_topmost_guard(window);
+
+        if let Some(path) = settings_path {
+            start_position_watcher(window, path, Arc::clone(&render_running));
+        }
+
+        let no_render = std::env::var_os("SEVENPAWS_NO_RENDER").is_some();
+        let handle = std::thread::spawn(move || {
+            if no_render {
+                println!("[7paws] renderer disabled for baseline measurement");
+                return;
+            }
+            render_loop(window, &render_running, input_events);
+        });
+        *handle_slot.lock().unwrap() = Some(handle);
+
+        // The pet window owns the process's main loop; GPUI is reserved for
+        // the settings window (a separate process in Phase 3).
+        sevenpaws_platform::run_message_loop();
     }
 
     running.store(false, Ordering::Release);

@@ -5662,7 +5662,6 @@ dependencies = [
  "sevenpaws-input",
  "sevenpaws-platform",
  "sevenpaws-render",
- "sevenpaws-ui",
 ]
 
 [[package]]
