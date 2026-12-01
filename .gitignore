@@ -3,6 +3,7 @@ dist/
 src-tauri/target/
 src-tauri/target-win7/
 src-tauri/gen/
+native/target/
 .idea/
 .vscode/
 *.log

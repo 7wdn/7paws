@@ -1,0 +1,51 @@
+name: Native CI
+
+on:
+  push:
+    branches: [feat-native-rewrite]
+  pull_request:
+    branches: [feat-native-rewrite]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --all
+      - name: Check x64
+        run: cargo check --all-targets --target x86_64-pc-windows-msvc
+      - name: Check ARM64
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo check --target aarch64-pc-windows-msvc
+
+  macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Check Apple Silicon
+        run: cargo check --target aarch64-apple-darwin
+      - name: Check Intel
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --target x86_64-apple-darwin

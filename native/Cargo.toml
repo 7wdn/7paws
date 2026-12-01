@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/sevenpaws-app",
+  "crates/sevenpaws-core",
+  "crates/sevenpaws-ui-protocol",
+  "crates/sevenpaws-ui",
+  "crates/sevenpaws-config",
+  "crates/sevenpaws-input",
+  "crates/sevenpaws-render",
+  "crates/sevenpaws-platform",
+  "crates/sevenpaws-audio",
+  "crates/sevenpaws-reminder",
+  "crates/sevenpaws-integrations",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/7wdn/7paws"
+publish = false
+
+[workspace.dependencies]
+sevenpaws-core = { path = "crates/sevenpaws-core" }
+sevenpaws-ui-protocol = { path = "crates/sevenpaws-ui-protocol" }
+sevenpaws-ui = { path = "crates/sevenpaws-ui" }
+sevenpaws-config = { path = "crates/sevenpaws-config" }
+sevenpaws-input = { path = "crates/sevenpaws-input" }
+sevenpaws-render = { path = "crates/sevenpaws-render" }
+sevenpaws-platform = { path = "crates/sevenpaws-platform" }
+sevenpaws-audio = { path = "crates/sevenpaws-audio" }
+sevenpaws-reminder = { path = "crates/sevenpaws-reminder" }
+sevenpaws-integrations = { path = "crates/sevenpaws-integrations" }
+
+# External deps are pinned exactly; upgrade commits must include a lockfile diff.
+# wgpu 30 / pollster 1.0 resolved at scaffold time (2026-12-01).
+# windows is pinned to the known-good API baseline; upgrades are tracked separately.
+wgpu = "=30.0.2"
+pollster = "=1.0.3"
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+
+# Internal crates below are reserved for later phases (see the rewrite plan);
+# they stay declared here so the workspace manifest reads as the crate map.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+unused_workspace_package_fields = "allow"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
