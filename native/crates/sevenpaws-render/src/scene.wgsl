@@ -41,7 +41,13 @@ fn vs_main(in: VertexIn) -> VertexOut {
     // rotated rigidly about its own centre: tilt, then turn, then nod — the
     // same composition as the reference's Euler XYZ.
     if (in.group == 4u) {
-        let center = u.pivot.xyz + vec3<f32>(sx * u.pivot.y, u.head.w, fwd * (u.pivot.y - 0.5));
+        // The body's shear also squashes height; the head rides that same
+        // transform so the neck stays joined.
+        let center = vec3<f32>(
+            u.pivot.x + sx * u.pivot.y,
+            u.pivot.y * (1.0 - fwd * fwd * 0.35) + u.head.w,
+            u.pivot.z + fwd * (u.pivot.y - 0.5),
+        );
         var q = p - center;
         let cz = cos(u.head.z);
         let sz = sin(u.head.z);
