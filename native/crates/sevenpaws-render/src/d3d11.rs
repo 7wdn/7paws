@@ -50,7 +50,7 @@ VSOut vs_main(VSIn input) {
     if (input.group == 4u) {
         float3 center = float3(pivot.x + body.x * pivot.y,
                                pivot.y * (1.0 - body.y * body.y * 0.35) + head.w,
-                               pivot.z + body.y * (pivot.y - 0.5));
+                               pivot.z + body.y * pivot.y);
         float3 q = p - center;
         float cz = cos(head.z);
         float sz = sin(head.z);
