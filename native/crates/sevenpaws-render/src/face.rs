@@ -30,8 +30,16 @@ fn pupil() -> [f32; 3] {
 fn blush() -> [f32; 3] {
     crate::coat::blush()
 }
+const MOUTH: [f32; 3] = [0.847, 0.400, 0.486];
+const TONGUE: [f32; 3] = [0.941, 0.541, 0.596];
 fn lid_colour() -> [f32; 3] {
-    crate::coat::lid()
+    // The lid itself is fur; it slides over the iris and leaves a crescent of
+    // the shut colour visible underneath.
+    crate::coat::active().fur
+}
+
+fn shut_colour() -> [f32; 3] {
+    crate::coat::shut()
 }
 
 /// Per-frame face state.
@@ -44,6 +52,10 @@ pub struct FacePose {
     pub gaze_y: f32,
     /// Being petted: rosy cheeks.
     pub joy: f32,
+    /// Yawn amount: the mouth opens.
+    pub mouth: f32,
+    /// Tongue out (licking / grooming).
+    pub tongue: f32,
 }
 
 /// Projects a direction onto the head ellipsoid and lifts it along the normal.
@@ -168,7 +180,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
                 s * EYE_TILT,
                 0.008,
             ),
-            if shut { lid_colour() } else { eye() },
+            if shut { shut_colour() } else { eye() },
             head,
         );
 
@@ -198,6 +210,23 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
             );
         }
 
+        if pose.mouth > 0.04 {
+            let m = pose.mouth as f64;
+            push_patch(
+                &mut mesh,
+                fill_patch(
+                    0.0,
+                    -0.29 - 0.05 * m,
+                    0.03 + 0.085 * m,
+                    0.01 + 0.14 * m,
+                    0.0,
+                    0.012,
+                ),
+                MOUTH,
+                head,
+            );
+        }
+
         let joy = pose.joy as f64;
         if joy > 0.02 {
             push_patch(
@@ -214,6 +243,16 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
                 head,
             );
         }
+    }
+
+    if pose.tongue > 0.01 {
+        let k = pose.tongue as f64;
+        let ball = crate::geometry::uv_sphere(24, 16);
+        let wobble = (k * 6.0).sin() * 0.05;
+        let at = head
+            * Mat4::from_translation(Vec3::new(0.02, (-0.36 - 0.05 * k + wobble) as f32, 0.6))
+            * Mat4::from_scale(Vec3::new(0.06, (0.085 + 0.03 * k) as f32, 0.04));
+        mesh.push(&ball, at, TONGUE, scene::GROUP_HEAD);
     }
 
     mesh

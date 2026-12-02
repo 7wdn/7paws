@@ -1,10 +1,10 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
-    /// x: sideways shear, y: forward shear, z: breath, w: unused
+    /// x: sideways shear, y: forward shear, z: breath, w: squat
     body: vec4<f32>,
     /// x: head turn, y: head nod, z: head tilt, w: head drop (breath / sleep)
     head: vec4<f32>,
-    /// head rotation pivot (world)
+    /// head rotation pivot (world), w: body widen
     pivot: vec4<f32>,
 };
 
@@ -27,13 +27,15 @@ fn vs_main(in: VertexIn) -> VertexOut {
     let sx = u.body.x;
     let fwd = u.body.y;
     let breath = u.body.z;
+    let squat = u.body.w;
+    let widen = u.pivot.w;
 
     // The body shears — its base stays planted — and breathes about the desk.
     if (in.group == 3u) {
         p = vec3<f32>(
-            p.x + sx * p.y,
-            p.y * (1.0 - fwd * fwd * 0.35) * (1.0 + 0.012 * breath),
-            p.z + fwd * p.y * (1.0 + 0.02 * breath),
+            p.x * widen + sx * p.y,
+            p.y * squat * (1.0 - fwd * fwd * 0.35) * (1.0 + 0.012 * breath),
+            p.z * widen + fwd * p.y,
         );
     }
 
@@ -48,7 +50,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
         let squash = 1.0 - fwd * fwd * 0.35;
         let center = vec3<f32>(
             u.pivot.x + sx * u.pivot.y,
-            u.pivot.y * squash + u.head.w,
+            u.pivot.y * squash * squat + u.head.w,
             u.pivot.z + fwd * u.pivot.y,
         );
         var q = p - u.pivot.xyz;

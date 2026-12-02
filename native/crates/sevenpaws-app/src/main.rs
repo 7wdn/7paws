@@ -591,6 +591,12 @@ struct Pose {
     tail_sway: f32,
     ear_flick: f32,
     ear_relax: f32,
+    loaf: f32,
+    curl: f32,
+    low: f32,
+    yawn: f32,
+    tongue: f32,
+    lid_act: bool,
 }
 
 #[cfg(windows)]
@@ -647,6 +653,12 @@ impl Pose {
             tail_sway: 0.0,
             ear_flick: 0.0,
             ear_relax: 0.0,
+            loaf: 0.0,
+            curl: 0.0,
+            low: 0.0,
+            yawn: 0.0,
+            tongue: 0.0,
+            lid_act: false,
         }
     }
 
@@ -661,7 +673,7 @@ impl Pose {
             let jitter = (now.elapsed().as_millis() % 3000) as f32 / 1000.0;
             self.blink_at = now + Duration::from_millis(2600 + (jitter * 1000.0) as u64);
         }
-        let target = if self.asleep || now < self.blink_until {
+        let target = if self.asleep || self.lid_act || now < self.blink_until {
             1.0
         } else {
             0.0
@@ -679,6 +691,8 @@ impl Pose {
             gaze_x: self.gaze_x,
             gaze_y: self.gaze_y,
             joy: self.joy,
+            mouth: self.yawn,
+            tongue: self.tongue,
         }
     }
 
@@ -870,20 +884,77 @@ impl Pose {
             self.asleep = true;
         }
 
-        // Paws: the mouse paw rests on the mouse, the other one returns to the
-        // desk; while typing both hover over the keys.
+        // Idle actions: once the cat has been calm for 3.5 s it picks an idle
+        // action every 7-15 s — the reference's pool and durations.
+        let calm = !typing
+            && !asleep
+            && self.joy < 0.05
+            && !mousing
+            && since(self.last_input) > std::time::Duration::from_millis(3500);
+        if calm && now > self.next_act {
+            const POOL: [&str; 14] = [
+                "lookL", "lookR", "tilt", "ear", "ear", "lick", "lick", "groom", "groom", "loaf",
+                "curl", "stretch", "yawn", "tail",
+            ];
+            let seed = now.duration_since(self.started).as_millis() as usize;
+            let pick = ((seed / 7) ^ (seed / 13)) % POOL.len();
+            let act = POOL[pick];
+            let ms = match act {
+                "ear" => 420,
+                "lick" => 3200,
+                "groom" => 4600,
+                "loaf" => 5200,
+                "curl" => 5600,
+                _ => 1700,
+            };
+            self.act = Some(act);
+            self.act_until = now + std::time::Duration::from_millis(ms);
+            // Next action 7-15 s after this one starts.
+            let gap = 7000 + (seed % 8000) as u64;
+            self.next_act = now + std::time::Duration::from_millis(gap);
+        }
+        if self.act.is_some() && (!calm || now > self.act_until) {
+            self.act = None;
+        }
+        let act = self.act;
+        let act_left = self.act_until.saturating_duration_since(now).as_secs_f64();
+        let loafing = act == Some("loaf");
+        let curling = act == Some("curl");
+        let licking = act == Some("lick");
+        let grooming = act == Some("groom");
+        let stretching = act == Some("stretch");
+        let yawning = act == Some("yawn");
+        let flicking = act == Some("tail");
+        // The yawn rises and falls over 1.9 s.
+        let yawn = if yawning {
+            ((1.0 - act_left / 1.9).clamp(0.0, 1.0) * std::f64::consts::PI)
+                .sin()
+                .powf(0.7) as f32
+        } else {
+            0.0
+        };
+        let excited = typing || mousing || self.joy > 0.5;
+        let loaf_ease = ease(if excited { 8.0 } else { 4.0 }) as f32;
+        let curl_ease = ease(if excited { 8.0 } else { 3.5 }) as f32;
+        self.loaf += ((loafing as u8 as f32) - self.loaf) * loaf_ease;
+        self.curl += ((curling as u8 as f32) - self.curl) * curl_ease;
+        self.low += ((stretching as u8 as f32) - self.low) * ease(5.0) as f32;
+        let squat = 1.0 - 0.3 * self.loaf - 0.2 * self.curl - 0.16 * self.low;
+        anim.squat = squat;
+        anim.widen = 1.0 + 0.1 * self.loaf + 0.18 * self.curl;
+
+        // Paws: the mouse paw rests on the mouse; while typing both hover over
+        // the keys; idle actions steer them to the face, chest or front desk.
         let mouse_goal = {
             let [x, _, z] = self.mouse_pose().position();
             [x, 0.3, z + 0.02]
         };
-        // The mouse sits under the owner's right hand, so the screen-left paw
-        // works it (the reference's MOUSE_PAW = 'L').
         let mouse_paw_left = true;
         let t_secs = self.started.elapsed().as_secs_f64();
+        let t_ms = t_secs * 1000.0;
         let hover_goal = |paw: &Paw, phase: f64| {
             if hover {
-                let bob = (t_secs * 1000.0 / 240.0 + phase).sin() * 0.004;
-                // While typing the paws float a little closer to the keys.
+                let bob = (t_ms / 240.0 + phase).sin() * 0.004;
                 Some((
                     [paw.rest[0] * 2.0, 1.1 + bob, 0.9 + self.fwd as f64 * 0.6],
                     20.0,
@@ -892,15 +963,40 @@ impl Pose {
                 None
             }
         };
+        // Acting paw goals, in the reference's priority order: licking and
+        // grooming use the viewer-right paw, tucking and stretching both.
+        enum ActGoal {
+            None,
+            Right([f64; 3], f64),
+            Both([f64; 3], f64),
+        }
+        let act_goal = if licking && act_left < 3.1 {
+            ActGoal::Right([0.06, 1.9, 0.78], 12.0)
+        } else if grooming && act_left < 4.5 {
+            ActGoal::Right([0.41, 1.37 + (t_ms / 170.0).sin() * 0.035, 0.68], 10.0)
+        } else if (self.loaf > 0.03 || self.curl > 0.03) && act_left < 5.5 {
+            ActGoal::Both([0.1, 0.18, 0.48 + 0.08 * self.curl as f64], 8.0)
+        } else if stretching && act_left < 1.6 {
+            ActGoal::Both([0.23, 0.11, 1.61], 8.0)
+        } else {
+            ActGoal::None
+        };
         let left_goal = if mouse_on && mouse_paw_left {
             Some((mouse_goal, 16.0))
         } else {
-            hover_goal(&self.left, 0.0)
+            match act_goal {
+                ActGoal::Both(goal, speed) => Some(([-goal[0], goal[1], goal[2]], speed)),
+                _ => hover_goal(&self.left, 0.0),
+            }
         };
         let right_goal = if mouse_on && !mouse_paw_left {
             Some((mouse_goal, 16.0))
         } else {
-            hover_goal(&self.right, 1.8)
+            match act_goal {
+                ActGoal::Right(goal, speed) => Some((goal, speed)),
+                ActGoal::Both(goal, speed) => Some((goal, speed)),
+                ActGoal::None => hover_goal(&self.right, 1.8),
+            }
         };
         self.left.update(now, dt, left_goal);
         self.right.update(now, dt, right_goal);
@@ -963,9 +1059,15 @@ impl Pose {
             -0.36
         } else if looking {
             look * 0.3
-        } else if self.act == Some("lookL") {
+        } else if grooming {
+            (0.48 + (t_ms / 180.0).sin() * 0.05) as f32
+        } else if curling {
+            -0.14
+        } else if loafing {
+            0.1
+        } else if act == Some("lookL") {
             -0.45
-        } else if self.act == Some("lookR") {
+        } else if act == Some("lookR") {
             0.45
         } else if self.pointer_valid && !typing {
             self.pointer.0.clamp(-1.0, 1.0) * 0.22
@@ -976,6 +1078,18 @@ impl Pose {
             // The reference caps pitch at 0.5 rad (the dozing head); anything
             // steeper folds the muzzle into the skull.
             self.nod_max
+        } else if yawning {
+            -0.3 * yawn
+        } else if grooming {
+            (0.3 + (t_ms / 150.0).sin() * 0.08) as f32
+        } else if curling {
+            0.2
+        } else if loafing {
+            0.1
+        } else if licking {
+            (0.34 + (t_ms / 140.0).sin() * 0.09) as f32
+        } else if stretching {
+            -0.18
         } else if looking {
             0.3
         } else if follow {
@@ -989,7 +1103,13 @@ impl Pose {
         };
         let tilt_target = if asleep {
             0.16
-        } else if self.act == Some("tilt") {
+        } else if grooming {
+            -0.28
+        } else if curling {
+            0.1
+        } else if licking {
+            -0.12
+        } else if act == Some("tilt") {
             0.2
         } else if self.joy > 0.05 {
             (self.joy * 0.1).clamp(-0.2, 0.2)
@@ -1023,49 +1143,59 @@ impl Pose {
         anim.turn = self.turn;
         anim.nod = self.nod;
         anim.tilt = self.tilt;
-        // Head height: a small breath bob, and the head sinks while dozing.
+        // Head height: a small breath bob, and the head sinks while dozing or
+        // with the body.
         anim.head_drop = 0.018 * anim.breath.sin() - if self.asleep { 0.14 } else { 0.0 };
 
         // Breathing: faster while typing.
         let rate = if self.asleep { 0.9 } else { 1.7 };
         self.phase += dt * rate;
         anim.breath = self.phase.sin();
+        // The head drop uses this frame's breath.
+        anim.head_drop = 0.018 * anim.breath.sin() - if self.asleep { 0.14 } else { 0.0 };
 
-        // Tail: curls when asleep, sways slowly, wags faster while typing.
-        let tail_target = if asleep { 1.0 } else { 0.0 };
+        // Tail: curls when asleep, loafing or curling; sways slowly; wags
+        // faster while typing or flicking.
+        let tail_target = if asleep || loafing || curling {
+            1.0
+        } else {
+            0.0
+        };
         self.tail_down += (tail_target - self.tail_down) * ease(2.6) as f32;
-        let t_ms = self.started.elapsed().as_millis() as f64;
-        self.tail_sway = ((t_ms / 900.0).sin() * 0.05 * (1.0 - self.tail_down as f64)
-            + if typing {
-                (t_ms / 160.0).sin() * 0.03
-            } else {
-                0.0
-            }) as f32;
+        let sway_idle = (t_ms / 900.0).sin() * 0.05 * (1.0 - self.tail_down as f64);
+        let sway_typing = if typing {
+            (t_ms / 160.0).sin() * 0.03
+        } else {
+            0.0
+        };
+        let sway_flick = if flicking {
+            (t_ms / 85.0).sin()
+                * ((1.0 - act_left / 1.4).clamp(0.0, 1.0) * std::f64::consts::PI).sin()
+                * 0.4
+        } else {
+            0.0
+        };
+        self.tail_sway = (sway_idle + sway_typing + sway_flick) as f32;
 
         // Ears: flick during the idle ear action, relax outward when petted.
-        self.ear_flick = if self.act == Some("ear") {
-            let left = self.act_until.saturating_duration_since(now).as_millis() as f64;
-            ((left / 420.0 * std::f64::consts::TAU).sin() * 0.28) as f32
+        self.ear_flick = if act == Some("ear") {
+            ((act_left / 0.42 * std::f64::consts::TAU).sin() * 0.28) as f32
         } else {
             0.0
         };
         self.ear_relax = if self.joy > 0.5 { 0.2 } else { 0.0 };
 
-        // Idle actions: every 7-15 s a look, a tilt, an ear flick or a tail wag.
-        let calm = !typing
-            && !asleep
-            && self.joy < 0.05
-            && since(self.last_input) > std::time::Duration::from_millis(3500);
-        if calm && now > self.next_act {
-            const POOL: [&str; 5] = ["lookL", "lookR", "tilt", "ear", "tail"];
-            let pick = (now.elapsed().as_millis() as usize / 7) % POOL.len();
-            self.act = Some(POOL[pick]);
-            self.act_until = now + std::time::Duration::from_millis(1700);
-            self.next_act = now + std::time::Duration::from_millis(7000);
-        }
-        if self.act.is_some() && (!calm || now > self.act_until) {
-            self.act = None;
-        }
+        // Face extras: the yawn opens the mouth, the tongue shows while
+        // licking and grooming.
+        self.yawn = yawn;
+        self.tongue = if licking {
+            0.9
+        } else if grooming {
+            ((t_ms / 170.0).sin() as f32).abs()
+        } else {
+            0.0
+        };
+        self.lid_act = grooming || licking || stretching || yawn > 0.25;
 
         sevenpaws_render::scene_render::KeyPose::default().decay(
             &mut self.key_glow,
@@ -1150,13 +1280,58 @@ fn run_shot(path: String) {
         tilt: parse_float("--tilt").unwrap_or(0.0),
         breath: parse_float("--breath").unwrap_or(0.0),
         head_drop: parse_float("--head-drop").unwrap_or(0.0),
+        squat: parse_float("--squat").unwrap_or(1.0),
+        widen: parse_float("--widen").unwrap_or(1.0),
     };
-    let face = sevenpaws_render::scene_render::FacePose {
+    let mut face = sevenpaws_render::scene_render::FacePose {
         lid: parse_float("--lid").unwrap_or(0.0),
         gaze_x: parse_float("--gaze-x").unwrap_or(0.0),
         gaze_y: parse_float("--gaze-y").unwrap_or(0.0),
         joy: parse_float("--joy").unwrap_or(0.0),
+        mouth: parse_float("--mouth").unwrap_or(0.0),
+        tongue: parse_float("--tongue").unwrap_or(0.0),
     };
+    let mut anim = anim;
+    if let Some(act) = parse_value(&shot_args, "--act") {
+        match act.as_str() {
+            "loaf" => {
+                anim.squat = 0.7;
+                anim.widen = 1.1;
+                anim.turn = 0.1;
+                anim.nod = 0.1;
+            }
+            "curl" => {
+                anim.squat = 0.8;
+                anim.widen = 1.18;
+                anim.turn = -0.14;
+                anim.nod = 0.2;
+                anim.tilt = 0.1;
+            }
+            "stretch" => {
+                anim.squat = 0.84;
+                anim.nod = -0.18;
+            }
+            "yawn" => {
+                face.mouth = 1.0;
+                anim.nod = -0.3;
+                face.lid = 1.0;
+            }
+            "lick" => {
+                face.tongue = 0.9;
+                anim.nod = 0.34;
+                anim.tilt = -0.12;
+                face.lid = 1.0;
+            }
+            "groom" => {
+                anim.turn = 0.48;
+                anim.nod = 0.3;
+                anim.tilt = -0.28;
+                face.tongue = 0.6;
+                face.lid = 1.0;
+            }
+            _ => {}
+        }
+    }
     let mut key_down = vec![false; sevenpaws_render::key_count()];
     let mut key_glow = vec![0.0f32; sevenpaws_render::key_count()];
     if let Some(code) = parse_value(&std::env::args().skip(1).collect::<Vec<_>>(), "--key")

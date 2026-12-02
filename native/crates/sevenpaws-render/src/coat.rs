@@ -37,22 +37,20 @@ const fn rgb(hex: u32) -> [f32; 3] {
 pub static COATS: [Coat; 13] = [
     coat(
         "tuxedo",
-        0x161616,
-        0xf8f5ea,
-        0x2a2521,
-        0xe7bd3a,
-        0x0c0c0c,
-        0xf3f0e4,
-        0xe7bd3a,
+        0x151515,
+        0xf8f6ef,
+        0x151515,
+        0xe2b93b,
+        0xf4f4ee,
+        0x8b8f86,
         Pattern::Solid,
     ),
     coat(
         "orange",
         0xe9973f,
         0xfbe8c9,
-        0xd98a86,
-        0x6b9440,
-        0x161713,
+        0xe9973f,
+        0x5c8a3a,
         0xfffaf0,
         0x7a4312,
         Pattern::Tabby,
@@ -60,10 +58,9 @@ pub static COATS: [Coat; 13] = [
     coat(
         "tabby",
         0xa08a6c,
-        0xd7c6a8,
+        0xa08a6c,
         0xd9a79a,
         0x8fae4a,
-        0x14150f,
         0xf4f0e4,
         0x3f3324,
         Pattern::Tabby,
@@ -74,7 +71,6 @@ pub static COATS: [Coat; 13] = [
         0xf8f6ef,
         0xf2b9b0,
         0xc79a2e,
-        0x141310,
         0xb5b1a2,
         0x8a8676,
         Pattern::Calico,
@@ -85,7 +81,6 @@ pub static COATS: [Coat; 13] = [
         0x2e2521,
         0x3a2f28,
         0x8fbde8,
-        0x0e1113,
         0xefe8dc,
         0x4a3c30,
         Pattern::Point,
@@ -96,7 +91,6 @@ pub static COATS: [Coat; 13] = [
         0x101010,
         0x101010,
         0xeab03c,
-        0x050505,
         0xa4a79e,
         0x8b8f86,
         Pattern::Solid,
@@ -107,7 +101,6 @@ pub static COATS: [Coat; 13] = [
         0xf8f6ef,
         0xf2b9b0,
         0x5aa9c9,
-        0x111310,
         0xb5b1a2,
         0x8a8676,
         Pattern::Solid,
@@ -115,10 +108,9 @@ pub static COATS: [Coat; 13] = [
     coat(
         "blue",
         0x8090a0,
-        0xcdd5da,
+        0x8090a0,
         0xc59aa0,
         0xe0a63a,
-        0x121412,
         0xf4f4ee,
         0x3c4650,
         Pattern::Solid,
@@ -129,7 +121,6 @@ pub static COATS: [Coat; 13] = [
         0xf8f6ef,
         0xc59aa0,
         0xe0a63a,
-        0x121412,
         0xf4f4ee,
         0x3c4650,
         Pattern::Solid,
@@ -140,7 +131,6 @@ pub static COATS: [Coat; 13] = [
         0xfbf3e4,
         0xefb0a0,
         0x5c9a3a,
-        0x161713,
         0xfffaf0,
         0x7a4312,
         Pattern::Solid,
@@ -151,7 +141,6 @@ pub static COATS: [Coat; 13] = [
         0x24201d,
         0xb98a80,
         0xe2a83a,
-        0x141310,
         0xe8e4da,
         0x8b8f86,
         Pattern::Calico,
@@ -162,7 +151,6 @@ pub static COATS: [Coat; 13] = [
         0xfaf0dc,
         0xeeaaa0,
         0xc4722a,
-        0x3a2f28,
         0xb5a688,
         0x9a7b52,
         Pattern::Tabby,
@@ -173,7 +161,6 @@ pub static COATS: [Coat; 13] = [
         0xf1f2f2,
         0xe6b6b6,
         0x4aa868,
-        0x1c1d1a,
         0x9ea6ac,
         0x6e767c,
         Pattern::Solid,
@@ -187,7 +174,6 @@ const fn coat(
     paw: u32,
     inner: u32,
     eye: u32,
-    pupil: u32,
     whisker: u32,
     line: u32,
     pattern: Pattern,
@@ -198,7 +184,7 @@ const fn coat(
         paw: rgb(paw),
         inner: rgb(inner),
         eye: rgb(eye),
-        pupil: rgb(pupil),
+        pupil: rgb(0x0b0b0b),
         whisker: rgb(whisker),
         line: rgb(line),
         pattern,
@@ -222,14 +208,13 @@ pub fn active() -> &'static Coat {
     &COATS[ACTIVE.load(Ordering::Relaxed) as usize]
 }
 
-/// The eyelid colour: fur, unless the coat is so pale that a fur lid would
-/// disappear against the iris.
-pub fn lid() -> [f32; 3] {
-    let fur = active().fur;
-    if luminance(fur) < 0.16 {
+/// The colour of the closed-eye line: the iris for dark coats, the outline
+/// colour for pale ones (the reference's `M.shut`).
+pub fn shut() -> [f32; 3] {
+    if luminance(active().fur) < 0.16 {
         active().eye
     } else {
-        [fur[0] * 0.78, fur[1] * 0.78, fur[2] * 0.78]
+        active().line
     }
 }
 

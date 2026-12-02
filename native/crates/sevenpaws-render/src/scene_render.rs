@@ -37,7 +37,7 @@ pub struct Frame<'a> {
 }
 
 /// Per-frame pose extras the shader applies to the static mesh.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Anim {
     /// Sideways body shear (the base stays planted), as in the reference.
     pub shear_x: f32,
@@ -53,4 +53,24 @@ pub struct Anim {
     pub tilt: f32,
     /// Vertical head offset: breath bob and the lowered dozing head.
     pub head_drop: f32,
+    /// Vertical body squat (loaf / curl / stretch): 1 = upright.
+    pub squat: f32,
+    /// Horizontally widened body while loafing or curling: 1 = normal.
+    pub widen: f32,
+}
+
+impl Default for Anim {
+    fn default() -> Self {
+        Self {
+            shear_x: 0.0,
+            fwd: 0.0,
+            breath: 0.0,
+            turn: 0.0,
+            nod: 0.0,
+            tilt: 0.0,
+            head_drop: 0.0,
+            squat: 1.0,
+            widen: 1.0,
+        }
+    }
 }

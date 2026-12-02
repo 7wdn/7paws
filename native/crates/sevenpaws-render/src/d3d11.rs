@@ -21,9 +21,9 @@ use crate::tail;
 const SHADER: &str = r#"
 cbuffer Uniforms : register(b0) {
     float4x4 view_proj;
-    float4 body;   // x: sideways shear, y: forward shear, z: breath
+    float4 body;   // x: sideways shear, y: forward shear, z: breath, w: squat
     float4 head;   // x: turn, y: nod, z: tilt, w: head drop
-    float4 pivot;  // head rotation pivot (world)
+    float4 pivot;  // head rotation pivot (world), w: body widen
 };
 
 struct VSIn {
@@ -41,16 +41,16 @@ VSOut vs_main(VSIn input) {
     float3 p = input.position;
     // Body: shear about the desk line plus breathing.
     if (input.group == 3u) {
-        p = float3(p.x + body.x * p.y,
-                   p.y * (1.0 - body.y * body.y * 0.35) * (1.0 + 0.012 * body.z),
-                   p.z + body.y * p.y * (1.0 + 0.02 * body.z));
+        p = float3(p.x * pivot.w + body.x * p.y,
+                   p.y * body.w * (1.0 - body.y * body.y * 0.35) * (1.0 + 0.012 * body.z),
+                   p.z * pivot.w + body.y * p.y);
     }
     // Head: rides the sheared body but rotates rigidly about its own centre,
     // tilt then turn then nod (the reference's Euler XYZ order).
     if (input.group == 4u) {
         float squash = 1.0 - body.y * body.y * 0.35;
         float3 center = float3(pivot.x + body.x * pivot.y,
-                               pivot.y * squash + head.w,
+                               pivot.y * squash * body.w + head.w,
                                pivot.z + body.y * pivot.y);
         float3 q = p - pivot.xyz;
         float cz = cos(head.z);
@@ -97,13 +97,13 @@ impl Uniforms {
     fn new(width: u32, height: u32, anim: Anim) -> Self {
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
-            body: [anim.shear_x, anim.fwd, anim.breath, 0.0],
+            body: [anim.shear_x, anim.fwd, anim.breath, anim.squat],
             head: [anim.turn, anim.nod, anim.tilt, anim.head_drop],
             pivot: [
                 scene::HEAD_PIVOT[0],
                 scene::HEAD_PIVOT[1],
                 scene::HEAD_PIVOT[2],
-                0.0,
+                anim.widen,
             ],
         }
     }
@@ -660,6 +660,7 @@ impl SceneRenderer {
             frame.anim.shear_x,
             frame.anim.fwd,
             frame.anim.breath,
+            frame.anim.squat,
         ));
         dynamic.extend(&tail::build(frame.tail));
         dynamic.extend(&mouse::build(frame.mouse));
