@@ -4,13 +4,21 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyMenu, ICONINFO, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WM_APP, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow,
@@ -33,6 +41,40 @@ pub enum OverlayEvent {
     /// A drag finished at this window position (physical pixels).
     DragEnd { x: i32, y: i32 },
 }
+
+/// What the tray menu asked for. The app decides what each means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayCommand {
+    ToggleVisible,
+    ToggleClickThrough,
+    OpenSettings,
+    Quit,
+}
+
+/// Menu text; the caller supplies it in the UI language.
+pub struct TrayLabels {
+    pub tip: String,
+    pub toggle_visible: String,
+    pub toggle_click_through: String,
+    pub open_settings: String,
+    pub quit: String,
+}
+
+const TRAY_MSG: u32 = WM_APP + 1;
+const TRAY_ID: u32 = 1;
+const CMD_VISIBLE: usize = 1;
+const CMD_CLICK_THROUGH: usize = 2;
+const CMD_SETTINGS: usize = 3;
+const CMD_QUIT: usize = 4;
+
+struct TrayState {
+    labels: TrayLabels,
+    visible: bool,
+    click_through: bool,
+    handler: Box<dyn Fn(TrayCommand) + Send + Sync>,
+}
+
+static TRAY: Mutex<Option<TrayState>> = Mutex::new(None);
 
 struct Drag {
     cursor: (i32, i32),
@@ -155,10 +197,225 @@ pub fn is_visible(window: OverlayWindow) -> bool {
     unsafe { IsWindowVisible(window.hwnd()).as_bool() }
 }
 
+pub fn show(window: OverlayWindow) {
+    // Safety: shows a handle this module owns.
+    unsafe {
+        let _ = ShowWindow(window.hwnd(), SW_SHOWNOACTIVATE);
+    }
+}
+
 pub fn hide(window: OverlayWindow) {
     // Safety: hides a handle this module owns.
     unsafe {
         let _ = ShowWindow(window.hwnd(), SW_HIDE);
+    }
+}
+
+/// Adds the tray icon to the notification area. `handler` runs on the
+/// UI thread whenever the user picks a menu item.
+pub fn tray_add(
+    window: OverlayWindow,
+    labels: TrayLabels,
+    visible: bool,
+    click_through: bool,
+    handler: Box<dyn Fn(TrayCommand) + Send + Sync>,
+) {
+    if let Some(old) = TRAY.lock().unwrap().take() {
+        drop(old);
+        tray_remove(window);
+    }
+    let tip = labels.tip.clone();
+    *TRAY.lock().unwrap() = Some(TrayState {
+        labels,
+        visible,
+        click_through,
+        handler,
+    });
+    // Safety: the icon is built from the embedded pixels and owned by the
+    // tray until `tray_remove`.
+    unsafe {
+        let icon = tray_icon();
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: window.hwnd(),
+            uID: TRAY_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: TRAY_MSG,
+            hIcon: icon,
+            ..Default::default()
+        };
+        fill_tip(&mut data, &tip);
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            println!("[7paws] tray icon added");
+        } else {
+            eprintln!("[7paws] Shell_NotifyIconW(NIM_ADD) failed");
+        }
+    }
+}
+
+/// Updates the menu's checkbox states without rebuilding the icon.
+pub fn tray_set_state(visible: bool, click_through: bool) {
+    if let Some(state) = TRAY.lock().unwrap().as_mut() {
+        state.visible = visible;
+        state.click_through = click_through;
+    }
+}
+
+/// Removes the icon; safe to call when none was added.
+pub fn tray_remove(window: OverlayWindow) {
+    unsafe { tray_remove_hwnd(window.hwnd()) };
+}
+
+unsafe fn tray_remove_hwnd(hwnd: HWND) {
+    let had = TRAY.lock().unwrap().take().is_some();
+    if had {
+        // Safety: matches the NIM_ADD in `tray_add`.
+        unsafe {
+            let data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_ID,
+                ..Default::default()
+            };
+            if Shell_NotifyIconW(NIM_DELETE, &data).as_bool() {
+                println!("[7paws] tray icon removed");
+            }
+        }
+    }
+}
+
+/// Builds the notification icon from the embedded 32x32 BGRA table.
+unsafe fn tray_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    const SIZE: i32 = 32;
+    // Safety: the pixel table is a fixed 32x32 premultiplied BGRA buffer.
+    unsafe {
+        let bytes = crate::tray_icon::TRAY_ICON_BGRA;
+        let mask = vec![0u8; (SIZE * SIZE / 8) as usize];
+        let color = CreateBitmap(SIZE, SIZE, 1, 32, Some(bytes.as_ptr().cast()));
+        let mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask.as_ptr().cast()));
+        let info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask_bmp.into());
+        icon
+    }
+}
+
+fn fill_tip(data: &mut NOTIFYICONDATAW, tip: &str) {
+    let utf16: Vec<u16> = tip.encode_utf16().take(127).collect();
+    data.szTip[..utf16.len()].copy_from_slice(&utf16);
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Shows the tray menu and dispatches the chosen command.
+unsafe fn on_tray_message(hwnd: HWND, lparam: LPARAM) {
+    let event = (lparam.0 & 0xffff) as u32;
+    if event != WM_RBUTTONUP && event != WM_CONTEXTMENU && event != WM_LBUTTONUP {
+        return;
+    }
+    // Safety: builds and destroys a menu around the blocking track call.
+    unsafe {
+        let (labels, visible, click_through) = {
+            let guard = TRAY.lock().unwrap();
+            let Some(state) = guard.as_ref() else {
+                return;
+            };
+            (
+                TrayLabels {
+                    tip: state.labels.tip.clone(),
+                    toggle_visible: state.labels.toggle_visible.clone(),
+                    toggle_click_through: state.labels.toggle_click_through.clone(),
+                    open_settings: state.labels.open_settings.clone(),
+                    quit: state.labels.quit.clone(),
+                },
+                state.visible,
+                state.click_through,
+            )
+        };
+
+        let menu = match CreatePopupMenu() {
+            Ok(menu) => menu,
+            Err(_) => return,
+        };
+        let visible_flags = if visible {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let click_flags = if click_through {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let visible_text = wide(&labels.toggle_visible);
+        let click_text = wide(&labels.toggle_click_through);
+        let settings_text = wide(&labels.open_settings);
+        let quit_text = wide(&labels.quit);
+        let _ = AppendMenuW(
+            menu,
+            visible_flags,
+            CMD_VISIBLE,
+            windows::core::PCWSTR(visible_text.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            menu,
+            click_flags,
+            CMD_CLICK_THROUGH,
+            windows::core::PCWSTR(click_text.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_SETTINGS,
+            windows::core::PCWSTR(settings_text.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_QUIT,
+            windows::core::PCWSTR(quit_text.as_ptr()),
+        );
+
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        // Required so the menu closes when the user clicks elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+
+        let chosen = match command.0 as usize {
+            CMD_VISIBLE => Some(TrayCommand::ToggleVisible),
+            CMD_CLICK_THROUGH => Some(TrayCommand::ToggleClickThrough),
+            CMD_SETTINGS => Some(TrayCommand::OpenSettings),
+            CMD_QUIT => Some(TrayCommand::Quit),
+            _ => None,
+        };
+        if let Some(command) = chosen {
+            let guard = TRAY.lock().unwrap();
+            if let Some(state) = guard.as_ref() {
+                (state.handler)(command);
+            }
+        }
     }
 }
 
@@ -273,6 +530,11 @@ fn head_hit(cursor: Option<(f32, f32)>) -> bool {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == TRAY_MSG {
+        // Safety: the tray state owns its labels and handler.
+        unsafe { on_tray_message(hwnd, lparam) };
+        return LRESULT(0);
+    }
     match msg {
         WM_NCHITTEST => {
             // Transparent pixels belong to the desktop; only the projected
@@ -367,8 +629,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Safety: ends the message loop started by `run_message_loop`.
-            unsafe { PostQuitMessage(0) };
+            // Safety: removes the tray icon and ends the message loop.
+            unsafe {
+                tray_remove_hwnd(hwnd);
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -383,6 +648,14 @@ pub fn run_message_loop() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+/// Asks the window to close (DestroyWindow runs on its message loop).
+pub fn close(window: OverlayWindow) {
+    // Safety: posting a standard close message is safe from any thread.
+    unsafe {
+        let _ = PostMessageW(Some(window.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 

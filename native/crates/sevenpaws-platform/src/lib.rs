@@ -4,6 +4,8 @@
 //! presenter. macOS is deferred (ADR-N10) and keeps a compiling stub.
 
 #[cfg(windows)]
+mod tray_icon;
+#[cfg(windows)]
 mod windows_impl;
 #[cfg(windows)]
 pub use windows_impl::*;

@@ -34,35 +34,58 @@ fn run_spike(args: &[String]) {
     use std::sync::{Arc, Mutex};
 
     let seconds = parse_seconds(args).unwrap_or(10);
-    let layout = parse_value(args, "--layout")
-        .and_then(|value| sevenpaws_render::layout::LayoutId::parse(&value))
-        .unwrap_or_default();
-    sevenpaws_render::layout::set_active(layout);
-    if let Some(coat) = parse_value(args, "--coat")
-        && !sevenpaws_render::coat::set_active(&coat)
-    {
-        eprintln!("[7paws] unknown coat {coat}, keeping tuxedo");
-    }
-    // Window at 60% scale: 65% = 660x480, 98-key = 650x520, 104-key = 740x520.
-    let (base_w, base_h) = match layout {
-        sevenpaws_render::layout::LayoutId::K65 => (660, 480),
-        sevenpaws_render::layout::LayoutId::K98 => (650, 520),
-        sevenpaws_render::layout::LayoutId::K104 => (740, 520),
+    let custom_settings = parse_value(args, "--settings").map(std::path::PathBuf::from);
+    // A preview must never rewrite the installed app's settings, so it only
+    // reads an explicitly chosen file (or the real one, read-only, when the
+    // user asks for defaults).
+    let settings_path = custom_settings
+        .clone()
+        .unwrap_or_else(sevenpaws_config::config_path);
+    let read_settings = custom_settings.is_some() || args.iter().any(|arg| arg == "--use-settings");
+    let mut settings = if read_settings {
+        sevenpaws_config::load(&settings_path)
+    } else {
+        sevenpaws_config::AppSettings::default()
     };
-    let (win_w, win_h) = ((base_w as f64 * 0.6) as u32, (base_h as f64 * 0.6) as u32);
+    // Command-line overrides win over the file.
+    if let Some(value) = parse_value(args, "--layout")
+        && let Some(layout) = sevenpaws_render::layout::LayoutId::parse(&value)
+    {
+        settings.keyboard_layout = layout.id().to_string();
+    }
+    if let Some(coat) = parse_value(args, "--coat") {
+        settings.coat = coat;
+    }
+    if let Some(scale) = parse_float("--scale") {
+        settings.scale = scale;
+    }
+    settings.normalize();
+
+    let layout =
+        sevenpaws_render::layout::LayoutId::parse(&settings.keyboard_layout).unwrap_or_default();
+    sevenpaws_render::layout::set_active(layout);
+    if !sevenpaws_render::coat::set_active(&settings.coat) {
+        eprintln!("[7paws] unknown coat {}, keeping tuxedo", settings.coat);
+    }
+    // Base window before scale: 65% = 660x480, 98-key = 650x520, 104 = 740x520.
+    let (base_w, base_h) = match layout {
+        sevenpaws_render::layout::LayoutId::K65 => (660.0, 480.0),
+        sevenpaws_render::layout::LayoutId::K98 => (650.0, 520.0),
+        sevenpaws_render::layout::LayoutId::K104 => (740.0, 520.0),
+    };
+    let (win_w, win_h) = (
+        (base_w * settings.scale as f64) as u32,
+        (base_h * settings.scale as f64) as u32,
+    );
     let running = Arc::new(AtomicBool::new(true));
     let render_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-
-    // Position persistence only touches an explicitly chosen file: a preview
-    // must never rewrite the installed app's settings.
-    let settings_path = parse_value(args, "--settings").map(std::path::PathBuf::from);
-    let start_position = settings_path
-        .as_deref()
-        .and_then(sevenpaws_config::load_window_position)
-        .map(|p| (p.x, p.y));
+    let start_position = match (settings.x, settings.y) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    };
 
     let privacy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-        args.iter().any(|arg| arg == "--privacy"),
+        settings.privacy_mode || args.iter().any(|arg| arg == "--privacy"),
     ));
     let input_events = match sevenpaws_input::start(std::sync::Arc::clone(&privacy)) {
         Ok(receiver) => receiver,
@@ -72,6 +95,7 @@ fn run_spike(args: &[String]) {
         }
     };
 
+    let settings = std::sync::Arc::new(Mutex::new(settings));
     let petting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     sevenpaws_platform::set_event_sink(event_sender);
@@ -109,10 +133,68 @@ fn run_spike(args: &[String]) {
         if seconds > 0 {
             sevenpaws_platform::close_after(window, seconds);
         }
-        sevenpaws_platform::start_topmost_guard(window);
+        if settings.lock().unwrap().always_on_top {
+            sevenpaws_platform::start_topmost_guard(window);
+        }
 
-        if let Some(path) = settings_path {
-            start_position_watcher(window, path, Arc::clone(&render_running));
+        // Tray: visible toggle, click-through toggle, settings, quit.
+        {
+            let tray_settings = Arc::clone(&settings);
+            let tray_hwnd = window;
+            let show_tray = settings.lock().unwrap().show_tray_icon;
+            if show_tray {
+                let labels = sevenpaws_platform::TrayLabels {
+                    tip: "7paws".to_string(),
+                    toggle_visible: toggle_visible_label(&tray_settings),
+                    toggle_click_through: "锁定穿透".to_string(),
+                    open_settings: "设置…".to_string(),
+                    quit: "退出".to_string(),
+                };
+                let (visible, click_through) = {
+                    let s = tray_settings.lock().unwrap();
+                    (true, s.click_through_locked)
+                };
+                sevenpaws_platform::tray_add(
+                    window,
+                    labels,
+                    visible,
+                    click_through,
+                    Box::new(move |command| match command {
+                        sevenpaws_platform::TrayCommand::ToggleVisible => {
+                            let visible = sevenpaws_platform::is_visible(tray_hwnd);
+                            if visible {
+                                sevenpaws_platform::hide(tray_hwnd);
+                            } else {
+                                sevenpaws_platform::show(tray_hwnd);
+                            }
+                            let now_visible = !visible;
+                            sevenpaws_platform::tray_set_state(
+                                now_visible,
+                                tray_settings.lock().unwrap().click_through_locked,
+                            );
+                        }
+                        sevenpaws_platform::TrayCommand::ToggleClickThrough => {
+                            let locked = {
+                                let mut s = tray_settings.lock().unwrap();
+                                s.click_through_locked = !s.click_through_locked;
+                                s.click_through_locked
+                            };
+                            let visible = sevenpaws_platform::is_visible(tray_hwnd);
+                            sevenpaws_platform::tray_set_state(visible, locked);
+                        }
+                        sevenpaws_platform::TrayCommand::OpenSettings => {
+                            println!("[7paws] settings window is Phase 3");
+                        }
+                        sevenpaws_platform::TrayCommand::Quit => {
+                            sevenpaws_platform::close(tray_hwnd);
+                        }
+                    }),
+                );
+            }
+        }
+
+        if custom_settings.is_some() {
+            start_position_watcher(window, settings_path.clone(), Arc::clone(&render_running));
         }
 
         let no_render = std::env::var_os("SEVENPAWS_NO_RENDER").is_some();
@@ -122,7 +204,7 @@ fn run_spike(args: &[String]) {
                 println!("[7paws] renderer disabled for baseline measurement");
                 return;
             }
-            render_loop(window, &render_running, input_events, petting);
+            render_loop(window, &render_running, input_events, petting, settings);
         });
         *handle_slot.lock().unwrap() = Some(handle);
 
@@ -138,6 +220,13 @@ fn run_spike(args: &[String]) {
         eprintln!("[7paws] render thread panicked");
     }
     println!("[7paws] spike finished");
+}
+
+/// Tray menu text. The UI language follows the setting once i18n lands.
+fn toggle_visible_label(
+    _settings: &std::sync::Arc<std::sync::Mutex<sevenpaws_config::AppSettings>>,
+) -> String {
+    "显示小猫".to_string()
 }
 
 /// Writes the window position back every 700 ms while visible, mirroring the
@@ -181,6 +270,7 @@ fn render_loop(
     running: &std::sync::atomic::AtomicBool,
     input: std::sync::mpsc::Receiver<sevenpaws_input::InputEvent>,
     petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    settings: std::sync::Arc<std::sync::Mutex<sevenpaws_config::AppSettings>>,
 ) {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -211,6 +301,11 @@ fn render_loop(
     let mut frames: u64 = 0;
     let mut anim = sevenpaws_render::scene_render::Anim::default();
     let mut pose = Pose::new(window, petting);
+    {
+        let s = settings.lock().unwrap();
+        pose.set_sleep_minutes(s.sleep_minutes);
+        pose.set_idle_actions(s.idle_actions);
+    }
     let mut stats = FrameStats::new();
     let mut last_presented: Option<(
         sevenpaws_render::scene_render::Anim,
@@ -597,6 +692,7 @@ struct Pose {
     yawn: f32,
     tongue: f32,
     lid_act: bool,
+    idle_enabled: bool,
 }
 
 #[cfg(windows)]
@@ -659,6 +755,7 @@ impl Pose {
             yawn: 0.0,
             tongue: 0.0,
             lid_act: false,
+            idle_enabled: true,
         }
     }
 
@@ -710,6 +807,18 @@ impl Pose {
             }
             Err(_) => false,
         }
+    }
+
+    fn set_sleep_minutes(&mut self, minutes: u32) {
+        self.sleep_after = if minutes == 0 {
+            1e12
+        } else {
+            (minutes as f32 * 60.0).min(3600.0)
+        };
+    }
+
+    fn set_idle_actions(&mut self, enabled: bool) {
+        self.idle_enabled = enabled;
     }
 
     fn set_simulating(&mut self, simulating: bool) {
@@ -886,7 +995,8 @@ impl Pose {
 
         // Idle actions: once the cat has been calm for 3.5 s it picks an idle
         // action every 7-15 s — the reference's pool and durations.
-        let calm = !typing
+        let calm = self.idle_enabled
+            && !typing
             && !asleep
             && self.joy < 0.05
             && !mousing

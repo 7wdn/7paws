@@ -34,10 +34,43 @@ pub fn is_visible(_window: OverlayWindow) -> bool {
     false
 }
 
+pub fn show(_window: OverlayWindow) {}
+
 pub fn hide(_window: OverlayWindow) {}
+
+pub fn close(_window: OverlayWindow) {}
 
 pub fn start_topmost_guard(_window: OverlayWindow) {}
 
 pub fn close_after(_window: OverlayWindow, _seconds: u64) {}
 
 pub fn run_message_loop() {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayCommand {
+    ToggleVisible,
+    ToggleClickThrough,
+    OpenSettings,
+    Quit,
+}
+
+pub struct TrayLabels {
+    pub tip: String,
+    pub toggle_visible: String,
+    pub toggle_click_through: String,
+    pub open_settings: String,
+    pub quit: String,
+}
+
+pub fn tray_add(
+    _window: OverlayWindow,
+    _labels: TrayLabels,
+    _visible: bool,
+    _click_through: bool,
+    _handler: Box<dyn Fn(TrayCommand) + Send + Sync>,
+) {
+}
+
+pub fn tray_set_state(_visible: bool, _click_through: bool) {}
+
+pub fn tray_remove(_window: OverlayWindow) {}
