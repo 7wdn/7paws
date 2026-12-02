@@ -9,10 +9,6 @@ use crate::geometry::{self, Mesh};
 use crate::math::{self, spline_lookup, spline_table};
 
 const KB_UNIT: f64 = 0.18;
-const KB_Z0: f64 = 0.92;
-const DESK_DX: f64 = 0.2825;
-const TOTAL_UNITS: f64 = 15.0;
-const TOTAL_ROWS: f64 = 5.0;
 
 const BODY_H: f64 = 2.5;
 const NECK_W: f64 = 1.31;
@@ -31,9 +27,6 @@ const FOOT_SIZE: f64 = 0.89;
 const FUR: [f32; 3] = hex(0x151515);
 const PATCH: [f32; 3] = hex(0xf8f6ef);
 const LINE: [f32; 3] = hex(0x8b8f86);
-const KEY_PLAIN: [f32; 3] = hex(0xfbfbf3);
-const KEY_MOD: [f32; 3] = hex(0xe3dfce);
-const KEY_ACCENT: [f32; 3] = hex(0xf2b25c);
 const BOARD: [f32; 3] = hex(0x22231f);
 
 const fn hex(rgb: u32) -> [f32; 3] {
@@ -170,16 +163,12 @@ fn push_back(scene: &mut Scene, mesh: &Mesh, transform: Mat4, color: [f32; 3]) {
 
 fn build_keyboard(scene: &mut Scene) {
     scene.group = GROUP_STATIC;
-    let base_center_x = DESK_DX + (7.5 - TOTAL_UNITS / 2.0) * KB_UNIT;
-    let base_z = KB_Z0 + TOTAL_ROWS / 2.0 * KB_UNIT;
+    let layout = crate::layout::active();
+    let (units, rows) = layout.size();
+    let base_center_x = layout.base_center_x();
+    let base_z = layout.base_z();
 
-    let base = geometry::rounded_slab(
-        TOTAL_UNITS * KB_UNIT + 0.2,
-        TOTAL_ROWS * KB_UNIT + 0.2,
-        0.11,
-        0.1,
-        6,
-    );
+    let base = geometry::rounded_slab(units * KB_UNIT + 0.2, rows * KB_UNIT + 0.2, 0.11, 0.1, 6);
     push(
         scene,
         &base,
@@ -196,31 +185,14 @@ pub struct KeyDef {
     pub wx: f64,
     pub wz: f64,
     pub width: f64,
+    /// Height in keyboard rows (1 = a normal key, 2 = Enter/num-pad +).
+    pub span: f64,
     pub base: [f32; 3],
 }
 
-/// The 65% layout in draw order; `keys::build` renders it from this table.
+/// Keys of the active layout.
 pub fn keys() -> &'static [KeyDef] {
-    static KEYS: std::sync::OnceLock<Vec<KeyDef>> = std::sync::OnceLock::new();
-    KEYS.get_or_init(|| {
-        let mut keys = Vec::with_capacity(60);
-        for (row_index, row) in ROWS_65.iter().enumerate() {
-            let mut u_start = 0.0;
-            for (code, width) in *row {
-                let wx = DESK_DX + (7.5 - (u_start + width / 2.0)) * KB_UNIT;
-                let wz = KB_Z0 + (TOTAL_ROWS - (row_index as f64 + 0.5)) * KB_UNIT;
-                keys.push(KeyDef {
-                    code,
-                    wx,
-                    wz,
-                    width: *width,
-                    base: key_color(code, *width),
-                });
-                u_start += width;
-            }
-        }
-        keys
-    })
+    crate::layout::active().keys()
 }
 
 /// Number of keys in the 65% layout.
@@ -235,21 +207,7 @@ pub fn key_position(index: usize) -> Option<(f64, f64)> {
 
 /// Index of a DOM key code in [`keys`], if the layout has it.
 pub fn key_index(code: &str) -> Option<usize> {
-    keys().iter().position(|key| key.code == code)
-}
-
-fn key_color(code: &str, width: f64) -> [f32; 3] {
-    if code == "Enter" || code == "Backquote" {
-        KEY_ACCENT
-    } else if (width > 1.0 && code != "Space")
-        || code.starts_with("Alt")
-        || code.starts_with("Meta")
-        || code.starts_with("Control")
-    {
-        KEY_MOD
-    } else {
-        KEY_PLAIN
-    }
+    crate::layout::active().key_index(code)
 }
 
 fn build_body(scene: &mut Scene) {
@@ -355,79 +313,6 @@ fn push_raw(scene: &mut Scene, mesh: &crate::DynamicMesh) {
 
 /// Tail: a Catmull-Rom sausage that starts inside the hip and tapers to a
 /// rounded tip, under the cat matrix.
-const ROWS_65: &[&[(&str, f64)]] = &[
-    &[
-        ("Backquote", 1.0),
-        ("Digit1", 1.0),
-        ("Digit2", 1.0),
-        ("Digit3", 1.0),
-        ("Digit4", 1.0),
-        ("Digit5", 1.0),
-        ("Digit6", 1.0),
-        ("Digit7", 1.0),
-        ("Digit8", 1.0),
-        ("Digit9", 1.0),
-        ("Digit0", 1.0),
-        ("Minus", 1.0),
-        ("Equal", 1.0),
-        ("Backspace", 2.0),
-    ],
-    &[
-        ("Tab", 1.5),
-        ("KeyQ", 1.0),
-        ("KeyW", 1.0),
-        ("KeyE", 1.0),
-        ("KeyR", 1.0),
-        ("KeyT", 1.0),
-        ("KeyY", 1.0),
-        ("KeyU", 1.0),
-        ("KeyI", 1.0),
-        ("KeyO", 1.0),
-        ("KeyP", 1.0),
-        ("BracketLeft", 1.0),
-        ("BracketRight", 1.0),
-        ("Backslash", 1.5),
-    ],
-    &[
-        ("CapsLock", 1.75),
-        ("KeyA", 1.0),
-        ("KeyS", 1.0),
-        ("KeyD", 1.0),
-        ("KeyF", 1.0),
-        ("KeyG", 1.0),
-        ("KeyH", 1.0),
-        ("KeyJ", 1.0),
-        ("KeyK", 1.0),
-        ("KeyL", 1.0),
-        ("Semicolon", 1.0),
-        ("Quote", 1.0),
-        ("Enter", 2.25),
-    ],
-    &[
-        ("ShiftLeft", 2.25),
-        ("KeyZ", 1.0),
-        ("KeyX", 1.0),
-        ("KeyC", 1.0),
-        ("KeyV", 1.0),
-        ("KeyB", 1.0),
-        ("KeyN", 1.0),
-        ("KeyM", 1.0),
-        ("Comma", 1.0),
-        ("Period", 1.0),
-        ("Slash", 1.0),
-        ("ShiftRight", 2.75),
-    ],
-    &[
-        ("ControlLeft", 1.25),
-        ("AltLeft", 1.25),
-        ("MetaLeft", 1.25),
-        ("Space", 7.5),
-        ("MetaRight", 1.25),
-        ("AltRight", 1.25),
-        ("ControlRight", 1.25),
-    ],
-];
-
 const HALF_W_POINTS: &[(f64, f64)] = &[
     (0.0, 0.86),
     (0.07, 0.9),

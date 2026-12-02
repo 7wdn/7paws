@@ -9,6 +9,7 @@ pub mod ears;
 pub mod face;
 mod geometry;
 pub mod keys;
+pub mod layout;
 pub mod limbs;
 mod math;
 pub mod mouse;

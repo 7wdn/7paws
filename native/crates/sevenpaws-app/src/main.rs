@@ -34,6 +34,17 @@ fn run_spike(args: &[String]) {
     use std::sync::{Arc, Mutex};
 
     let seconds = parse_seconds(args).unwrap_or(10);
+    let layout = parse_value(args, "--layout")
+        .and_then(|value| sevenpaws_render::layout::LayoutId::parse(&value))
+        .unwrap_or_default();
+    sevenpaws_render::layout::set_active(layout);
+    // Window at 60% scale: 65% = 660x480, 98-key = 650x520, 104-key = 740x520.
+    let (base_w, base_h) = match layout {
+        sevenpaws_render::layout::LayoutId::K65 => (660, 480),
+        sevenpaws_render::layout::LayoutId::K98 => (650, 520),
+        sevenpaws_render::layout::LayoutId::K104 => (740, 520),
+    };
+    let (win_w, win_h) = ((base_w as f64 * 0.6) as u32, (base_h as f64 * 0.6) as u32);
     let running = Arc::new(AtomicBool::new(true));
     let render_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
 
@@ -77,7 +88,7 @@ fn run_spike(args: &[String]) {
         let handle_slot = Arc::clone(&render_handle);
         let input_events = input_events;
 
-        let window = match sevenpaws_platform::create_overlay(396, 288, start_position) {
+        let window = match sevenpaws_platform::create_overlay(win_w, win_h, start_position) {
             Ok(window) => window,
             Err(err) => {
                 eprintln!("[7paws] failed to create overlay window: {err}");
@@ -1101,7 +1112,12 @@ fn parse_value(args: &[String], name: &str) -> Option<String> {
 /// so the layout can be compared against captures without a desktop.
 #[cfg(windows)]
 fn run_shot(path: String) {
-    let (width, height) = parse_value(&std::env::args().skip(1).collect::<Vec<_>>(), "--size")
+    let shot_args: Vec<String> = std::env::args().skip(1).collect();
+    let layout = parse_value(&shot_args, "--layout")
+        .and_then(|value| sevenpaws_render::layout::LayoutId::parse(&value))
+        .unwrap_or_default();
+    sevenpaws_render::layout::set_active(layout);
+    let (width, height) = parse_value(&shot_args, "--size")
         .and_then(|value| {
             let (w, h) = value.split_once('x')?;
             Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))

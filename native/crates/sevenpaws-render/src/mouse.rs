@@ -7,8 +7,11 @@ use crate::DynamicMesh;
 use crate::geometry;
 use crate::scene::GROUP_STATIC;
 
-pub const BASE_X: f64 = -1.5125;
 pub const BASE_Z: f64 = 1.08;
+
+pub fn base_x() -> f64 {
+    crate::layout::active().mouse_x()
+}
 
 const KEY_PLAIN: [f32; 3] = hex(0xfbfbf3);
 const INK: [f32; 3] = hex(0x1c1d1a);
@@ -32,7 +35,7 @@ pub struct MousePose {
 impl MousePose {
     pub fn position(&self) -> [f64; 3] {
         [
-            BASE_X + self.wig_x.min(0.05) as f64,
+            base_x() + self.wig_x.min(0.05) as f64,
             0.0,
             BASE_Z + self.wig_z as f64,
         ]
@@ -41,11 +44,12 @@ impl MousePose {
 
 /// World-space AABB including the nudge range, for the hit region.
 pub fn bounds() -> [f32; 6] {
+    let x = base_x();
     [
-        (BASE_X - 0.25) as f32,
+        (x - 0.25) as f32,
         0.0,
         (BASE_Z - 0.4) as f32,
-        (BASE_X + 0.35) as f32,
+        (x + 0.35) as f32,
         0.3,
         (BASE_Z + 0.5) as f32,
     ]
