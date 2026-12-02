@@ -41,15 +41,17 @@ fn vs_main(in: VertexIn) -> VertexOut {
     // rotated rigidly about its own centre: tilt, then turn, then nod — the
     // same composition as the reference's Euler XYZ.
     if (in.group == 4u) {
-        // The head rides the body's shear exactly (same squash, same shift),
-        // so the neck stays joined; only the head's own rotation is applied
-        // on top, about that transformed centre.
+        // The skull geometry is baked at the rest pivot. Rotate it about that
+        // rest centre, then move it to where the sheared body carries it — the
+        // translation must come after the rotation, or the head stays put while
+        // the body leans away and the neck tears open.
+        let squash = 1.0 - fwd * fwd * 0.35;
         let center = vec3<f32>(
             u.pivot.x + sx * u.pivot.y,
-            u.pivot.y * (1.0 - fwd * fwd * 0.35) + u.head.w,
+            u.pivot.y * squash + u.head.w,
             u.pivot.z + fwd * u.pivot.y,
         );
-        var q = p - center;
+        var q = p - u.pivot.xyz;
         let cz = cos(u.head.z);
         let sz = sin(u.head.z);
         q = vec3<f32>(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z);
@@ -59,6 +61,8 @@ fn vs_main(in: VertexIn) -> VertexOut {
         let cx = cos(u.head.y);
         let sxr = sin(u.head.y);
         q = vec3<f32>(q.x, q.y * cx - q.z * sxr, q.y * sxr + q.z * cx);
+        // Same vertical squash as the body, so the skull keeps the neck covered.
+        q.y *= squash;
         p = q + center;
     }
 

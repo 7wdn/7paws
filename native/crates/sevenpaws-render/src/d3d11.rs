@@ -48,10 +48,11 @@ VSOut vs_main(VSIn input) {
     // Head: rides the sheared body but rotates rigidly about its own centre,
     // tilt then turn then nod (the reference's Euler XYZ order).
     if (input.group == 4u) {
+        float squash = 1.0 - body.y * body.y * 0.35;
         float3 center = float3(pivot.x + body.x * pivot.y,
-                               pivot.y * (1.0 - body.y * body.y * 0.35) + head.w,
+                               pivot.y * squash + head.w,
                                pivot.z + body.y * pivot.y);
-        float3 q = p - center;
+        float3 q = p - pivot.xyz;
         float cz = cos(head.z);
         float sz = sin(head.z);
         q = float3(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z);
@@ -61,6 +62,7 @@ VSOut vs_main(VSIn input) {
         float cx = cos(head.y);
         float sxr = sin(head.y);
         q = float3(q.x, q.y * cx - q.z * sxr, q.y * sxr + q.z * cx);
+        q.y *= squash;
         p = q + center;
     }
     VSOut output;
