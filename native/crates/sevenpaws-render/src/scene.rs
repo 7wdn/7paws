@@ -26,9 +26,6 @@ const FOOT_SIZE: f64 = 0.89;
 // --- palette (tuxedo: the default coat) ---
 const BOARD: [f32; 3] = hex(0x22231f);
 
-fn fur() -> [f32; 3] {
-    crate::coat::active().fur
-}
 fn patch() -> [f32; 3] {
     crate::coat::active().paw
 }
@@ -225,6 +222,7 @@ fn build_body(scene: &mut Scene) {
     let half_w = spline_table(HALF_W_POINTS, 120);
     let front_z = spline_table(FRONT_Z_POINTS, 120);
     let back_z = spline_table(BACK_Z_POINTS, 120);
+    let coat = crate::coat::active();
     let body = geometry::parametric(56, 44, |u, v| {
         let y = v * BODY_H;
         let a = u * std::f64::consts::TAU;
@@ -245,11 +243,11 @@ fn build_body(scene: &mut Scene) {
             mid + 0.1 * (1.0 - top) + a.sin() * depth * g * close * top,
         ]
     });
-    push(
+    push_body(
         scene,
         &body,
         cat * Mat4::from_scale(Vec3::new(BODY_W as f32, BODY_H_SCALE as f32, 1.0)),
-        fur(),
+        coat,
     );
 
     let ball = geometry::uv_sphere(40, 28);
@@ -289,21 +287,56 @@ fn build_head(scene: &mut Scene) {
     scene.group = GROUP_HEAD;
     let ball = geometry::uv_sphere(40, 28);
 
-    // Head: the ellipsoid under the head scale (size x width/height).
+    // Head: the ellipsoid under the head scale (size x width/height),
+    // coloured from the coat pattern.
     let head_at = head_matrix(0.0, 0.0);
-    push(
-        scene,
-        &ball,
-        head_at
-            * Mat4::from_scale(Vec3::new(
-                HEAD_R[0] as f32,
-                HEAD_R[1] as f32,
-                HEAD_R[2] as f32,
-            )),
-        fur(),
-    );
+    let coat = crate::coat::active();
+    let base = scene.positions.len() as u32;
+    let group = scene.group;
+    let verts = head_at
+        * Mat4::from_scale(Vec3::new(
+            HEAD_R[0] as f32,
+            HEAD_R[1] as f32,
+            HEAD_R[2] as f32,
+        ));
+    // UV sphere layout: 41 columns per row, 29 rows.
+    let per_row = 41usize;
+    for (index, p) in ball.positions.iter().enumerate() {
+        let v = verts.transform_point3(Vec3::from_array(*p));
+        let col = (index % per_row) as f64 / (per_row - 1) as f64;
+        let row = (index / per_row) as f64 / 28.0;
+        // At the poles the sphere's v collapses; face the pattern forward.
+        let u = (0.25 + col).rem_euclid(1.0);
+        let vv = 1.0 - row;
+        scene.positions.push(v.to_array());
+        scene.colors.push(crate::texture::head_colour(coat, u, vv));
+        scene.groups.push(group);
+    }
+    for i in &ball.indices {
+        scene.indices.push(base + *i);
+    }
 
     push_raw(scene, &crate::face::whiskers(head_matrix(0.0, 0.0)));
+}
+
+/// Appends the body, colouring each vertex from the coat pattern.
+fn push_body(scene: &mut Scene, mesh: &geometry::Mesh, transform: Mat4, coat: &crate::coat::Coat) {
+    let base = scene.positions.len() as u32;
+    let group = scene.group;
+    // The loft's u is the angle: 0.25 faces the viewer, 0.75 is the back.
+    let per_row = 45usize;
+    for (index, p) in mesh.positions.iter().enumerate() {
+        let v = transform.transform_point3(Vec3::from_array(*p));
+        let angle = (index % per_row) as f64 / (per_row - 1) as f64;
+        let vv = (index / per_row) as f64 / 44.0;
+        let u = (0.25 + angle).rem_euclid(1.0);
+        scene.positions.push(v.to_array());
+        scene.colors.push(crate::texture::body_colour(coat, u, vv));
+        scene.groups.push(group);
+    }
+    for i in &mesh.indices {
+        scene.indices.push(base + *i);
+    }
 }
 
 /// Appends a pre-built mesh whose vertices are already in world space.

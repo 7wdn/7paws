@@ -24,6 +24,10 @@ pub struct Coat {
     pub whisker: [f32; 3],
     pub line: [f32; 3],
     pub pattern: Pattern,
+    /// Stripes (tabby), patches (calico) and the darker extremities (point).
+    pub stripe: [f32; 3],
+    pub patch_a: [f32; 3],
+    pub patch_b: [f32; 3],
 }
 
 const fn rgb(hex: u32) -> [f32; 3] {
@@ -44,6 +48,11 @@ pub static COATS: [Coat; 13] = [
         0xf4f4ee,
         0x8b8f86,
         Pattern::Solid,
+        Marks {
+            stripe: 0x151515,
+            patch_a: 0x151515,
+            patch_b: 0x151515,
+        },
     ),
     coat(
         "orange",
@@ -54,6 +63,11 @@ pub static COATS: [Coat; 13] = [
         0xfffaf0,
         0x7a4312,
         Pattern::Tabby,
+        Marks {
+            stripe: 0xc26a1f,
+            patch_a: 0xc26a1f,
+            patch_b: 0xc26a1f,
+        },
     ),
     coat(
         "tabby",
@@ -64,6 +78,11 @@ pub static COATS: [Coat; 13] = [
         0xf4f0e4,
         0x3f3324,
         Pattern::Tabby,
+        Marks {
+            stripe: 0x4d3d2b,
+            patch_a: 0x4d3d2b,
+            patch_b: 0x4d3d2b,
+        },
     ),
     coat(
         "calico",
@@ -74,6 +93,11 @@ pub static COATS: [Coat; 13] = [
         0xb5b1a2,
         0x8a8676,
         Pattern::Calico,
+        Marks {
+            stripe: 0xf8f6ef,
+            patch_a: 0xe9973f,
+            patch_b: 0x1d1c1a,
+        },
     ),
     coat(
         "siamese",
@@ -84,6 +108,11 @@ pub static COATS: [Coat; 13] = [
         0xefe8dc,
         0x4a3c30,
         Pattern::Point,
+        Marks {
+            stripe: 0x2e2521,
+            patch_a: 0x2e2521,
+            patch_b: 0x2e2521,
+        },
     ),
     coat(
         "black",
@@ -94,6 +123,11 @@ pub static COATS: [Coat; 13] = [
         0xa4a79e,
         0x8b8f86,
         Pattern::Solid,
+        Marks {
+            stripe: 0x101010,
+            patch_a: 0x101010,
+            patch_b: 0x101010,
+        },
     ),
     coat(
         "white",
@@ -104,6 +138,11 @@ pub static COATS: [Coat; 13] = [
         0xb5b1a2,
         0x8a8676,
         Pattern::Solid,
+        Marks {
+            stripe: 0xf8f6ef,
+            patch_a: 0xf8f6ef,
+            patch_b: 0xf8f6ef,
+        },
     ),
     coat(
         "blue",
@@ -114,6 +153,11 @@ pub static COATS: [Coat; 13] = [
         0xf4f4ee,
         0x3c4650,
         Pattern::Solid,
+        Marks {
+            stripe: 0x667686,
+            patch_a: 0x667686,
+            patch_b: 0x667686,
+        },
     ),
     coat(
         "gray-white",
@@ -124,6 +168,11 @@ pub static COATS: [Coat; 13] = [
         0xf4f4ee,
         0x3c4650,
         Pattern::Solid,
+        Marks {
+            stripe: 0x77808b,
+            patch_a: 0x77808b,
+            patch_b: 0x77808b,
+        },
     ),
     coat(
         "orange-white",
@@ -134,6 +183,11 @@ pub static COATS: [Coat; 13] = [
         0xfffaf0,
         0x7a4312,
         Pattern::Solid,
+        Marks {
+            stripe: 0xc26a1f,
+            patch_a: 0xc26a1f,
+            patch_b: 0xc26a1f,
+        },
     ),
     coat(
         "tortie",
@@ -144,6 +198,11 @@ pub static COATS: [Coat; 13] = [
         0xe8e4da,
         0x8b8f86,
         Pattern::Calico,
+        Marks {
+            stripe: 0x24201d,
+            patch_a: 0xc8692c,
+            patch_b: 0x8c4d22,
+        },
     ),
     coat(
         "cream",
@@ -154,6 +213,11 @@ pub static COATS: [Coat; 13] = [
         0xb5a688,
         0x9a7b52,
         Pattern::Tabby,
+        Marks {
+            stripe: 0xe2bf8a,
+            patch_a: 0xe2bf8a,
+            patch_b: 0xe2bf8a,
+        },
     ),
     coat(
         "silver",
@@ -164,8 +228,20 @@ pub static COATS: [Coat; 13] = [
         0x9ea6ac,
         0x6e767c,
         Pattern::Solid,
+        Marks {
+            stripe: 0xd6dadd,
+            patch_a: 0xd6dadd,
+            patch_b: 0xd6dadd,
+        },
     ),
 ];
+
+#[allow(clippy::too_many_arguments)]
+struct Marks {
+    stripe: u32,
+    patch_a: u32,
+    patch_b: u32,
+}
 
 #[allow(clippy::too_many_arguments)]
 const fn coat(
@@ -177,6 +253,7 @@ const fn coat(
     whisker: u32,
     line: u32,
     pattern: Pattern,
+    marks: Marks,
 ) -> Coat {
     Coat {
         id,
@@ -188,6 +265,9 @@ const fn coat(
         whisker: rgb(whisker),
         line: rgb(line),
         pattern,
+        stripe: rgb(marks.stripe),
+        patch_a: rgb(marks.patch_a),
+        patch_b: rgb(marks.patch_b),
     }
 }
 

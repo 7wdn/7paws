@@ -18,6 +18,7 @@ mod readback;
 mod scene;
 pub mod scene_render;
 pub mod tail;
+pub mod texture;
 
 pub use scene::{key_count, key_index, key_position};
 
