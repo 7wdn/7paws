@@ -324,23 +324,6 @@ fn build_head(scene: &mut Scene) {
     scene.group = GROUP_HEAD;
     let ball = geometry::uv_sphere(40, 28);
 
-    // Neck skirt: a short taper under the skull that rides the head group.
-    // At rest it hides inside the body; when the head turns or nods it swings
-    // into the opening, so the neck never shows a gap.
-    let skirt = geometry::lathe(
-        &[
-            (0.30, 0.0),
-            (0.42, 0.16),
-            (0.50, 0.34),
-            (0.54, 0.52),
-            (0.52, 0.66),
-        ],
-        28,
-    );
-    let skirt_at = Mat4::from_translation(Vec3::new(0.0, 1.42, 0.08))
-        * Mat4::from_scale(Vec3::new(0.86, 0.9, 0.86));
-    push(scene, &skirt, skirt_at, FUR);
-
     // Head: the ellipsoid under the head scale (size x width/height).
     let head_at = head_matrix(0.0, 0.0);
     push(
