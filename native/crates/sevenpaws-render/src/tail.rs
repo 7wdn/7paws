@@ -29,15 +29,6 @@ pub const DOWN: [[f64; 3]; 6] = [
 ];
 
 const TAIL_K: f64 = 0.73;
-const FUR: [f32; 3] = hex(0x151515);
-
-const fn hex(rgb: u32) -> [f32; 3] {
-    [
-        ((rgb >> 16) & 0xff) as f32 / 255.0,
-        ((rgb >> 8) & 0xff) as f32 / 255.0,
-        (rgb & 0xff) as f32 / 255.0,
-    ]
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TailPose {
@@ -99,7 +90,7 @@ pub fn build(pose: TailPose) -> DynamicMesh {
     dynamic.push(
         &mesh,
         Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08)),
-        FUR,
+        crate::coat::active().fur,
         GROUP_STATIC,
     );
     dynamic

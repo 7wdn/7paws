@@ -5,6 +5,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod coat;
 pub mod ears;
 pub mod face;
 mod geometry;

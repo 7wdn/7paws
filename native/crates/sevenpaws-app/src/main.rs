@@ -38,6 +38,11 @@ fn run_spike(args: &[String]) {
         .and_then(|value| sevenpaws_render::layout::LayoutId::parse(&value))
         .unwrap_or_default();
     sevenpaws_render::layout::set_active(layout);
+    if let Some(coat) = parse_value(args, "--coat")
+        && !sevenpaws_render::coat::set_active(&coat)
+    {
+        eprintln!("[7paws] unknown coat {coat}, keeping tuxedo");
+    }
     // Window at 60% scale: 65% = 660x480, 98-key = 650x520, 104-key = 740x520.
     let (base_w, base_h) = match layout {
         sevenpaws_render::layout::LayoutId::K65 => (660, 480),
@@ -1117,6 +1122,11 @@ fn run_shot(path: String) {
         .and_then(|value| sevenpaws_render::layout::LayoutId::parse(&value))
         .unwrap_or_default();
     sevenpaws_render::layout::set_active(layout);
+    if let Some(coat) = parse_value(&shot_args, "--coat")
+        && !sevenpaws_render::coat::set_active(&coat)
+    {
+        eprintln!("[7paws] unknown coat {coat}, keeping tuxedo");
+    }
     let (width, height) = parse_value(&shot_args, "--size")
         .and_then(|value| {
             let (w, h) = value.split_once('x')?;

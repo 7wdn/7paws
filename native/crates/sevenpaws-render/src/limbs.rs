@@ -26,16 +26,14 @@ pub const REST_LEFT: [f64; 3] = REST[0];
 pub const REST_RIGHT: [f64; 3] = REST[1];
 pub const STRIKE_Y: f64 = KEY_TOP + 0.09;
 
-const FUR: [f32; 3] = hex(0x151515);
-const PATCH: [f32; 3] = hex(0xf8f6ef);
-const LINE: [f32; 3] = hex(0x8b8f86);
-
-const fn hex(rgb: u32) -> [f32; 3] {
-    [
-        ((rgb >> 16) & 0xff) as f32 / 255.0,
-        ((rgb >> 8) & 0xff) as f32 / 255.0,
-        (rgb & 0xff) as f32 / 255.0,
-    ]
+fn fur() -> [f32; 3] {
+    crate::coat::active().fur
+}
+fn patch() -> [f32; 3] {
+    crate::coat::active().paw
+}
+fn line() -> [f32; 3] {
+    crate::coat::active().line
 }
 
 /// Where each paw currently sits (world space, paw centre).
@@ -115,21 +113,21 @@ fn draw_limb(
         14,
         5,
     );
-    mesh.push(&core, Mat4::IDENTITY, FUR, GROUP_STATIC);
+    mesh.push(&core, Mat4::IDENTITY, fur(), GROUP_STATIC);
     let rim = geometry::tube(
         &geometry::sample_curve(path, rim_radius, 48),
         [1.0, 0.0, 0.0],
         14,
         5,
     );
-    mesh.push_back(&rim, Mat4::IDENTITY, LINE, GROUP_STATIC);
+    mesh.push_back(&rim, Mat4::IDENTITY, line(), GROUP_STATIC);
 
     let root = Mat4::from_translation(Vec3::new(
         shoulder[0] as f32,
         shoulder[1] as f32,
         shoulder[2] as f32,
     )) * Mat4::from_scale(Vec3::splat((leg_radius(0.0) * 1.02) as f32));
-    mesh.push(ball, root, FUR, GROUP_STATIC);
+    mesh.push(ball, root, fur(), GROUP_STATIC);
 
     let paw_at = Mat4::from_translation(Vec3::new(paw[0] as f32, paw[1] as f32, paw[2] as f32))
         * Mat4::from_scale(Vec3::splat(FOOT as f32));
@@ -142,11 +140,11 @@ fn draw_limb(
         0.118,
         (0.325 - 0.01 * lifted) as f32,
     ));
-    mesh.push_back(ball, paw_at * rim_offset, LINE, GROUP_STATIC);
+    mesh.push_back(ball, paw_at * rim_offset, line(), GROUP_STATIC);
     mesh.push(
         ball,
         paw_at * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31)),
-        PATCH,
+        patch(),
         GROUP_STATIC,
     );
 }

@@ -20,20 +20,18 @@ const EYE_TILT: f64 = -0.08;
 const RINGS: usize = 6;
 const SEGMENTS: usize = 32;
 
-// Tuxedo palette entries the face needs.
-const EYE: [f32; 3] = hex(0xe2b93b);
-const SHUT: [f32; 3] = hex(0xe2b93b);
-const PUPIL: [f32; 3] = hex(0x0b0b0b);
-const BLUSH: [f32; 3] = hex(0xf08f9c);
-// The lid is fur-coloured: closing leaves only a thin crescent of iris.
-const LID: [f32; 3] = hex(0x151515);
-
-const fn hex(rgb: u32) -> [f32; 3] {
-    [
-        ((rgb >> 16) & 0xff) as f32 / 255.0,
-        ((rgb >> 8) & 0xff) as f32 / 255.0,
-        (rgb & 0xff) as f32 / 255.0,
-    ]
+// Face colours come from the active coat.
+fn eye() -> [f32; 3] {
+    crate::coat::active().eye
+}
+fn pupil() -> [f32; 3] {
+    crate::coat::active().pupil
+}
+fn blush() -> [f32; 3] {
+    crate::coat::blush()
+}
+fn lid_colour() -> [f32; 3] {
+    crate::coat::lid()
 }
 
 /// Per-frame face state.
@@ -170,7 +168,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
                 s * EYE_TILT,
                 0.008,
             ),
-            if shut { SHUT } else { EYE },
+            if shut { lid_colour() } else { eye() },
             head,
         );
 
@@ -186,7 +184,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
             push_patch(
                 &mut mesh,
                 fill_patch(s * ex + dx, eyc + dy, prx, pry, s * EYE_TILT * 0.5, 0.013),
-                PUPIL,
+                pupil(),
                 head,
             );
         }
@@ -195,7 +193,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
             push_patch(
                 &mut mesh,
                 fill_patch(s * ex, eyc + h * 0.6, er * 1.08, h, s * EYE_TILT, 0.018),
-                LID,
+                lid_colour(),
                 head,
             );
         }
@@ -212,7 +210,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
                     0.0,
                     0.007,
                 ),
-                BLUSH,
+                blush(),
                 head,
             );
         }
@@ -224,8 +222,8 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
 /// Whiskers: three hairs per side, each a thin tube rooted on the cheek.
 /// Static, built once with the scene (they follow the head matrix).
 pub fn whiskers(head: Mat4) -> DynamicMesh {
-    const WHISK: [f32; 3] = hex(0xf4f4ee);
-    const WHISK_OUT: [f32; 3] = hex(0x8b8f86);
+    let whisk = crate::coat::active().whisker;
+    let whisk_out = crate::coat::active().line;
     const WHISK_Y: f64 = 0.08;
     const SCALE: f64 = 0.78;
 
@@ -257,8 +255,8 @@ pub fn whiskers(head: Mat4) -> DynamicMesh {
                     .collect::<Vec<_>>()
             };
 
-            push_tube(&mut mesh, &samples(0.0, 0.5, 8), 0.008, WHISK, pivot);
-            push_tube(&mut mesh, &samples(0.4, 1.0, 10), 0.008, WHISK_OUT, pivot);
+            push_tube(&mut mesh, &samples(0.0, 0.5, 8), 0.008, whisk, pivot);
+            push_tube(&mut mesh, &samples(0.4, 1.0, 10), 0.008, whisk_out, pivot);
         }
     }
     mesh

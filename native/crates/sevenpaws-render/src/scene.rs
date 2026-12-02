@@ -24,10 +24,17 @@ const HEAD_R: [f64; 3] = [0.86, 0.66, 0.7];
 const FOOT_SIZE: f64 = 0.89;
 
 // --- palette (tuxedo: the default coat) ---
-const FUR: [f32; 3] = hex(0x151515);
-const PATCH: [f32; 3] = hex(0xf8f6ef);
-const LINE: [f32; 3] = hex(0x8b8f86);
 const BOARD: [f32; 3] = hex(0x22231f);
+
+fn fur() -> [f32; 3] {
+    crate::coat::active().fur
+}
+fn patch() -> [f32; 3] {
+    crate::coat::active().paw
+}
+fn line() -> [f32; 3] {
+    crate::coat::active().line
+}
 
 const fn hex(rgb: u32) -> [f32; 3] {
     [
@@ -242,7 +249,7 @@ fn build_body(scene: &mut Scene) {
         scene,
         &body,
         cat * Mat4::from_scale(Vec3::new(BODY_W as f32, BODY_H_SCALE as f32, 1.0)),
-        FUR,
+        fur(),
     );
 
     let ball = geometry::uv_sphere(40, 28);
@@ -255,9 +262,9 @@ fn build_body(scene: &mut Scene) {
         let rim = foot_at
             * Mat4::from_translation(Vec3::new(0.0, -0.012, 0.022))
             * Mat4::from_scale(Vec3::new(0.216, 0.118, 0.325));
-        push_back(scene, &ball, rim, LINE);
+        push_back(scene, &ball, rim, line());
         let foot = foot_at * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31));
-        push(scene, &ball, foot, PATCH);
+        push(scene, &ball, foot, patch());
     }
 }
 
@@ -293,7 +300,7 @@ fn build_head(scene: &mut Scene) {
                 HEAD_R[1] as f32,
                 HEAD_R[2] as f32,
             )),
-        FUR,
+        fur(),
     );
 
     push_raw(scene, &crate::face::whiskers(head_matrix(0.0, 0.0)));

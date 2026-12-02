@@ -11,15 +11,6 @@ use crate::scene::{self, GROUP_HEAD};
 const EAR_SIZE: f64 = 1.05;
 const EAR_SPREAD: f64 = 0.95;
 const EAR_T: f64 = 0.5;
-const FUR: [f32; 3] = hex(0x151515);
-
-const fn hex(rgb: u32) -> [f32; 3] {
-    [
-        ((rgb >> 16) & 0xff) as f32 / 255.0,
-        ((rgb >> 8) & 0xff) as f32 / 255.0,
-        (rgb & 0xff) as f32 / 255.0,
-    ]
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EarPose {
@@ -58,7 +49,7 @@ pub fn build(pose: EarPose) -> DynamicMesh {
                 EAR_SIZE as f32,
                 (EAR_SIZE * EAR_T) as f32,
             ));
-        mesh.push(&ear, ear_at, FUR, GROUP_HEAD);
+        mesh.push(&ear, ear_at, crate::coat::active().fur, GROUP_HEAD);
     }
     mesh
 }
