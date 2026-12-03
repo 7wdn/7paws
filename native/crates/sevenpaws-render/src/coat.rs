@@ -1,16 +1,13 @@
-//! Coat palette: one table per built-in coat, mirroring `src/pet/coats.ts`.
-//!
-//! The whole cat reads its colours from here, so switching the coat recolours
-//! body, paws, ears, face and tail at once.
+//! Materials for the built-in coats.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pattern {
     Solid,
     Tabby,
-    Calico,
-    Point,
+    Patches { a: [f32; 3], b: [f32; 3] },
+    Point { mask: [f32; 3] },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -18,19 +15,21 @@ pub struct Coat {
     pub id: &'static str,
     pub fur: [f32; 3],
     pub paw: [f32; 3],
+    pub ear: [f32; 3],
     pub inner: [f32; 3],
+    pub tail: [f32; 3],
+    pub leg_tip: [f32; 3],
     pub eye: [f32; 3],
-    pub pupil: [f32; 3],
+    pub lid: [f32; 3],
+    pub shut: [f32; 3],
     pub whisker: [f32; 3],
+    pub whisker_out: [f32; 3],
     pub line: [f32; 3],
-    pub pattern: Pattern,
-    /// Stripes (tabby), patches (calico) and the darker extremities (point).
     pub stripe: [f32; 3],
-    pub patch_a: [f32; 3],
-    pub patch_b: [f32; 3],
+    pub pattern: Pattern,
 }
 
-const fn rgb(hex: u32) -> [f32; 3] {
+pub(crate) const fn rgb(hex: u32) -> [f32; 3] {
     [
         ((hex >> 16) & 0xff) as f32 / 255.0,
         ((hex >> 8) & 0xff) as f32 / 255.0,
@@ -38,127 +37,99 @@ const fn rgb(hex: u32) -> [f32; 3] {
     ]
 }
 
+const fn coat(
+    id: &'static str,
+    fur: u32,
+    paw: u32,
+    inner: u32,
+    eye: u32,
+    whisker: u32,
+    line: u32,
+) -> Coat {
+    let fur = rgb(fur);
+    let eye = rgb(eye);
+    let line = rgb(line);
+    let luma = 0.2126 * fur[0] + 0.7152 * fur[1] + 0.0722 * fur[2];
+    Coat {
+        id,
+        fur,
+        paw: rgb(paw),
+        ear: fur,
+        inner: rgb(inner),
+        tail: fur,
+        leg_tip: fur,
+        eye,
+        lid: fur,
+        shut: if luma < 0.16 { eye } else { line },
+        whisker: rgb(whisker),
+        whisker_out: line,
+        line,
+        stripe: fur,
+        pattern: Pattern::Solid,
+    }
+}
+
 pub static COATS: [Coat; 13] = [
     coat(
-        "tuxedo",
-        0x151515,
-        0xf8f6ef,
-        0x151515,
-        0xe2b93b,
-        0xf4f4ee,
-        0x8b8f86,
-        Pattern::Solid,
-        Marks {
-            stripe: 0x151515,
-            patch_a: 0x151515,
-            patch_b: 0x151515,
-        },
+        "tuxedo", 0x151515, 0xf8f6ef, 0x151515, 0xe2b93b, 0xf4f4ee, 0x8b8f86,
     ),
-    coat(
-        "orange",
-        0xe9973f,
-        0xfbe8c9,
-        0xe9973f,
-        0x5c8a3a,
-        0xfffaf0,
-        0x7a4312,
-        Pattern::Tabby,
-        Marks {
-            stripe: 0xc26a1f,
-            patch_a: 0xc26a1f,
-            patch_b: 0xc26a1f,
+    Coat {
+        stripe: rgb(0xc26a1f),
+        pattern: Pattern::Tabby,
+        ..coat(
+            "orange", 0xe9973f, 0xfbe8c9, 0xe9973f, 0x5c8a3a, 0xfffaf0, 0x7a4312,
+        )
+    },
+    Coat {
+        stripe: rgb(0x4d3d2b),
+        pattern: Pattern::Tabby,
+        ..coat(
+            "tabby", 0xa08a6c, 0xa08a6c, 0xd9a79a, 0x8fae4a, 0xf4f0e4, 0x3f3324,
+        )
+    },
+    Coat {
+        tail: rgb(0x1d1c1a),
+        whisker_out: rgb(0xb5b1a2),
+        pattern: Pattern::Patches {
+            a: rgb(0xe9973f),
+            b: rgb(0x1d1c1a),
         },
-    ),
-    coat(
-        "tabby",
-        0xa08a6c,
-        0xa08a6c,
-        0xd9a79a,
-        0x8fae4a,
-        0xf4f0e4,
-        0x3f3324,
-        Pattern::Tabby,
-        Marks {
-            stripe: 0x4d3d2b,
-            patch_a: 0x4d3d2b,
-            patch_b: 0x4d3d2b,
+        ..coat(
+            "calico", 0xf8f6ef, 0xf8f6ef, 0xf2b9b0, 0xc79a2e, 0xb5b1a2, 0x8a8676,
+        )
+    },
+    Coat {
+        ear: rgb(0x2e2521),
+        tail: rgb(0x2e2521),
+        leg_tip: rgb(0x2e2521),
+        lid: rgb(0x2e2521),
+        shut: rgb(0x16110f),
+        whisker_out: rgb(0x8a7b66),
+        pattern: Pattern::Point {
+            mask: rgb(0x2e2521),
         },
-    ),
-    coat(
-        "calico",
-        0xf8f6ef,
-        0xf8f6ef,
-        0xf2b9b0,
-        0xc79a2e,
-        0xb5b1a2,
-        0x8a8676,
-        Pattern::Calico,
-        Marks {
-            stripe: 0xf8f6ef,
-            patch_a: 0xe9973f,
-            patch_b: 0x1d1c1a,
-        },
-    ),
-    coat(
-        "siamese",
-        0xe2d6c0,
-        0x2e2521,
-        0x3a2f28,
-        0x8fbde8,
-        0xefe8dc,
-        0x4a3c30,
-        Pattern::Point,
-        Marks {
-            stripe: 0x2e2521,
-            patch_a: 0x2e2521,
-            patch_b: 0x2e2521,
-        },
-    ),
-    coat(
-        "black",
-        0x101010,
-        0x101010,
-        0x101010,
-        0xeab03c,
-        0xa4a79e,
-        0x8b8f86,
-        Pattern::Solid,
-        Marks {
-            stripe: 0x101010,
-            patch_a: 0x101010,
-            patch_b: 0x101010,
-        },
-    ),
-    coat(
-        "white",
-        0xf8f6ef,
-        0xf8f6ef,
-        0xf2b9b0,
-        0x5aa9c9,
-        0xb5b1a2,
-        0x8a8676,
-        Pattern::Solid,
-        Marks {
-            stripe: 0xf8f6ef,
-            patch_a: 0xf8f6ef,
-            patch_b: 0xf8f6ef,
-        },
-    ),
-    coat(
-        "blue",
-        0x8090a0,
-        0x8090a0,
-        0xc59aa0,
-        0xe0a63a,
-        0xf4f4ee,
-        0x3c4650,
-        Pattern::Solid,
-        Marks {
-            stripe: 0x667686,
-            patch_a: 0x667686,
-            patch_b: 0x667686,
-        },
-    ),
+        ..coat(
+            "siamese", 0xe2d6c0, 0x2e2521, 0x3a2f28, 0x8fbde8, 0xefe8dc, 0x4a3c30,
+        )
+    },
+    Coat {
+        whisker_out: rgb(0x101010),
+        ..coat(
+            "black", 0x101010, 0x101010, 0x101010, 0xeab03c, 0xa4a79e, 0x8b8f86,
+        )
+    },
+    Coat {
+        whisker_out: rgb(0xb5b1a2),
+        ..coat(
+            "white", 0xf8f6ef, 0xf8f6ef, 0xf2b9b0, 0x5aa9c9, 0xb5b1a2, 0x8a8676,
+        )
+    },
+    Coat {
+        stripe: rgb(0x667686),
+        ..coat(
+            "blue", 0x8090a0, 0x8090a0, 0xc59aa0, 0xe0a63a, 0xf4f4ee, 0x3c4650,
+        )
+    },
     coat(
         "gray-white",
         0x77808b,
@@ -167,12 +138,6 @@ pub static COATS: [Coat; 13] = [
         0xe0a63a,
         0xf4f4ee,
         0x3c4650,
-        Pattern::Solid,
-        Marks {
-            stripe: 0x77808b,
-            patch_a: 0x77808b,
-            patch_b: 0x77808b,
-        },
     ),
     coat(
         "orange-white",
@@ -182,133 +147,45 @@ pub static COATS: [Coat; 13] = [
         0x5c9a3a,
         0xfffaf0,
         0x7a4312,
-        Pattern::Solid,
-        Marks {
-            stripe: 0xc26a1f,
-            patch_a: 0xc26a1f,
-            patch_b: 0xc26a1f,
-        },
     ),
-    coat(
-        "tortie",
-        0x24201d,
-        0x24201d,
-        0xb98a80,
-        0xe2a83a,
-        0xe8e4da,
-        0x8b8f86,
-        Pattern::Calico,
-        Marks {
-            stripe: 0x24201d,
-            patch_a: 0xc8692c,
-            patch_b: 0x8c4d22,
-        },
-    ),
-    coat(
-        "cream",
-        0xf2dcb3,
-        0xfaf0dc,
-        0xeeaaa0,
-        0xc4722a,
-        0xb5a688,
-        0x9a7b52,
-        Pattern::Tabby,
-        Marks {
-            stripe: 0xe2bf8a,
-            patch_a: 0xe2bf8a,
-            patch_b: 0xe2bf8a,
-        },
-    ),
-    coat(
-        "silver",
-        0xd6dadd,
-        0xf1f2f2,
-        0xe6b6b6,
-        0x4aa868,
-        0x9ea6ac,
-        0x6e767c,
-        Pattern::Solid,
-        Marks {
-            stripe: 0xd6dadd,
-            patch_a: 0xd6dadd,
-            patch_b: 0xd6dadd,
-        },
-    ),
-];
-
-#[allow(clippy::too_many_arguments)]
-struct Marks {
-    stripe: u32,
-    patch_a: u32,
-    patch_b: u32,
-}
-
-#[allow(clippy::too_many_arguments)]
-const fn coat(
-    id: &'static str,
-    fur: u32,
-    paw: u32,
-    inner: u32,
-    eye: u32,
-    whisker: u32,
-    line: u32,
-    pattern: Pattern,
-    marks: Marks,
-) -> Coat {
     Coat {
-        id,
-        fur: rgb(fur),
-        paw: rgb(paw),
-        inner: rgb(inner),
-        eye: rgb(eye),
-        pupil: rgb(0x0b0b0b),
-        whisker: rgb(whisker),
-        line: rgb(line),
-        pattern,
-        stripe: rgb(marks.stripe),
-        patch_a: rgb(marks.patch_a),
-        patch_b: rgb(marks.patch_b),
-    }
-}
+        whisker_out: rgb(0x24201d),
+        pattern: Pattern::Patches {
+            a: rgb(0xc8692c),
+            b: rgb(0x8c4d22),
+        },
+        ..coat(
+            "tortie", 0x24201d, 0x24201d, 0xb98a80, 0xe2a83a, 0xe8e4da, 0x8b8f86,
+        )
+    },
+    Coat {
+        stripe: rgb(0xe2bf8a),
+        whisker_out: rgb(0xb5a688),
+        pattern: Pattern::Tabby,
+        ..coat(
+            "cream", 0xf2dcb3, 0xfaf0dc, 0xeeaaa0, 0xc4722a, 0xb5a688, 0x9a7b52,
+        )
+    },
+    Coat {
+        whisker_out: rgb(0x9ea6ac),
+        ..coat(
+            "silver", 0xd6dadd, 0xf1f2f2, 0xe6b6b6, 0x4aa868, 0x9ea6ac, 0x6e767c,
+        )
+    },
+];
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 
-/// Selects the coat by id; returns false for an unknown id (tuxedo stays).
 pub fn set_active(id: &str) -> bool {
-    match COATS.iter().position(|coat| coat.id == id) {
-        Some(index) => {
-            ACTIVE.store(index as u8, Ordering::Relaxed);
-            true
-        }
-        None => false,
-    }
+    let Some(index) = COATS.iter().position(|coat| coat.id == id) else {
+        return false;
+    };
+    ACTIVE.store(index as u8, Ordering::Relaxed);
+    true
 }
 
 pub fn active() -> &'static Coat {
     &COATS[ACTIVE.load(Ordering::Relaxed) as usize]
-}
-
-/// The colour of the closed-eye line: the iris for dark coats, the outline
-/// colour for pale ones (the reference's `M.shut`).
-pub fn shut() -> [f32; 3] {
-    if luminance(active().fur) < 0.16 {
-        active().eye
-    } else {
-        active().line
-    }
-}
-
-pub fn blush() -> [f32; 3] {
-    let eye = active().eye;
-    [
-        (eye[0] * 0.55 + 0.42).min(1.0),
-        (eye[1] * 0.30 + 0.22).min(1.0),
-        (eye[2] * 0.30 + 0.28).min(1.0),
-    ]
-}
-
-fn luminance(color: [f32; 3]) -> f32 {
-    0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
 }
 
 #[cfg(test)]
@@ -316,31 +193,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_coat_has_a_unique_id() {
-        let mut ids: Vec<&str> = COATS.iter().map(|c| c.id).collect();
-        let total = ids.len();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), total);
-        assert_eq!(total, 13);
-    }
-
-    #[test]
-    fn tuxedo_is_the_default() {
-        assert_eq!(active().id, "tuxedo");
-    }
-
-    #[test]
-    fn selecting_a_coat_changes_the_fur() {
-        let before = active().fur;
-        assert!(set_active("orange"));
-        assert_ne!(active().fur, before);
-        assert!(set_active("tuxedo"));
-    }
-
-    #[test]
-    fn unknown_coat_is_rejected() {
+    fn built_in_coats_use_the_expected_ids_and_order() {
+        assert_eq!(
+            COATS.map(|coat| coat.id),
+            [
+                "tuxedo",
+                "orange",
+                "tabby",
+                "calico",
+                "siamese",
+                "black",
+                "white",
+                "blue",
+                "gray-white",
+                "orange-white",
+                "tortie",
+                "cream",
+                "silver",
+            ]
+        );
         assert!(!set_active("no-such-coat"));
-        assert_eq!(active().id, "tuxedo");
+    }
+
+    #[test]
+    fn distinct_materials_are_not_replaced_by_the_base_fur() {
+        let calico = COATS[3];
+        assert_eq!(calico.tail, rgb(0x1d1c1a));
+        let siamese = COATS[4];
+        assert_eq!(siamese.paw, rgb(0x2e2521));
+        for color in [siamese.ear, siamese.tail, siamese.leg_tip, siamese.lid] {
+            assert_eq!(color, siamese.paw);
+        }
+        assert_eq!(siamese.shut, rgb(0x16110f));
+        assert_eq!(COATS[5].whisker_out, COATS[5].fur);
+        assert_eq!(COATS[6].whisker_out, COATS[6].whisker);
+        assert_ne!(COATS[7].stripe, COATS[7].fur);
+        assert_eq!(COATS[9].stripe, COATS[9].fur);
+        assert_eq!(COATS[10].whisker_out, COATS[10].fur);
+        for &i in &[11, 12] {
+            assert_eq!(COATS[i].whisker_out, COATS[i].whisker);
+        }
     }
 }

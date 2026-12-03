@@ -9,16 +9,21 @@ struct Uniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var coat_maps: texture_2d_array<f32>;
+@group(0) @binding(2) var coat_sampler: sampler;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) color: vec3<f32>,
     @location(2) group: u32,
+    @location(3) coat_uv: vec2<f32>,
 };
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec3<f32>,
+    @location(1) coat_uv: vec2<f32>,
+    @location(2) @interpolate(flat) layer: u32,
 };
 
 @vertex
@@ -71,10 +76,17 @@ fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.clip = u.view_proj * vec4<f32>(p, 1.0);
     out.color = in.color;
+    out.coat_uv = in.coat_uv;
+    out.layer = select(select(0u, 1u, in.group == 4u), 2u, in.coat_uv.y < 0.0);
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let dx = dpdx(in.coat_uv);
+    let dy = dpdy(in.coat_uv);
+    if (in.layer < 2u) {
+        return textureSampleGrad(coat_maps, coat_sampler, in.coat_uv, i32(in.layer), dx, dy);
+    }
     return vec4<f32>(in.color, 1.0);
 }

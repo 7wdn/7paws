@@ -90,7 +90,7 @@ pub fn build(pose: TailPose) -> DynamicMesh {
     dynamic.push(
         &mesh,
         Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08)),
-        crate::coat::active().fur,
+        crate::coat::active().tail,
         GROUP_STATIC,
     );
     dynamic

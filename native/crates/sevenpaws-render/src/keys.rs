@@ -11,7 +11,6 @@ use crate::scene::KeyDef;
 /// Press depth and glow decay from the reference scene.
 const PRESS_DEPTH: f64 = 0.045;
 const GLOW_DECAY: f32 = 5.0;
-pub const HIT_COLOR: [f32; 3] = [0.886, 0.725, 0.231]; // #e2b93b, tuxedo iris
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyPose<'a> {
@@ -34,6 +33,7 @@ pub fn build(keys: &[KeyDef], pose: &KeyPose) -> DynamicMesh {
     let mut mesh = DynamicMesh::default();
     let layout = crate::layout::active();
     let left_mouse = crate::layout::left_mouse();
+    let hit_color = crate::coat::active().eye;
     for (index, key) in keys.iter().enumerate() {
         let down = pose.down.get(index).copied().unwrap_or(false);
         let glow = pose.glow.get(index).copied().unwrap_or(0.0);
@@ -45,7 +45,7 @@ pub fn build(keys: &[KeyDef], pose: &KeyPose) -> DynamicMesh {
         let y = 0.145 - if down { PRESS_DEPTH } else { 0.0 };
         let x = layout.key_x(key.wx, left_mouse);
         let transform = Mat4::from_translation(Vec3::new(x as f32, y as f32, key.wz as f32));
-        let color = lerp(key.base, HIT_COLOR, glow);
+        let color = lerp(key.base, hit_color, glow);
         mesh.push(&cap, transform, color, scene::GROUP_STATIC);
     }
     mesh

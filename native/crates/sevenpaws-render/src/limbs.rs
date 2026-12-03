@@ -26,16 +26,6 @@ pub const REST_LEFT: [f64; 3] = REST[0];
 pub const REST_RIGHT: [f64; 3] = REST[1];
 pub const STRIKE_Y: f64 = KEY_TOP + 0.09;
 
-fn fur() -> [f32; 3] {
-    crate::coat::active().fur
-}
-fn patch() -> [f32; 3] {
-    crate::coat::active().paw
-}
-fn line() -> [f32; 3] {
-    crate::coat::active().line
-}
-
 /// Where each paw currently sits (world space, paw centre).
 #[derive(Clone, Copy, Debug)]
 pub struct PawPose {
@@ -87,6 +77,7 @@ fn draw_limb(
     shoulder: [f64; 3],
     paw: [f64; 3],
 ) {
+    let coat = crate::coat::active();
     // The paw hangs a touch under the strike point; the leg aims there.
     let tip = [paw[0], paw[1] + 0.05 * FOOT, paw[2] - 0.1 * FOOT];
 
@@ -113,27 +104,41 @@ fn draw_limb(
     let rim_radius = |t: f64| leg_radius(t) + rim_w * math::smooth(0.3, 0.6, t);
     let path = |t: f64| geometry::quadratic_bezier_point(shoulder, v1, tip, t);
 
+    const SEGMENTS: usize = 48;
+    const SIDES: usize = 14;
     let core = geometry::tube(
-        &geometry::sample_curve(path, leg_radius, 48),
+        &geometry::sample_curve(path, leg_radius, SEGMENTS),
         [1.0, 0.0, 0.0],
-        14,
+        SIDES,
         5,
     );
-    mesh.push(&core, Mat4::IDENTITY, fur(), GROUP_STATIC);
+    let start = mesh.colors.len();
+    mesh.push(&core, Mat4::IDENTITY, coat.fur, GROUP_STATIC);
+    if coat.leg_tip != coat.fur {
+        for (ring, colors) in mesh.colors[start..].chunks_mut(SIDES).enumerate() {
+            let t = ring.min(SEGMENTS) as f64 / SEGMENTS as f64;
+            let f = math::smooth(0.38, 0.62, t) as f32;
+            colors.fill(
+                Vec3::from_array(coat.fur)
+                    .lerp(Vec3::from_array(coat.leg_tip), f)
+                    .to_array(),
+            );
+        }
+    }
     let rim = geometry::tube(
-        &geometry::sample_curve(path, rim_radius, 48),
+        &geometry::sample_curve(path, rim_radius, SEGMENTS),
         [1.0, 0.0, 0.0],
-        14,
+        SIDES,
         5,
     );
-    mesh.push_back(&rim, Mat4::IDENTITY, line(), GROUP_STATIC);
+    mesh.push_back(&rim, Mat4::IDENTITY, coat.line, GROUP_STATIC);
 
     let root = Mat4::from_translation(Vec3::new(
         shoulder[0] as f32,
         shoulder[1] as f32,
         shoulder[2] as f32,
     )) * Mat4::from_scale(Vec3::splat((leg_radius(0.0) * 1.02) as f32));
-    mesh.push(ball, root, fur(), GROUP_STATIC);
+    mesh.push(ball, root, coat.fur, GROUP_STATIC);
 
     let paw_at = Mat4::from_translation(Vec3::new(paw[0] as f32, paw[1] as f32, paw[2] as f32))
         * Mat4::from_scale(Vec3::splat(FOOT as f32));
@@ -146,11 +151,11 @@ fn draw_limb(
         0.118,
         (0.325 - 0.01 * lifted) as f32,
     ));
-    mesh.push_back(ball, paw_at * rim_offset, line(), GROUP_STATIC);
+    mesh.push_back(ball, paw_at * rim_offset, coat.line, GROUP_STATIC);
     mesh.push(
         ball,
         paw_at * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31)),
-        patch(),
+        coat.paw,
         GROUP_STATIC,
     );
 }

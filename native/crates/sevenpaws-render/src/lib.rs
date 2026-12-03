@@ -101,6 +101,7 @@ impl DynamicMesh {
 }
 
 /// Prints process RSS during startup probing (Phase 0 metric attribution).
+#[cfg(windows)]
 pub fn rss_probe(stage: &str) {
     if std::env::var_os("SEVENPAWS_RSS_PROBE").is_none() {
         return;

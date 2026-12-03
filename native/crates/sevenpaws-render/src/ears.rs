@@ -1,6 +1,8 @@
 //! Ears: lathed cones seated in the head, rebuilt per frame so they can flick
 //! and relax the way the reference animates them.
 
+use std::sync::OnceLock;
+
 use glam::{Mat4, Vec3};
 
 use crate::DynamicMesh;
@@ -22,14 +24,9 @@ pub struct EarPose {
 
 /// Builds both ears for the current pose, in world space at the resting head.
 pub fn build(pose: EarPose) -> DynamicMesh {
-    let points: Vec<(f64, f64)> = (0..29)
-        .map(|i| {
-            let y = i as f64 / 28.0 * 0.588;
-            (ear_radius(y).max(0.0), y)
-        })
-        .collect();
-    let ear = geometry::lathe(&points, 32);
-
+    static SURFACES: OnceLock<(geometry::Mesh, geometry::Mesh)> = OnceLock::new();
+    let (ear, inner) = SURFACES.get_or_init(surfaces);
+    let coat = crate::coat::active();
     let head = scene::head_matrix(0.0, 0.0);
     let mut mesh = DynamicMesh::default();
     for (index, side) in [-1.0f32, 1.0].into_iter().enumerate() {
@@ -44,18 +41,17 @@ pub fn build(pose: EarPose) -> DynamicMesh {
         let ear_at = head
             * Mat4::from_translation(Vec3::new((s * 0.46 * EAR_SPREAD) as f32, 0.3, -0.04))
             * Mat4::from_rotation_z(rotation as f32)
-            * Mat4::from_scale(Vec3::new(
-                EAR_SIZE as f32,
-                EAR_SIZE as f32,
-                (EAR_SIZE * EAR_T) as f32,
-            ));
-        mesh.push(&ear, ear_at, crate::coat::active().fur, GROUP_HEAD);
+            * Mat4::from_scale(Vec3::splat(EAR_SIZE as f32));
+        let flatten = Mat4::from_scale(Vec3::new(1.0, 1.0, EAR_T as f32));
+        mesh.push(ear, ear_at * flatten, coat.ear, GROUP_HEAD);
+        if coat.inner != coat.ear {
+            mesh.push(inner, ear_at, coat.inner, GROUP_HEAD);
+        }
     }
     mesh
 }
 
-/// Ear radius profile from the reference spline.
-fn ear_radius(y: f64) -> f64 {
+fn surfaces() -> (geometry::Mesh, geometry::Mesh) {
     const P: [(f64, f64); 6] = [
         (0.0, 0.3),
         (0.12, 0.285),
@@ -64,25 +60,21 @@ fn ear_radius(y: f64) -> f64 {
         (0.56, 0.062),
         (0.588, 0.0),
     ];
-    if y <= P[0].0 {
-        return P[0].1;
-    }
-    for pair in P.windows(2) {
-        let (y0, r0) = pair[0];
-        let (y1, r1) = pair[1];
-        if y <= y1 {
-            let t = (y - y0) / (y1 - y0);
-            return r0 + (r1 - r0) * t;
-        }
-    }
-    0.0
-}
-
-/// The reference smoothstep, kept for parity when tuning the profile.
-#[allow(dead_code)]
-fn smooth(a: f64, b: f64, v: f64) -> f64 {
-    let t = math::clamp((v - a) / (b - a), 0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    let profile = math::spline_table(&P, 120);
+    let radius = |y| math::spline_lookup(&profile, y).max(0.0);
+    let points: Vec<_> = (0..=28)
+        .map(|i| {
+            let y = i as f64 / 28.0 * 0.588;
+            (radius(y), y)
+        })
+        .collect();
+    let inner = geometry::parametric(20, 28, |u, v| {
+        let y = 0.1 + 0.37 * v;
+        let r = radius(y);
+        let a = (u - 0.5) * 1.44 * (1.0 - v.powi(5)).sqrt() * (0.72 + 0.28 * (v * 6.0).min(1.0));
+        [r * a.sin(), y, r * a.cos() * EAR_T + 0.007]
+    });
+    (geometry::lathe(&points, 32), inner)
 }
 
 #[cfg(test)]

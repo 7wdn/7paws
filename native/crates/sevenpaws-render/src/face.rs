@@ -20,27 +20,10 @@ const EYE_TILT: f64 = -0.08;
 const RINGS: usize = 6;
 const SEGMENTS: usize = 32;
 
-// Face colours come from the active coat.
-fn eye() -> [f32; 3] {
-    crate::coat::active().eye
-}
-fn pupil() -> [f32; 3] {
-    crate::coat::active().pupil
-}
-fn blush() -> [f32; 3] {
-    crate::coat::blush()
-}
+const PUPIL: [f32; 3] = crate::coat::rgb(0x0b0b0b);
+const BLUSH: [f32; 3] = crate::coat::rgb(0xf08f9c);
 const MOUTH: [f32; 3] = [0.847, 0.400, 0.486];
 const TONGUE: [f32; 3] = [0.941, 0.541, 0.596];
-fn lid_colour() -> [f32; 3] {
-    // The lid itself is fur; it slides over the iris and leaves a crescent of
-    // the shut colour visible underneath.
-    crate::coat::active().fur
-}
-
-fn shut_colour() -> [f32; 3] {
-    crate::coat::shut()
-}
 
 /// Per-frame face state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -158,6 +141,7 @@ fn push_patch(mesh: &mut DynamicMesh, patch: Patch, color: [f32; 3], head: Mat4)
 /// Builds the face for the current pose, in world space.
 pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
     let mut mesh = DynamicMesh::default();
+    let coat = crate::coat::active();
 
     let lid = pose.lid as f64;
     let shut = lid > 0.7;
@@ -180,7 +164,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
                 s * EYE_TILT,
                 0.008,
             ),
-            if shut { shut_colour() } else { eye() },
+            if shut { coat.shut } else { coat.eye },
             head,
         );
 
@@ -196,7 +180,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
             push_patch(
                 &mut mesh,
                 fill_patch(s * ex + dx, eyc + dy, prx, pry, s * EYE_TILT * 0.5, 0.013),
-                pupil(),
+                PUPIL,
                 head,
             );
         }
@@ -205,7 +189,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
             push_patch(
                 &mut mesh,
                 fill_patch(s * ex, eyc + h * 0.6, er * 1.08, h, s * EYE_TILT, 0.018),
-                lid_colour(),
+                coat.lid,
                 head,
             );
         }
@@ -239,7 +223,7 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
                     0.0,
                     0.007,
                 ),
-                blush(),
+                BLUSH,
                 head,
             );
         }
@@ -258,11 +242,26 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
     mesh
 }
 
+pub(crate) fn forehead(coat: &crate::coat::Coat, head: Mat4) -> DynamicMesh {
+    let mut mesh = DynamicMesh::default();
+    if coat.pattern != crate::coat::Pattern::Solid || coat.stripe != coat.fur {
+        for x in [-0.2_f64, 0.0, 0.2] {
+            let y = (EYE_Y + 0.3).clamp(0.34, 0.5) - x.abs() * 0.25;
+            push_patch(
+                &mut mesh,
+                fill_patch(x * 0.8, y, 0.04, 0.09, 0.0, 0.006),
+                coat.stripe,
+                head,
+            );
+        }
+    }
+    mesh
+}
+
 /// Whiskers: three hairs per side, each a thin tube rooted on the cheek.
 /// Static, built once with the scene (they follow the head matrix).
 pub fn whiskers(head: Mat4) -> DynamicMesh {
-    let whisk = crate::coat::active().whisker;
-    let whisk_out = crate::coat::active().line;
+    let coat = crate::coat::active();
     const WHISK_Y: f64 = 0.08;
     const SCALE: f64 = 0.78;
 
@@ -294,8 +293,21 @@ pub fn whiskers(head: Mat4) -> DynamicMesh {
                     .collect::<Vec<_>>()
             };
 
-            push_tube(&mut mesh, &samples(0.0, 0.5, 8), 0.008, whisk, pivot);
-            push_tube(&mut mesh, &samples(0.4, 1.0, 10), 0.008, whisk_out, pivot);
+            let split = 6.0 / 14.0;
+            push_tube(
+                &mut mesh,
+                &samples(0.0, split, 8),
+                0.008,
+                coat.whisker,
+                pivot,
+            );
+            push_tube(
+                &mut mesh,
+                &samples(split, 1.0, 10),
+                0.008,
+                coat.whisker_out,
+                pivot,
+            );
         }
     }
     mesh

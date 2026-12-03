@@ -5,8 +5,10 @@
 
 use glam::{Mat4, Vec3};
 
+use crate::coat::{Coat, Pattern};
 use crate::geometry::{self, Mesh};
 use crate::math::{self, spline_lookup, spline_table};
+use crate::texture::UNTEXTURED;
 
 const KB_UNIT: f64 = 0.18;
 
@@ -25,13 +27,6 @@ const FOOT_SIZE: f64 = 0.89;
 
 // --- palette (tuxedo: the default coat) ---
 const BOARD: [f32; 3] = hex(0x22231f);
-
-fn patch() -> [f32; 3] {
-    crate::coat::active().paw
-}
-fn line() -> [f32; 3] {
-    crate::coat::active().line
-}
 
 const fn hex(rgb: u32) -> [f32; 3] {
     [
@@ -61,6 +56,7 @@ pub struct Scene {
     pub positions: Vec<[f32; 3]>,
     pub colors: Vec<[f32; 3]>,
     pub groups: Vec<u32>,
+    pub coat_uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     /// Indices for back-side shells, drawn with front faces culled.
     pub back_indices: Vec<u32>,
@@ -70,10 +66,10 @@ pub struct Scene {
 }
 
 impl Scene {
-    pub fn build() -> Self {
+    pub fn build(coat: &Coat) -> Self {
         let mut scene = Scene::default();
-        with_part(&mut scene, Part::Body, build_body);
-        with_part(&mut scene, Part::Head, build_head);
+        with_part(&mut scene, Part::Body, |scene| build_body(scene, coat));
+        with_part(&mut scene, Part::Head, |scene| build_head(scene, coat));
         with_part(&mut scene, Part::Keyboard, build_keyboard);
         scene.parts.push((Part::Tail, crate::tail::bounds()));
         scene.parts.push((Part::Mouse, crate::mouse::bounds()));
@@ -143,6 +139,7 @@ fn push(scene: &mut Scene, mesh: &Mesh, transform: Mat4, color: [f32; 3]) {
         scene.positions.push(v.to_array());
         scene.colors.push(color);
         scene.groups.push(group);
+        scene.coat_uvs.push(UNTEXTURED);
     }
     for i in &mesh.indices {
         scene.indices.push(base + *i);
@@ -159,6 +156,7 @@ fn push_back(scene: &mut Scene, mesh: &Mesh, transform: Mat4, color: [f32; 3]) {
         scene.positions.push(v.to_array());
         scene.colors.push(color);
         scene.groups.push(group);
+        scene.coat_uvs.push(UNTEXTURED);
     }
     for i in &mesh.indices {
         scene.back_indices.push(base + *i);
@@ -218,7 +216,36 @@ pub fn key_index(code: &str) -> Option<usize> {
     crate::layout::active().key_index(code)
 }
 
-fn build_body(scene: &mut Scene) {
+const BODY_SLICES: usize = 56;
+const BODY_STACKS: usize = 44;
+const HEAD_SLICES: usize = 40;
+const HEAD_STACKS: usize = 28;
+
+fn body_uv(index: usize) -> [f32; 2] {
+    let stride = BODY_STACKS + 1;
+    [
+        (index / stride) as f32 / BODY_SLICES as f32,
+        1.0 - (index % stride) as f32 / BODY_STACKS as f32,
+    ]
+}
+
+fn head_uv(index: usize) -> [f32; 2] {
+    let stride = HEAD_SLICES + 1;
+    let row = index / stride;
+    let pole_offset = if row == 0 {
+        0.5
+    } else if row == HEAD_STACKS {
+        -0.5
+    } else {
+        0.0
+    };
+    [
+        ((index % stride) as f32 + pole_offset) / HEAD_SLICES as f32,
+        row as f32 / HEAD_STACKS as f32,
+    ]
+}
+
+fn build_body(scene: &mut Scene, coat: &Coat) {
     scene.group = GROUP_CAT;
     let cat = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08));
 
@@ -226,8 +253,7 @@ fn build_body(scene: &mut Scene) {
     let half_w = spline_table(HALF_W_POINTS, 120);
     let front_z = spline_table(FRONT_Z_POINTS, 120);
     let back_z = spline_table(BACK_Z_POINTS, 120);
-    let coat = crate::coat::active();
-    let body = geometry::parametric(56, 44, |u, v| {
+    let body = geometry::parametric(BODY_SLICES, BODY_STACKS, |u, v| {
         let y = v * BODY_H;
         let a = u * std::f64::consts::TAU;
         let close = (1.0 - (1.0 - (y / 0.12).min(1.0)).powi(2)).max(0.0).sqrt();
@@ -247,12 +273,18 @@ fn build_body(scene: &mut Scene) {
             mid + 0.1 * (1.0 - top) + a.sin() * depth * g * close * top,
         ]
     });
-    push_body(
+    let body_start = scene.positions.len();
+    push(
         scene,
         &body,
         cat * Mat4::from_scale(Vec3::new(BODY_W as f32, BODY_H_SCALE as f32, 1.0)),
-        coat,
+        coat.fur,
     );
+    if matches!(coat.pattern, Pattern::Tabby | Pattern::Patches { .. }) {
+        for (i, uv) in scene.coat_uvs[body_start..].iter_mut().enumerate() {
+            *uv = body_uv(i);
+        }
+    }
 
     let ball = geometry::uv_sphere(40, 28);
 
@@ -264,9 +296,9 @@ fn build_body(scene: &mut Scene) {
         let rim = foot_at
             * Mat4::from_translation(Vec3::new(0.0, -0.012, 0.022))
             * Mat4::from_scale(Vec3::new(0.216, 0.118, 0.325));
-        push_back(scene, &ball, rim, line());
+        push_back(scene, &ball, rim, coat.line);
         let foot = foot_at * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31));
-        push(scene, &ball, foot, patch());
+        push(scene, &ball, foot, coat.paw);
     }
 }
 
@@ -287,60 +319,24 @@ pub fn head_matrix(turn: f32, nod: f32) -> Mat4 {
 /// World-space pivot the head rotates around (the neck top).
 pub const HEAD_PIVOT: [f32; 3] = [0.0, 2.3, 0.18];
 
-fn build_head(scene: &mut Scene) {
+fn build_head(scene: &mut Scene, coat: &Coat) {
     scene.group = GROUP_HEAD;
-    let ball = geometry::uv_sphere(40, 28);
-
-    // Head: the ellipsoid under the head scale (size x width/height),
-    // coloured from the coat pattern.
+    let ball = geometry::uv_sphere(HEAD_SLICES, HEAD_STACKS);
     let head_at = head_matrix(0.0, 0.0);
-    let coat = crate::coat::active();
-    let base = scene.positions.len() as u32;
-    let group = scene.group;
-    let verts = head_at
-        * Mat4::from_scale(Vec3::new(
-            HEAD_R[0] as f32,
-            HEAD_R[1] as f32,
-            HEAD_R[2] as f32,
-        ));
-    // UV sphere layout: 41 columns per row, 29 rows.
-    let per_row = 41usize;
-    for (index, p) in ball.positions.iter().enumerate() {
-        let v = verts.transform_point3(Vec3::from_array(*p));
-        let col = (index % per_row) as f64 / (per_row - 1) as f64;
-        let row = (index / per_row) as f64 / 28.0;
-        // At the poles the sphere's v collapses; face the pattern forward.
-        let u = (0.25 + col).rem_euclid(1.0);
-        let vv = 1.0 - row;
-        scene.positions.push(v.to_array());
-        scene.colors.push(crate::texture::head_colour(coat, u, vv));
-        scene.groups.push(group);
+    let start = scene.positions.len();
+    push(
+        scene,
+        &ball,
+        head_at * Mat4::from_scale(Vec3::from_array(HEAD_R.map(|r| r as f32))),
+        coat.fur,
+    );
+    if coat.pattern != Pattern::Solid {
+        for (i, uv) in scene.coat_uvs[start..].iter_mut().enumerate() {
+            *uv = head_uv(i);
+        }
     }
-    for i in &ball.indices {
-        scene.indices.push(base + *i);
-    }
-
-    push_raw(scene, &crate::face::whiskers(head_matrix(0.0, 0.0)));
-}
-
-/// Appends the body, colouring each vertex from the coat pattern.
-fn push_body(scene: &mut Scene, mesh: &geometry::Mesh, transform: Mat4, coat: &crate::coat::Coat) {
-    let base = scene.positions.len() as u32;
-    let group = scene.group;
-    // The loft's u is the angle: 0.25 faces the viewer, 0.75 is the back.
-    let per_row = 45usize;
-    for (index, p) in mesh.positions.iter().enumerate() {
-        let v = transform.transform_point3(Vec3::from_array(*p));
-        let angle = (index % per_row) as f64 / (per_row - 1) as f64;
-        let vv = (index / per_row) as f64 / 44.0;
-        let u = (0.25 + angle).rem_euclid(1.0);
-        scene.positions.push(v.to_array());
-        scene.colors.push(crate::texture::body_colour(coat, u, vv));
-        scene.groups.push(group);
-    }
-    for i in &mesh.indices {
-        scene.indices.push(base + *i);
-    }
+    push_raw(scene, &crate::face::forehead(coat, head_at));
+    push_raw(scene, &crate::face::whiskers(head_at));
 }
 
 /// Appends a pre-built mesh whose vertices are already in world space.
@@ -349,6 +345,7 @@ fn push_raw(scene: &mut Scene, mesh: &crate::DynamicMesh) {
     scene.positions.extend_from_slice(&mesh.positions);
     scene.colors.extend_from_slice(&mesh.colors);
     scene.groups.extend_from_slice(&mesh.groups);
+    scene.coat_uvs.resize(scene.positions.len(), UNTEXTURED);
     scene.indices.extend(mesh.indices.iter().map(|i| base + *i));
     scene
         .back_indices
@@ -412,8 +409,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_uv_surfaces_face_front_at_quarter_turn() {
+        let head = HEAD_STACKS / 2 * (HEAD_SLICES + 1);
+        let body = BODY_STACKS + 1;
+        assert_eq!(head_uv(head + HEAD_SLICES / 4), [0.25, 0.5]);
+        assert_eq!(head_uv(head + 3 * HEAD_SLICES / 4), [0.75, 0.5]);
+        assert_eq!(
+            body_uv(BODY_SLICES / 4 * body + BODY_STACKS / 2),
+            [0.25, 0.5]
+        );
+        assert_eq!(
+            body_uv(3 * BODY_SLICES / 4 * body + BODY_STACKS),
+            [0.75, 0.0]
+        );
+    }
+
+    #[test]
     fn hit_regions_cover_five_parts_in_order() {
-        let scene = Scene::build();
+        let scene = Scene::build(crate::coat::active());
         let regions = scene.hit_regions(view_proj(660, 480));
         assert_eq!(regions.len(), 5, "head, body, tail, keyboard, mouse");
         assert_eq!(
@@ -440,7 +453,7 @@ mod tests {
 
     #[test]
     fn keyboard_sits_below_the_head() {
-        let scene = Scene::build();
+        let scene = Scene::build(crate::coat::active());
         let regions = scene.hit_regions(view_proj(660, 480));
         let head = regions[0];
         let keyboard = regions[3];

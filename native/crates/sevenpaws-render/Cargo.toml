@@ -7,10 +7,11 @@ publish.workspace = true
 
 [dependencies]
 bytemuck.workspace = true
-sevenpaws-platform.workspace = true
 glam.workspace = true
+tiny-skia.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+sevenpaws-platform.workspace = true
 windows.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]

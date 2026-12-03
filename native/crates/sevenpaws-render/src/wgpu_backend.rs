@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use super::Anim;
 use crate::readback;
 use crate::scene::{self, Scene};
+use crate::texture::CoatTexture;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -14,27 +15,26 @@ struct Vertex {
     position: [f32; 3],
     color: [f32; 3],
     group: u32,
+    coat_uv: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
-    paw_l: [f32; 4],
-    paw_r: [f32; 4],
-    lean: [f32; 4],
+    body: [f32; 4],
+    head: [f32; 4],
+    pivot: [f32; 4],
 }
 
 impl Uniforms {
     fn new(width: u32, height: u32, anim: Anim) -> Self {
-        // Shoulders in world space; the shader rotates limbs around them.
-        const SHOULDER_Y: f32 = 1.47;
-        const SHOULDER_X: f32 = 0.25;
+        let [x, y, z] = scene::HEAD_PIVOT;
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
-            paw_l: [anim.paw_left, -SHOULDER_X, SHOULDER_Y, 0.0],
-            paw_r: [anim.paw_right, SHOULDER_X, SHOULDER_Y, 0.0],
-            lean: [anim.lean, 0.0, 0.0, 0.0],
+            body: [anim.shear_x, anim.fwd, anim.breath, anim.squat],
+            head: [anim.turn, anim.nod, anim.tilt, anim.head_drop],
+            pivot: [x, y, z, anim.widen],
         }
     }
 }
@@ -77,18 +77,11 @@ impl SceneRenderer {
         .map_err(|err| format!("no wgpu adapter: {err}"))?;
         let info = adapter.get_info();
         println!("[7paws] wgpu adapter: {} ({:?})", info.name, info.backend);
-        if std::env::var_os("SEVENPAWS_RSS_PROBE").is_some() {
-            crate::rss_probe("after adapter");
-        }
-
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|err| format!("no wgpu device: {err}"))?;
-        if std::env::var_os("SEVENPAWS_RSS_PROBE").is_some() {
-            crate::rss_probe("after device");
-        }
-
-        let scene = Scene::build();
+        let coat = crate::coat::active();
+        let scene = Scene::build(coat);
         let hit_regions = scene.hit_regions(scene::view_proj(width, height));
         println!(
             "[7paws] scene: {} vertices, {} + {} triangles",
@@ -102,10 +95,12 @@ impl SceneRenderer {
             .iter()
             .zip(&scene.colors)
             .zip(&scene.groups)
-            .map(|((position, color), group)| Vertex {
+            .zip(&scene.coat_uvs)
+            .map(|(((position, color), group), coat_uv)| Vertex {
                 position: *position,
                 color: *color,
                 group: *group,
+                coat_uv: *coat_uv,
             })
             .collect();
 
@@ -141,26 +136,61 @@ impl SceneRenderer {
             bytemuck::bytes_of(&Uniforms::new(width, height, Anim::default())),
         );
 
+        let coat_view = upload_coat(&device, &queue, &CoatTexture::new(coat));
+        let coat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene-bind-group-layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene-bind-group"),
             layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&coat_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&coat_sampler),
+                },
+            ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -204,6 +234,11 @@ impl SceneRenderer {
                                 offset: 24,
                                 shader_location: 2,
                             },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x2,
+                                offset: 28,
+                                shader_location: 3,
+                            },
                         ],
                     })],
                 },
@@ -240,9 +275,6 @@ impl SceneRenderer {
         };
         let pipeline = make_pipeline("scene-pipeline", None);
         let back_pipeline = make_pipeline("scene-back-pipeline", Some(wgpu::Face::Front));
-        if std::env::var_os("SEVENPAWS_RSS_PROBE").is_some() {
-            crate::rss_probe("after pipelines");
-        }
 
         let color_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("scene-color"),
@@ -419,4 +451,57 @@ impl SceneRenderer {
         self.readback.unmap();
         pixels
     }
+}
+
+fn upload_coat(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    maps: &CoatTexture,
+) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("coat-maps"),
+        size: wgpu::Extent3d {
+            width: maps.size,
+            height: maps.size,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: maps.layers[0].len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (z, layer) in maps.layers.iter().enumerate() {
+        for (level, bytes) in layer.iter().enumerate() {
+            let size = maps.size >> level;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: z as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size * 4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
 }

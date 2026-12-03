@@ -1,5 +1,5 @@
-//! D3D11 backend: renders the scene offscreen and returns premultiplied BGRA
-//! pixels for the layered presenter.
+//! D3D11 backend: presents premultiplied BGRA through DirectComposition or
+//! reads it back for offscreen captures.
 //!
 //! Chosen for Windows because a D3D11 device costs roughly 30 MB of working set
 //! against the D3D12 device's ~150 MB, and the whole scene is flat colours —
@@ -11,8 +11,12 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
     ID3D11RenderTargetView, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+};
 
 use super::Anim;
+use crate::coat::Coat;
 use crate::ears;
 use crate::face;
 use crate::keys;
@@ -21,8 +25,12 @@ use crate::mouse;
 use crate::readback;
 use crate::scene::{self, Scene};
 use crate::tail;
+use crate::texture::{CoatTexture, UNTEXTURED};
 
 const SHADER: &str = r#"
+Texture2DArray<float4> coat_maps : register(t0);
+SamplerState coat_sampler : register(s0);
+
 cbuffer Uniforms : register(b0) {
     float4x4 view_proj;
     float4 body;   // x: sideways shear, y: forward shear, z: breath, w: squat
@@ -35,11 +43,14 @@ struct VSIn {
     float3 position : POSITION;
     float3 color : COLOR;
     uint group : GROUP;
+    float2 coat_uv : TEXCOORD0;
 };
 
 struct VSOut {
     float4 clip : SV_POSITION;
-    float3 color : COLOR;
+    centroid float3 color : COLOR;
+    float2 coat_uv : TEXCOORD0;
+    nointerpolation uint layer : TEXCOORD1;
 };
 
 VSOut vs_main(VSIn input) {
@@ -73,11 +84,18 @@ VSOut vs_main(VSIn input) {
     VSOut output;
     output.clip = mul(view_proj, float4(p, 1.0));
     output.color = input.color;
+    output.coat_uv = input.coat_uv;
+    output.layer = input.coat_uv.y < 0.0 ? 2u : input.group == 4u ? 1u : 0u;
     return output;
 }
 
 float4 ps_main(VSOut input) : SV_TARGET {
-    return float4(input.color * opacity, opacity);
+    float2 dx = ddx(input.coat_uv), dy = ddy(input.coat_uv);
+    float3 color = input.color;
+    if (input.layer < 2u) {
+        color = coat_maps.SampleGrad(coat_sampler, float3(input.coat_uv, input.layer), dx, dy).rgb;
+    }
+    return float4(color * opacity, opacity);
 }
 "#;
 
@@ -87,6 +105,7 @@ struct Vertex {
     position: [f32; 3],
     color: [f32; 3],
     group: u32,
+    coat_uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -122,8 +141,11 @@ pub struct SceneRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     geometry: Geometry,
+    coat_id: &'static str,
     uniform_buffer: windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
     target: RenderTarget,
+    samples: u32,
+    multisampled: Option<ColorTarget>,
     depth_view: ID3D11DepthStencilView,
     input_layout: windows::Win32::Graphics::Direct3D11::ID3D11InputLayout,
     vertex_shader: windows::Win32::Graphics::Direct3D11::ID3D11VertexShader,
@@ -150,25 +172,66 @@ enum RenderTarget {
     Offscreen(OffscreenTarget),
 }
 
+impl RenderTarget {
+    fn color(&mut self, device: &ID3D11Device) -> Result<&ColorTarget, String> {
+        match self {
+            Self::Window(swap) => swap.color(device),
+            Self::Offscreen(target) => Ok(&target.color),
+        }
+    }
+}
+
 struct OffscreenTarget {
-    color: ID3D11Texture2D,
-    view: ID3D11RenderTargetView,
+    color: ColorTarget,
     staging: ID3D11Texture2D,
+}
+
+struct ColorTarget {
+    texture: ID3D11Texture2D,
+    view: ID3D11RenderTargetView,
+}
+
+fn sample_count(device: &ID3D11Device) -> u32 {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET, D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE,
+    };
+    let required = (D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET.0
+        | D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE.0) as u32;
+    unsafe {
+        let support = device
+            .CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM)
+            .unwrap_or(0);
+        if support & required != required {
+            return 1;
+        }
+        [4, 2]
+            .into_iter()
+            .find(|&count| {
+                [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT]
+                    .into_iter()
+                    .all(|format| {
+                        device
+                            .CheckMultisampleQualityLevels(format, count)
+                            .is_ok_and(|levels| levels > 0)
+                    })
+            })
+            .unwrap_or(1)
+    }
 }
 
 fn texture_desc(
     width: u32,
     height: u32,
+    samples: u32,
 ) -> windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC {
     use windows::Win32::Graphics::Direct3D11::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
         SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
+            Count: samples,
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
@@ -176,38 +239,54 @@ fn texture_desc(
     }
 }
 
-impl OffscreenTarget {
-    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, String> {
+impl ColorTarget {
+    fn new(device: &ID3D11Device, width: u32, height: u32, samples: u32) -> Result<Self, String> {
         use windows::Win32::Graphics::Direct3D11::*;
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
         let desc = D3D11_TEXTURE2D_DESC {
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            ..texture_desc(width, height)
+            ..texture_desc(width, height, samples)
         };
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .map_err(|err| format!("color target failed ({samples} samples): {err}"))?;
+        }
+        Self::from_texture(device, texture.ok_or("color target missing")?)
+    }
+
+    fn from_texture(device: &ID3D11Device, texture: ID3D11Texture2D) -> Result<Self, String> {
+        let mut view = None;
+        unsafe {
+            device
+                .CreateRenderTargetView(&texture, None, Some(&mut view))
+                .map_err(|err| format!("target view failed: {err}"))?;
+        }
+        Ok(Self {
+            texture,
+            view: view.ok_or("target view missing")?,
+        })
+    }
+}
+
+impl OffscreenTarget {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, String> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        let color = ColorTarget::new(device, width, height, 1)?;
         let staging_desc = D3D11_TEXTURE2D_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            ..desc
+            ..texture_desc(width, height, 1)
         };
         unsafe {
-            let mut color = None;
-            device
-                .CreateTexture2D(&desc, None, Some(&mut color))
-                .map_err(|err| format!("render target failed: {err}"))?;
-            let color = color.ok_or("render target missing")?;
-            let mut view = None;
-            device
-                .CreateRenderTargetView(&color, None, Some(&mut view))
-                .map_err(|err| format!("target view failed: {err}"))?;
             let mut staging = None;
             device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging))
                 .map_err(|err| format!("staging texture failed: {err}"))?;
             Ok(Self {
                 color,
-                view: view.ok_or("target view missing")?,
                 staging: staging.ok_or("staging texture missing")?,
             })
         }
@@ -218,13 +297,13 @@ fn create_depth_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    samples: u32,
 ) -> Result<ID3D11DepthStencilView, String> {
     use windows::Win32::Graphics::Direct3D11::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
     let desc = D3D11_TEXTURE2D_DESC {
         Format: DXGI_FORMAT_D32_FLOAT,
         BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
-        ..texture_desc(width, height)
+        ..texture_desc(width, height, samples)
     };
     unsafe {
         let mut depth = None;
@@ -264,10 +343,12 @@ impl Geometry {
             .into_iter()
             .zip(scene.colors)
             .zip(scene.groups)
-            .map(|((position, color), group)| Vertex {
+            .zip(scene.coat_uvs)
+            .map(|(((position, color), group), coat_uv)| Vertex {
                 position,
                 color,
                 group,
+                coat_uv,
             })
             .collect();
         let front_count = scene.indices.len() as u32;
@@ -288,7 +369,7 @@ impl Geometry {
 
 struct SwapTarget {
     swapchain: windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
-    view: Option<ID3D11RenderTargetView>,
+    color: Option<ColorTarget>,
     _composition: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
     _visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
     _target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
@@ -303,9 +384,9 @@ impl SwapTarget {
     ) -> Result<(), String> {
         use windows::Win32::Graphics::Dxgi::{Common::DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG};
         unsafe {
-            // Release both the bound and the cached back-buffer view before resizing.
+            // ResizeBuffers needs all references to the old buffers released.
             context.OMSetRenderTargets(None, None);
-            self.view = None;
+            self.color = None;
             context.Flush();
             self.swapchain
                 .ResizeBuffers(
@@ -319,21 +400,16 @@ impl SwapTarget {
         }
     }
 
-    fn view(&mut self, device: &ID3D11Device) -> Result<&ID3D11RenderTargetView, String> {
-        if self.view.is_none() {
-            unsafe {
-                let back: ID3D11Texture2D = self
-                    .swapchain
+    fn color(&mut self, device: &ID3D11Device) -> Result<&ColorTarget, String> {
+        if self.color.is_none() {
+            let back = unsafe {
+                self.swapchain
                     .GetBuffer(0)
-                    .map_err(|err| format!("swap chain buffer failed: {err}"))?;
-                device
-                    .CreateRenderTargetView(&back, None, Some(&mut self.view))
-                    .map_err(|err| format!("swap chain view failed: {err}"))?;
-            }
+                    .map_err(|err| format!("swap chain buffer failed: {err}"))?
+            };
+            self.color = Some(ColorTarget::from_texture(device, back)?);
         }
-        self.view
-            .as_ref()
-            .ok_or_else(|| "swap chain view missing".into())
+        Ok(self.color.as_ref().unwrap())
     }
 }
 
@@ -356,14 +432,15 @@ impl SceneRenderer {
         };
         use windows::Win32::Graphics::Direct3D11::*;
         use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
+            DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
         };
         use windows::core::{Interface, s};
 
         if width == 0 || height == 0 {
             return Err("render dimensions must be nonzero".into());
         }
-        let scene = Scene::build();
+        let coat = crate::coat::active();
+        let scene = Scene::build(coat);
         println!(
             "[7paws] scene: {} vertices, {} + {} triangles",
             scene.positions.len(),
@@ -394,6 +471,8 @@ impl SceneRenderer {
             crate::rss_probe("after d3d11 device");
 
             let geometry = Geometry::upload(&device, scene, width, height)?;
+            init_coat_sampler(&device, &context)?;
+            bind_coat(&device, &context, coat)?;
 
             let uniform_buffer = {
                 let desc = D3D11_BUFFER_DESC {
@@ -419,15 +498,15 @@ impl SceneRenderer {
                 0,
             );
 
-            let depth_view = create_depth_view(&device, width, height)?;
+            let samples = sample_count(&device);
+            let multisampled = (samples > 1)
+                .then(|| ColorTarget::new(&device, width, height, samples))
+                .transpose()?;
+            let depth_view = create_depth_view(&device, width, height, samples)?;
             let target = match window {
-                Some(hwnd_raw) => RenderTarget::Window(create_swap_target(
-                    &device,
-                    hwnd_raw,
-                    width,
-                    height,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                )?),
+                Some(hwnd_raw) => {
+                    RenderTarget::Window(create_swap_target(&device, hwnd_raw, width, height)?)
+                }
                 None => RenderTarget::Offscreen(OffscreenTarget::new(&device, width, height)?),
             };
 
@@ -511,18 +590,24 @@ impl SceneRenderer {
                 InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
                 InstanceDataStepRate: 0,
             };
+            let uv_desc = D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("TEXCOORD"),
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT,
+                AlignedByteOffset: 28,
+                ..Default::default()
+            };
             let mut input_layout = None;
             device
                 .CreateInputLayout(
-                    &[layout_desc, color_desc, group_desc],
+                    &[layout_desc, color_desc, group_desc, uv_desc],
                     vs_bytes,
                     Some(&mut input_layout),
                 )
                 .map_err(|err| format!("CreateInputLayout failed: {err}"))?;
             let input_layout = input_layout.ok_or("input layout missing")?;
 
-            let raster_any = create_rasterizer(&device, D3D11_CULL_NONE)?;
-            let raster_back = create_rasterizer(&device, D3D11_CULL_FRONT)?;
+            let raster_any = create_rasterizer(&device, D3D11_CULL_NONE, samples > 1)?;
+            let raster_back = create_rasterizer(&device, D3D11_CULL_FRONT, samples > 1)?;
 
             let depth_state = {
                 let desc = D3D11_DEPTH_STENCIL_DESC {
@@ -543,8 +628,11 @@ impl SceneRenderer {
                 device,
                 context,
                 geometry,
+                coat_id: coat.id,
                 uniform_buffer,
                 target,
+                samples,
+                multisampled,
                 depth_view,
                 input_layout,
                 vertex_shader,
@@ -575,26 +663,35 @@ impl SceneRenderer {
         if width == 0 || height == 0 {
             return Err("render dimensions must be nonzero".into());
         }
-        let geometry = Geometry::upload(&self.device, Scene::build(), width, height)?;
+        let coat = crate::coat::active();
+        let geometry = Geometry::upload(&self.device, Scene::build(coat), width, height)?;
         if (width, height) != (self.width, self.height) {
-            let depth_view = create_depth_view(&self.device, width, height)?;
+            let multisampled = (self.samples > 1)
+                .then(|| ColorTarget::new(&self.device, width, height, self.samples))
+                .transpose()?;
+            let depth_view = create_depth_view(&self.device, width, height, self.samples)?;
             match &mut self.target {
-                RenderTarget::Window(swap) => swap.resize(&self.context, width, height)?,
+                RenderTarget::Window(swap) => {
+                    swap.resize(&self.context, width, height)?;
+                    swap.color(&self.device)?;
+                }
                 RenderTarget::Offscreen(target) => {
                     *target = OffscreenTarget::new(&self.device, width, height)?
                 }
             }
+            self.multisampled = multisampled;
             self.depth_view = depth_view;
             self.width = width;
             self.height = height;
+        }
+        if coat.id != self.coat_id {
+            bind_coat(&self.device, &self.context, coat)?;
+            self.coat_id = coat.id;
         }
         self.geometry = geometry;
         // Reuse dynamic buffer capacity, but force an upload on the next frame.
         self.dyn_front_count = 0;
         self.dyn_back_count = 0;
-        if let RenderTarget::Window(swap) = &mut self.target {
-            swap.view(&self.device)?;
-        }
         Ok(())
     }
 
@@ -628,12 +725,12 @@ impl SceneRenderer {
                 0,
             );
 
-            let draw_view = match &mut self.target {
-                RenderTarget::Window(swap) => match swap.view(&self.device) {
-                    Ok(view) => view,
-                    Err(_) => return Vec::new(),
-                },
-                RenderTarget::Offscreen(target) => &target.view,
+            let draw_view = if let Some(source) = &self.multisampled {
+                &source.view
+            } else if let Ok(target) = self.target.color(&self.device) {
+                &target.view
+            } else {
+                return Vec::new();
             };
             self.context
                 .ClearRenderTargetView(draw_view, &[0.0, 0.0, 0.0, 0.0]);
@@ -732,6 +829,21 @@ impl SceneRenderer {
                 0,
             );
 
+            if let Some(source) = &self.multisampled {
+                let Ok(target) = self.target.color(&self.device) else {
+                    return Vec::new();
+                };
+                // Average coverage and premultiplied color into the single-sample output.
+                self.context.OMSetRenderTargets(None, None);
+                self.context.ResolveSubresource(
+                    &target.texture,
+                    0,
+                    &source.texture,
+                    0,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                );
+            }
+
             let target = match &self.target {
                 RenderTarget::Window(swap) => {
                     // DWM composites the premultiplied surface; the frame loop paces itself.
@@ -743,7 +855,8 @@ impl SceneRenderer {
                 RenderTarget::Offscreen(target) => target,
             };
 
-            self.context.CopyResource(&target.staging, &target.color);
+            self.context
+                .CopyResource(&target.staging, &target.color.texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             if self
                 .context
@@ -795,6 +908,7 @@ impl SceneRenderer {
                 position: *position,
                 color: *color,
                 group: *group,
+                coat_uv: UNTEXTURED,
             })
             .collect();
         let mut indices = dynamic.indices.clone();
@@ -882,6 +996,78 @@ impl SceneRenderer {
     }
 }
 
+fn init_coat_sampler(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<(), String> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    let sampler = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_NEVER,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let mut state = None;
+    unsafe {
+        device
+            .CreateSamplerState(&sampler, Some(&mut state))
+            .map_err(|err| format!("coat sampler failed: {err}"))?;
+        context.PSSetSamplers(0, Some(&[state]));
+    }
+    Ok(())
+}
+
+fn bind_coat(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    coat: &Coat,
+) -> Result<(), String> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    let maps = CoatTexture::new(coat);
+    let desc = D3D11_TEXTURE2D_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        MipLevels: maps.layers[0].len() as u32,
+        ArraySize: maps.layers.len() as u32,
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..texture_desc(maps.size, maps.size, 1)
+    };
+    // D3D11 expects all mip levels of one array slice before the next slice.
+    let data: Vec<_> = maps
+        .layers
+        .iter()
+        .flat_map(|layer| {
+            layer
+                .iter()
+                .enumerate()
+                .map(|(mip, bytes)| D3D11_SUBRESOURCE_DATA {
+                    pSysMem: bytes.as_ptr().cast(),
+                    SysMemPitch: (maps.size >> mip) * 4,
+                    SysMemSlicePitch: 0,
+                })
+        })
+        .collect();
+    let mut texture = None;
+    let mut view: Option<ID3D11ShaderResourceView> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&desc, Some(data.as_ptr()), Some(&mut texture))
+            .map_err(|err| format!("coat texture failed: {err}"))?;
+        device
+            .CreateShaderResourceView(
+                &texture.ok_or("coat texture missing")?,
+                None,
+                Some(&mut view),
+            )
+            .map_err(|err| format!("coat texture view failed: {err}"))?;
+        context.PSSetShaderResources(0, Some(&[view]));
+    }
+    Ok(())
+}
+
 unsafe fn create_buffer<T: Pod>(
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
     data: &[T],
@@ -913,6 +1099,7 @@ unsafe fn create_buffer<T: Pod>(
 unsafe fn create_rasterizer(
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
     cull: windows::Win32::Graphics::Direct3D11::D3D11_CULL_MODE,
+    multisample: bool,
 ) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11RasterizerState, String> {
     use windows::Win32::Graphics::Direct3D11::*;
     let desc = D3D11_RASTERIZER_DESC {
@@ -920,6 +1107,7 @@ unsafe fn create_rasterizer(
         CullMode: cull,
         FrontCounterClockwise: true.into(),
         DepthClipEnable: true.into(),
+        MultisampleEnable: multisample.into(),
         ..Default::default()
     };
     let mut state = None;
@@ -938,7 +1126,6 @@ fn create_swap_target(
     hwnd_raw: isize,
     width: u32,
     height: u32,
-    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
 ) -> Result<SwapTarget, String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice;
@@ -957,8 +1144,8 @@ fn create_swap_target(
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
-            Format: format,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
@@ -998,12 +1185,95 @@ fn create_swap_target(
 
         let mut swap = SwapTarget {
             swapchain,
-            view: None,
+            color: None,
             _composition: composition,
             _visual: visual,
             _target: target,
         };
-        swap.view(device)?;
+        swap.color(device)?;
         Ok(swap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene_render::Frame;
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn all_built_in_coats_render_when_switched_on_one_device() {
+        let saved = crate::coat::active().id;
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = Frame {
+            anim: Anim::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            rebuild: true,
+        };
+        let mut prior = Vec::new();
+        for coat in &crate::coat::COATS {
+            assert!(crate::coat::set_active(coat.id));
+            renderer.reconfigure(396, 288).unwrap();
+            assert_eq!(renderer.coat_id, coat.id);
+            frame.face.lid = 0.0;
+            let open = renderer.render(&frame);
+            assert_ne!(open, prior, "{}", coat.id);
+            for color in [coat.fur, coat.ear, coat.tail, coat.eye] {
+                let [r, g, b] = color.map(|v| (v * 255.0).round() as u8);
+                assert!(
+                    open.as_chunks::<4>().0.contains(&[b, g, r, 255]),
+                    "{}: {color:?}",
+                    coat.id
+                );
+            }
+            frame.face.lid = 1.0;
+            let shut = renderer.render(&frame);
+            assert_ne!(open, shut, "{}", coat.id);
+            prior = open;
+        }
+        assert!(crate::coat::set_active(saved));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter with multisampling"]
+    fn multisampling_preserves_transparent_coverage_across_resize() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        assert!(renderer.samples > 1);
+        let frame = Frame {
+            anim: Anim::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            rebuild: true,
+        };
+
+        for (width, height) in [(396, 288), (198, 144), (66, 48), (592, 416)] {
+            renderer.reconfigure(width, height).unwrap();
+            renderer.set_opacity(1.0).unwrap();
+            let opaque = renderer.render(&frame);
+            assert_eq!(opaque.len(), (width * height * 4) as usize);
+            assert_eq!(&opaque[..4], &[0; 4]);
+            let opaque_pixels = opaque.as_chunks::<4>().0;
+            assert!(opaque_pixels.iter().any(|p| p[3] == 255));
+            assert!(opaque_pixels.iter().any(|p| (1..255).contains(&p[3])));
+
+            renderer.set_opacity(0.4).unwrap();
+            let translucent = renderer.render(&frame);
+            assert_eq!(translucent.len(), opaque.len());
+            for (full, faded) in opaque_pixels.iter().zip(translucent.as_chunks::<4>().0) {
+                assert!(faded[..3].iter().all(|&channel| channel <= faded[3]));
+                for (&a, &b) in full.iter().zip(faded) {
+                    assert!((f32::from(a) * 0.4 - f32::from(b)).abs() <= 1.5);
+                }
+            }
+        }
     }
 }

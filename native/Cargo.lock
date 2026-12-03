@@ -5714,6 +5714,7 @@ dependencies = [
  "glam",
  "pollster 1.0.3",
  "sevenpaws-platform",
+ "tiny-skia",
  "wgpu",
  "windows 0.62.2",
 ]
