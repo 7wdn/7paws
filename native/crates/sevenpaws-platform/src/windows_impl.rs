@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromRect, ScreenToClient,
+    CreateBitmap, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_MENU,
@@ -211,16 +212,67 @@ fn rect_of(hwnd: HWND) -> Option<RECT> {
 }
 
 fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    monitor_info(monitor).map(|info| info.rcWork)
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     let ok = unsafe { GetMonitorInfoW(monitor, &mut info) };
-    ok.as_bool().then_some(info.rcWork)
+    ok.as_bool().then_some(info)
 }
 
 fn clamp_origin(value: i32, by: i32, min: i32, max: i32) -> i32 {
     value.clamp(min, (max - by).max(min))
+}
+
+fn bottom_right_origin(screen: RECT, work: RECT, size: (i32, i32), dpi: (u32, u32)) -> (i32, i32) {
+    let pad_x = ((28.0 * dpi.0 as f64) / 96.0).round() as i32;
+    let pad_y = ((64.0 * dpi.1 as f64) / 96.0).round() as i32;
+    let (w, h) = size;
+    (
+        clamp_origin(screen.right - w - pad_x, w, work.left, work.right),
+        clamp_origin(screen.bottom - h - pad_y, h, work.top, work.bottom),
+    )
+}
+
+pub fn reset_overlay_position(window: OverlayWindow) -> Result<(i32, i32), String> {
+    let hwnd = window.hwnd();
+    let current = rect_of(hwnd).ok_or("could not read the pet window bounds")?;
+    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let monitor_info = monitor_info(monitor).ok_or("could not read the primary monitor bounds")?;
+    let (mut dpi_x, mut dpi_y) = (96, 96);
+    unsafe {
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    }
+    let (x, y) = bottom_right_origin(
+        monitor_info.rcMonitor,
+        monitor_info.rcWork,
+        (current.right - current.left, current.bottom - current.top),
+        (dpi_x, dpi_y),
+    );
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+        )
+        .map_err(|err| format!("could not move the pet window: {err}"))?;
+    }
+    sync_pointer_routing(hwnd);
+    Ok((x, y))
+}
+
+pub fn wake_desktop(window: OverlayWindow) {
+    unsafe {
+        let _ = PostMessageW(Some(window.hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
+    }
 }
 
 pub fn resize_overlay(window: OverlayWindow, width: u32, height: u32) {
@@ -771,6 +823,38 @@ fn unpack_point(lparam: LPARAM) -> POINT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_preserves_window_size_and_obeys_monitor_work_area() {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work = RECT {
+            bottom: 1040,
+            ..screen
+        };
+        assert_eq!(
+            bottom_right_origin(screen, work, (396, 288), (96, 96)),
+            (1496, 728)
+        );
+        assert_eq!(
+            bottom_right_origin(screen, work, (592, 416), (144, 144)),
+            (1286, 568)
+        );
+        let small = RECT {
+            left: -640,
+            top: 0,
+            right: 0,
+            bottom: 480,
+        };
+        assert_eq!(
+            bottom_right_origin(small, small, (800, 600), (96, 96)),
+            (-640, 0)
+        );
+    }
 
     #[test]
     fn settings_stay_beside_the_pet_inside_a_negative_origin_monitor() {

@@ -1,8 +1,15 @@
-use std::{cell::Cell, io::ErrorKind, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    io::{self, ErrorKind, Write},
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{prelude::*, *};
 use sevenpaws_config::{AppSettings, try_load, update};
+use sevenpaws_ui_protocol::SettingsAction;
 
 use crate::{
     controls::{Choice, Lang, Menu, Slider, Toggle},
@@ -34,14 +41,16 @@ impl Drag {
 enum Problem {
     Read,
     Write,
+    Disconnected,
 }
 
 pub struct SettingsPanel {
     path: PathBuf,
+    action_pipe: bool,
     settings: AppSettings,
     lang: Lang,
     focus: FocusHandle,
-    triggers: [FocusHandle; 4],
+    triggers: [FocusHandle; Menu::COUNT],
     popup_focus: FocusHandle,
     menu: Option<OpenMenu>,
     drag: Option<Drag>,
@@ -50,7 +59,12 @@ pub struct SettingsPanel {
 }
 
 impl SettingsPanel {
-    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        path: PathBuf,
+        action_pipe: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (settings, problem) = match try_load(&path) {
             Ok(s) => (s, None),
             Err(e) => (
@@ -90,6 +104,7 @@ impl SettingsPanel {
         });
         Self {
             path,
+            action_pipe,
             lang: Lang::for_settings(&settings),
             settings,
             focus,
@@ -165,6 +180,19 @@ impl SettingsPanel {
     fn choose(&mut self, option: Choice<'static>, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(window, cx);
         self.write(|s| option.set(s), cx);
+    }
+
+    fn send_action(&mut self, action: SettingsAction, window: &mut Window, cx: &mut Context<Self>) {
+        let mut output = io::stdout().lock();
+        if writeln!(output, "{}", action.line())
+            .and_then(|_| output.flush())
+            .is_ok()
+        {
+            window.remove_window();
+        } else {
+            self.problem = Some(Problem::Disconnected);
+            cx.notify();
+        }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -273,7 +301,11 @@ impl SettingsPanel {
                     .track_focus(&self.triggers[field as usize])
                     .role(Role::ComboBox)
                     .aria_expanded(self.menu.as_ref().is_some_and(|m| m.field == field))
-                    .w(px(133.))
+                    .w(px(if field == Menu::CaptureBackground {
+                        148.
+                    } else {
+                        133.
+                    }))
                     .h(px(26.))
                     .px(px(7.))
                     .gap(px(6.))
@@ -305,7 +337,11 @@ impl SettingsPanel {
             .flex_col()
             .gap(px(2.))
             .p(px(4.))
-            .w(px(if grid { 216. } else { 133. }))
+            .w(px(match menu.field {
+                Menu::Coat => 216.,
+                Menu::CaptureBackground => 148.,
+                _ => 133.,
+            }))
             .rounded(px(9.))
             .bg(t.paper)
             .border_1()
@@ -563,6 +599,40 @@ impl SettingsPanel {
                 );
             }))
     }
+
+    fn footer(&self, t: Theme, cx: &Context<Self>) -> Div {
+        let reset = self
+            .lang
+            .text(["Reset position", "回到右下角", "回到右下角"]);
+        let quit = self.lang.text(["Quit", "退出", "結束"]);
+        div()
+            .flex()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(t.line)
+            .children(
+                [
+                    (reset, SettingsAction::ResetPosition),
+                    (quit, SettingsAction::Quit),
+                ]
+                .map(|(label, action)| {
+                    button(action.line(), label, t)
+                        .flex_1()
+                        .h(px(28.))
+                        .justify_center()
+                        .rounded(px(6.))
+                        .border_color(t.line)
+                        .bg(t.control)
+                        .when(action == SettingsAction::Quit, |el| el.text_color(t.danger))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.send_action(action, window, cx)
+                        }))
+                }),
+            )
+    }
 }
 
 impl Render for SettingsPanel {
@@ -583,7 +653,20 @@ impl Render for SettingsPanel {
                 div()
                     .pt(px(6.))
                     .flex_shrink_0()
-                    .children(Toggle::ALL.map(|f| self.toggle(f, t, cx))),
+                    .children(Toggle::GENERAL.map(|f| self.toggle(f, t, cx))),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(t.line)
+                    .pt(px(8.))
+                    .child(caption(
+                        self.lang.text(["Live capture", "直播采集", "直播擷取"]),
+                        t,
+                    ))
+                    .child(self.toggle(Toggle::StreamBackdrop, t, cx))
+                    .child(self.menu_row(Menu::CaptureBackground, t, cx)),
             );
         div()
             .id("settings")
@@ -622,9 +705,15 @@ impl Render for SettingsPanel {
                                 "未能保存更改。",
                                 "未能儲存變更。",
                             ],
+                            Problem::Disconnected => [
+                                "The pet is no longer connected.",
+                                "与小猫的连接已断开。",
+                                "與小貓的連線已中斷。",
+                            ],
                         })),
                 )
             })
+            .when(self.action_pipe, |el| el.child(self.footer(t, cx)))
             .when_some(self.menu.as_ref(), |el, menu| {
                 el.child(self.popup(menu, t, cx))
             })

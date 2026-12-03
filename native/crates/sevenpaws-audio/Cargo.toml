@@ -7,3 +7,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Media_Audio",
+  "Win32_Media_MediaFoundation",
+  "Win32_Security",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+] }

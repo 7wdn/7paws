@@ -1,8 +1,9 @@
 use sevenpaws_config::{self as config, AppSettings, WindowPosition};
 use sevenpaws_platform::{self as platform, OverlayEvent, OverlayWindow, TrayCommand, TrayLabels};
-use std::io;
+use sevenpaws_ui_protocol::SettingsAction;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
@@ -120,10 +121,10 @@ fn labels(setting: &str) -> TrayLabels {
     }
 }
 
-#[derive(Default)]
 struct SettingsWindow {
     child: Option<Child>,
     retry_open: bool,
+    actions: mpsc::Sender<SettingsAction>,
 }
 
 impl SettingsWindow {
@@ -141,15 +142,29 @@ impl SettingsWindow {
     fn start(&mut self, pet: OverlayWindow, path: &Path) -> io::Result<()> {
         let helper = std::env::current_exe()?.with_file_name("7paws-settings.exe");
         let mut cmd = Command::new(&helper);
-        cmd.arg("--settings").arg(path);
+        cmd.arg("--settings")
+            .arg(path)
+            .arg("--action-pipe")
+            .stdout(Stdio::piped());
         if let Some(p) = platform::settings_placement(pet) {
             cmd.arg("--placement")
                 .args([p.display.to_string(), p.x.to_string(), p.y.to_string()]);
         }
-        self.child = Some(
-            cmd.spawn()
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", helper.display())))?,
-        );
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", helper.display())))?;
+        let pipe = child.stdout.take().unwrap();
+        self.child = Some(child);
+        let actions = self.actions.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if BufReader::new(pipe.take(128)).read_line(&mut line).is_ok()
+                && let Some(action) = SettingsAction::parse(line.trim_end_matches(['\r', '\n']))
+                && actions.send(action).is_ok()
+            {
+                platform::wake_desktop(pet);
+            }
+        });
         Ok(())
     }
 
@@ -209,13 +224,18 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let (tx, events) = mpsc::channel();
     platform::set_event_sink(tx);
     let (commands, tray) = mpsc::channel();
+    let (panel_actions, panel_requests) = mpsc::channel();
     let (render, changes) = mpsc::channel();
     let mut desktop = Desktop {
         window,
         file,
         current: settings.clone(),
         position: settings.x.zip(settings.y),
-        panel: SettingsWindow::default(),
+        panel: SettingsWindow {
+            child: None,
+            retry_open: false,
+            actions: panel_actions,
+        },
         privacy,
         commands,
         render,
@@ -252,6 +272,9 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         }
         for cmd in tray.try_iter() {
             desktop.command(cmd);
+        }
+        for action in panel_requests.try_iter() {
+            desktop.panel_action(action);
         }
         match tick {
             platform::LoopTick::Settings => {
@@ -360,12 +383,32 @@ impl Desktop {
         if !platform::is_visible(self.window) {
             return;
         }
-        if let Some((x, y)) = platform::window_position(self.window)
-            && self.position != Some((x, y))
-            && config::save_window_position(&self.file.path, WindowPosition { x, y }).is_ok()
+        if let Some(position) = platform::window_position(self.window)
+            && self.position != Some(position)
         {
-            self.position = Some((x, y));
-            (self.current.x, self.current.y) = (Some(x), Some(y));
+            let _ = self.persist_position(position);
+        }
+    }
+
+    fn persist_position(&mut self, (x, y): (i32, i32)) -> io::Result<()> {
+        config::save_window_position(&self.file.path, WindowPosition { x, y })?;
+        self.position = Some((x, y));
+        (self.current.x, self.current.y) = (Some(x), Some(y));
+        Ok(())
+    }
+
+    fn panel_action(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::ResetPosition => {
+                let result = platform::reset_overlay_position(self.window).and_then(|position| {
+                    self.persist_position(position)
+                        .map_err(|err| err.to_string())
+                });
+                if let Err(err) = result {
+                    eprintln!("[7paws] cannot reset position: {err}");
+                }
+            }
+            SettingsAction::Quit => self.command(TrayCommand::Quit),
         }
     }
 }

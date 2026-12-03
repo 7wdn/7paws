@@ -157,6 +157,7 @@ pub struct SceneRenderer {
     raster_back: windows::Win32::Graphics::Direct3D11::ID3D11RasterizerState,
     depth_state: windows::Win32::Graphics::Direct3D11::ID3D11DepthStencilState,
     opacity: f32,
+    backdrop: Option<[f32; 3]>,
     /// Face patches regenerate per frame, so they live in a dynamic buffer
     /// drawn with the same pipeline after the static scene.
     face_vertex_buffer: Option<windows::Win32::Graphics::Direct3D11::ID3D11Buffer>,
@@ -644,6 +645,7 @@ impl SceneRenderer {
                 raster_back,
                 depth_state,
                 opacity: 1.0,
+                backdrop: None,
                 face_vertex_buffer: None,
                 face_index_buffer: None,
                 face_vertex_capacity: 0,
@@ -707,6 +709,10 @@ impl SceneRenderer {
         Ok(())
     }
 
+    pub fn set_capture_background(&mut self, color: Option<u32>) {
+        self.backdrop = color.map(crate::coat::rgb);
+    }
+
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
     /// Draws one frame. `rebuild_meshes` is false while only the uniforms move
     /// (breathing, head turn): the previous dynamic vertices are reused, which
@@ -715,9 +721,13 @@ impl SceneRenderer {
         use windows::Win32::Graphics::Direct3D11::*;
 
         let pixels_len = (self.width * self.height * 4) as usize;
+        let (opacity, clear) = match self.backdrop {
+            Some([r, g, b]) => (1.0, [r, g, b, 1.0]),
+            None => (self.opacity, [0.0; 4]),
+        };
         // Safety: every handle was created by this renderer on the same device.
         unsafe {
-            let uniforms = Uniforms::new(self.width, self.height, frame.anim, self.opacity);
+            let uniforms = Uniforms::new(self.width, self.height, frame.anim, opacity);
             let uniform = bytemuck::bytes_of(&uniforms);
             self.context.UpdateSubresource(
                 &self.uniform_buffer,
@@ -735,8 +745,7 @@ impl SceneRenderer {
             } else {
                 return Vec::new();
             };
-            self.context
-                .ClearRenderTargetView(draw_view, &[0.0, 0.0, 0.0, 0.0]);
+            self.context.ClearRenderTargetView(draw_view, &clear);
             self.context
                 .ClearDepthStencilView(&self.depth_view, D3D11_CLEAR_DEPTH.0, 1.0, 0);
             self.context
@@ -843,7 +852,7 @@ impl SceneRenderer {
                         &target.view,
                         frame,
                         (self.width, self.height),
-                        self.opacity,
+                        opacity,
                     );
                 }
             }
@@ -1203,6 +1212,44 @@ fn create_swap_target(
 mod tests {
     use super::*;
     use crate::scene_render::{Frame, KeyChip};
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn capture_background_is_opaque_and_restores_desktop_opacity() {
+        let mut renderer = SceneRenderer::new(198, 144).unwrap();
+        let frame = Frame {
+            anim: Anim::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            chips: &[],
+            chip_dpi: 1.0,
+            rebuild: true,
+        };
+        renderer.set_opacity(0.1).unwrap();
+        let desktop = renderer.render(&frame);
+        assert_eq!(&desktop[..4], &[0; 4]);
+        assert!(desktop.as_chunks::<4>().0.iter().all(|p| p[3] <= 26));
+        for (color, corner) in [
+            (0x00ff00, [0, 255, 0, 255]),
+            (0x0000ff, [255, 0, 0, 255]),
+            (0xff00ff, [255, 0, 255, 255]),
+        ] {
+            renderer.set_capture_background(Some(color));
+            let capture = renderer.render(&frame);
+            assert_eq!(&capture[..4], &corner);
+            assert!(capture.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            assert!(capture.as_chunks::<4>().0.iter().any(|p| p != &corner));
+            renderer.set_opacity(0.7).unwrap();
+            assert_eq!(renderer.render(&frame), capture);
+            renderer.set_opacity(0.1).unwrap();
+        }
+        renderer.set_capture_background(None);
+        assert_eq!(renderer.render(&frame), desktop);
+    }
 
     #[test]
     #[ignore = "requires a Windows hardware adapter"]

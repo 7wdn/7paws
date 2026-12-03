@@ -16,6 +16,8 @@ sevenpaws-platform.workspace = true
 sevenpaws-render.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+sevenpaws-audio.workspace = true
+sevenpaws-ui-protocol.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -5658,16 +5658,21 @@ dependencies = [
 name = "sevenpaws-app"
 version = "0.1.0"
 dependencies = [
+ "sevenpaws-audio",
  "sevenpaws-config",
  "sevenpaws-input",
  "sevenpaws-platform",
  "sevenpaws-render",
+ "sevenpaws-ui-protocol",
  "tempfile",
 ]
 
 [[package]]
 name = "sevenpaws-audio"
 version = "0.1.0"
+dependencies = [
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "sevenpaws-config"

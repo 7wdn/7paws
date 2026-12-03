@@ -79,6 +79,7 @@ fn render_loop(
     pose.privacy = settings.privacy_mode;
     pose.chips
         .enable(settings.show_key_labels && !settings.privacy_mode);
+    renderer.set_capture_background(capture_color(&settings));
     if let Err(err) = renderer.set_opacity(settings.opacity) {
         eprintln!("[7paws] cannot set initial opacity: {err}");
     }
@@ -95,6 +96,8 @@ fn render_loop(
         pose.set_simulating(true);
     }
     let mut sim_tick: u64 = 0;
+    let mut purr = sevenpaws_audio::Purr::default();
+    let mut next_purr = Instant::now();
 
     while running.load(Ordering::Acquire) {
         if let Some(next) = changes.try_iter().last() {
@@ -118,6 +121,10 @@ fn render_loop(
                 if let Err(err) = renderer.set_opacity(next.opacity) {
                     eprintln!("[7paws] cannot update opacity: {err}");
                 }
+                last_presented = None;
+            }
+            if capture_color(&settings) != capture_color(&next) {
+                renderer.set_capture_background(capture_color(&next));
                 last_presented = None;
             }
             if layout_changed {
@@ -147,6 +154,21 @@ fn render_loop(
             }
         }
         let got_input = pose.advance(window, &input, &mut anim, frame_start);
+        if frame_start >= next_purr {
+            let intensity = purr_intensity(
+                &settings,
+                pose.petting.load(Ordering::Relaxed),
+                pose.is_asleep(),
+            );
+            purr.set_intensity(
+                if intensity > 0.0 && sevenpaws_platform::is_visible(window) {
+                    intensity
+                } else {
+                    0.0
+                },
+            );
+            next_purr = frame_start + Duration::from_millis(180);
+        }
         let face = pose.face(frame_start);
         let paws = pose.paws();
         let mouse = pose.mouse.pose(frame_start, pose.asleep);
@@ -255,6 +277,24 @@ fn render_loop(
     }
     stats.finish();
     println!("[7paws] render loop stopped after {frames} frames");
+}
+
+#[cfg(windows)]
+fn purr_intensity(settings: &sevenpaws_config::AppSettings, petting: bool, sleeping: bool) -> f32 {
+    if sleeping {
+        if settings.purr_sleep { 0.4 } else { 0.0 }
+    } else if petting && settings.purr_pet {
+        0.85
+    } else {
+        0.0
+    }
+}
+
+#[cfg(windows)]
+fn capture_color(settings: &sevenpaws_config::AppSettings) -> Option<u32> {
+    settings
+        .stream_green_screen
+        .then(|| sevenpaws_config::capture_background_color(&settings.capture_background))
 }
 
 #[cfg(windows)]
@@ -1212,6 +1252,20 @@ impl Pose {
 #[cfg(all(test, windows))]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn purr_switches_control_only_their_matching_activity() {
+        let mut settings = sevenpaws_config::AppSettings::default();
+        assert_eq!(purr_intensity(&settings, false, false), 0.0);
+        assert_eq!(purr_intensity(&settings, true, false), 0.85);
+        assert_eq!(purr_intensity(&settings, true, true), 0.0);
+        settings.purr_pet = false;
+        settings.purr_sleep = true;
+        assert_eq!(purr_intensity(&settings, true, false), 0.0);
+        assert_eq!(purr_intensity(&settings, false, true), 0.4);
+        settings.purr_sleep = false;
+        assert_eq!(purr_intensity(&settings, false, true), 0.0);
+    }
     use sevenpaws_input::MouseButton;
     use sevenpaws_render::{layout, scene_render::Anim};
 

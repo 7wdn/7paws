@@ -1,4 +1,6 @@
-use sevenpaws_config::{AppSettings, COAT_IDS, ui_language};
+use sevenpaws_config::{
+    AppSettings, CAPTURE_BACKGROUNDS, COAT_IDS, capture_background_color, ui_language,
+};
 
 #[derive(Clone, Copy)]
 pub struct Lang(usize);
@@ -23,6 +25,7 @@ pub enum Menu {
     Language,
     Layout,
     Sleep,
+    CaptureBackground,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,15 +34,19 @@ pub enum Choice<'a> {
     Language(&'a str),
     Layout(&'a str),
     Sleep(u32),
+    CaptureBackground(&'a str),
 }
 
 impl Menu {
+    pub const COUNT: usize = Self::CaptureBackground as usize + 1;
+
     pub fn label(self, lang: Lang) -> &'static str {
         lang.text(match self {
             Self::Coat => ["Appearance", "外观", "外觀"],
             Self::Language => ["Language", "语言", "語言"],
             Self::Layout => ["Keyboard", "键盘", "鍵盤"],
             Self::Sleep => ["Sleep after", "多久睡着", "多久睡著"],
+            Self::CaptureBackground => ["Key color", "抠像背景", "去背背景"],
         })
     }
 
@@ -51,6 +58,9 @@ impl Menu {
                 .into(),
             Self::Layout => ["65", "98", "104"].map(Choice::Layout).into(),
             Self::Sleep => [1, 3, 5, 10, 30, 0].map(Choice::Sleep).into(),
+            Self::CaptureBackground => CAPTURE_BACKGROUNDS
+                .map(|(id, _)| Choice::CaptureBackground(id))
+                .into(),
         }
     }
 
@@ -60,6 +70,7 @@ impl Menu {
             Self::Language => Choice::Language(&s.language),
             Self::Layout => Choice::Layout(&s.keyboard_layout),
             Self::Sleep => Choice::Sleep(s.sleep_minutes),
+            Self::CaptureBackground => Choice::CaptureBackground(&s.capture_background),
         }
     }
 }
@@ -71,6 +82,7 @@ impl Choice<'_> {
             Self::Language(id) => s.language = id.into(),
             Self::Layout(id) => s.keyboard_layout = id.into(),
             Self::Sleep(minutes) => s.sleep_minutes = minutes,
+            Self::CaptureBackground(id) => s.capture_background = id.into(),
         }
     }
 
@@ -92,15 +104,20 @@ impl Choice<'_> {
             },
             Self::Sleep(0) => lang.text(["Never", "不睡", "不睡"]),
             Self::Sleep(n) => return format!("{n} {}", lang.text(["min", "分钟", "分鐘"])),
+            Self::CaptureBackground(id) => match id {
+                "blue" => lang.text(["Blue screen", "蓝幕", "藍幕"]),
+                "magenta" => lang.text(["Magenta screen", "品红幕", "洋紅幕"]),
+                _ => lang.text(["Green screen", "绿幕", "綠幕"]),
+            },
         }
         .into()
     }
 
     pub fn swatch(self) -> Option<u32> {
-        if let Self::Coat(id) = self {
-            coat(id).map(|(_, color)| color)
-        } else {
-            None
+        match self {
+            Self::Coat(id) => coat(id).map(|(_, color)| color),
+            Self::CaptureBackground(id) => Some(capture_background_color(id)),
+            _ => None,
         }
     }
 }
@@ -133,15 +150,20 @@ pub enum Toggle {
     Tray,
     LeftMouse,
     KeyLabels,
+    StreamBackdrop,
+    PurrPet,
+    PurrSleep,
 }
 
 impl Toggle {
-    pub const ALL: [Self; 7] = [
+    pub const GENERAL: [Self; 9] = [
         Self::OnTop,
         Self::ClickThrough,
         Self::Tray,
         Self::LeftMouse,
         Self::Privacy,
+        Self::PurrPet,
+        Self::PurrSleep,
         Self::Idle,
         Self::KeyLabels,
     ];
@@ -155,6 +177,9 @@ impl Toggle {
             Self::Tray => s.show_tray_icon = value,
             Self::LeftMouse => s.left_mouse = value,
             Self::KeyLabels => s.show_key_labels = value,
+            Self::StreamBackdrop => s.stream_green_screen = value,
+            Self::PurrPet => s.purr_pet = value,
+            Self::PurrSleep => s.purr_sleep = value,
         }
     }
 
@@ -167,6 +192,9 @@ impl Toggle {
             Self::Tray => ["Show tray icon", "显示托盘图标", "顯示托盤圖示"],
             Self::LeftMouse => ["Mouse on left side", "鼠标在左手边", "滑鼠在左手邊"],
             Self::KeyLabels => ["Show key letters", "显示按键字母", "顯示按鍵字母"],
+            Self::StreamBackdrop => ["Green screen", "直播绿幕", "直播綠幕"],
+            Self::PurrPet => ["Purr when petted", "按住呼噜声", "按住呼嚕聲"],
+            Self::PurrSleep => ["Purr in sleep", "自动睡眠呼噜声", "自動睡眠呼嚕聲"],
         })
     }
 
@@ -179,6 +207,9 @@ impl Toggle {
             Self::Tray => s.show_tray_icon,
             Self::LeftMouse => s.left_mouse,
             Self::KeyLabels => s.show_key_labels,
+            Self::StreamBackdrop => s.stream_green_screen,
+            Self::PurrPet => s.purr_pet,
+            Self::PurrSleep => s.purr_sleep,
         }
     }
 }
@@ -193,7 +224,7 @@ impl Slider {
     pub fn range(self) -> (i32, i32) {
         match self {
             Self::Scale => (10, 150),
-            Self::Opacity => (20, 100),
+            Self::Opacity => (10, 100),
         }
     }
 

@@ -13,9 +13,14 @@ use gpui_kit::{
 use panel::SettingsPanel;
 use sevenpaws_ui_protocol::{SETTINGS_SIZE, SettingsPlacement};
 
-fn launch_args(
-    mut args: impl Iterator<Item = OsString>,
-) -> Option<(PathBuf, Option<SettingsPlacement>)> {
+struct Launch {
+    path: PathBuf,
+    action_pipe: bool,
+    placement: Option<SettingsPlacement>,
+}
+
+fn launch_args(args: impl Iterator<Item = OsString>) -> Option<Launch> {
+    let mut args = args.peekable();
     if args.next()?.as_os_str() != "--settings" {
         return None;
     }
@@ -23,6 +28,7 @@ fn launch_args(
     if path.is_empty() {
         return None;
     }
+    let action_pipe = args.next_if(|flag| flag == "--action-pipe").is_some();
     let placement = match args.next() {
         None => None,
         Some(flag) if flag == "--placement" => {
@@ -36,12 +42,23 @@ fn launch_args(
         }
         Some(_) => return None,
     };
-    Some((path.into(), placement))
+    Some(Launch {
+        path: path.into(),
+        action_pipe,
+        placement,
+    })
 }
 
 fn main() -> ExitCode {
-    let Some((path, placement)) = launch_args(std::env::args_os().skip(1)) else {
-        eprintln!("Usage: 7paws-settings --settings <path> [--placement <display> <x> <y>]");
+    let Some(Launch {
+        path,
+        action_pipe,
+        placement,
+    }) = launch_args(std::env::args_os().skip(1))
+    else {
+        eprintln!(
+            "Usage: 7paws-settings --settings <path> [--action-pipe] [--placement <display> <x> <y>]"
+        );
         return ExitCode::from(2);
     };
     sevenpaws_ui::run(move |cx| {
@@ -69,7 +86,7 @@ fn main() -> ExitCode {
             ..Default::default()
         };
         if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| SettingsPanel::new(path, window, cx))
+            cx.new(|cx| SettingsPanel::new(path, action_pipe, window, cx))
         }) {
             eprintln!("Could not open settings: {err}");
             cx.quit();
@@ -84,10 +101,11 @@ mod tests {
 
     #[test]
     fn launch_args_keep_the_path_and_signed_monitor_coordinates() {
-        let (path, placement) = launch_args(
+        let launch = launch_args(
             [
                 "--settings",
                 "test config.json",
+                "--action-pipe",
                 "--placement",
                 "65543",
                 "-936.8",
@@ -97,8 +115,9 @@ mod tests {
             .map(OsString::from),
         )
         .unwrap();
-        assert_eq!(path, PathBuf::from("test config.json"));
-        let placement = placement.unwrap();
+        assert_eq!(launch.path, PathBuf::from("test config.json"));
+        assert!(launch.action_pipe);
+        let placement = launch.placement.unwrap();
         assert_eq!(
             (placement.display, placement.x, placement.y),
             (65543, -936.8, 12.0)
@@ -110,7 +129,7 @@ mod tests {
                     .map(OsString::from)
             )
             .unwrap()
-            .1
+            .placement
             .is_none()
         );
         assert!(

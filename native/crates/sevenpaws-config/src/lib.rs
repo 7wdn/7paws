@@ -113,6 +113,19 @@ pub const COAT_IDS: [&str; 13] = [
     "silver",
 ];
 
+pub const CAPTURE_BACKGROUNDS: [(&str, u32); 3] = [
+    ("green", 0x00ff00),
+    ("blue", 0x0000ff),
+    ("magenta", 0xff00ff),
+];
+
+pub fn capture_background_color(id: &str) -> u32 {
+    CAPTURE_BACKGROUNDS
+        .iter()
+        .find(|(name, _)| *name == id)
+        .map_or(CAPTURE_BACKGROUNDS[0].1, |&(_, color)| color)
+}
+
 impl AppSettings {
     /// Clamps everything into its documented range, mirroring `config.rs`.
     pub fn normalize(&mut self) {
@@ -122,7 +135,7 @@ impl AppSettings {
             0.6
         };
         self.opacity = if self.opacity.is_finite() {
-            self.opacity.clamp(0.2, 1.0)
+            self.opacity.clamp(0.1, 1.0)
         } else {
             1.0
         };
@@ -132,11 +145,11 @@ impl AppSettings {
         if !matches!(self.language.as_str(), "auto" | "en" | "zh-CN" | "zh-TW") {
             self.language = "auto".to_string();
         }
-        if !matches!(
-            self.capture_background.as_str(),
-            "green" | "blue" | "magenta"
-        ) {
-            self.capture_background = "green".to_string();
+        if !CAPTURE_BACKGROUNDS
+            .iter()
+            .any(|(name, _)| *name == self.capture_background)
+        {
+            self.capture_background = CAPTURE_BACKGROUNDS[0].0.to_string();
         }
         if !COAT_IDS.contains(&self.coat.as_str())
             && !self.coat.chars().all(|c| c.is_ascii_hexdigit())
@@ -366,7 +379,7 @@ mod tests {
         };
         s.normalize();
         assert_eq!(s.scale, 1.5);
-        assert_eq!(s.opacity, 0.2);
+        assert_eq!(s.opacity, 0.1);
         assert_eq!(s.keyboard_layout, "65");
         assert_eq!(s.coat, "tuxedo");
     }
