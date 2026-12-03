@@ -16,6 +16,19 @@ mod stub;
 #[cfg(not(windows))]
 pub use stub::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InputSample {
+    pub event: InputEvent,
+    pub at: std::time::Instant,
+}
+
 /// Events the pet reacts to. `code` is a DOM `KeyboardEvent.code`; in privacy
 /// mode the direction comes from [`Tap`] instead and no key code is exposed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,5 +45,12 @@ pub enum InputEvent {
     MouseMoved {
         x: i32,
         y: i32,
+    },
+    MouseButton {
+        button: MouseButton,
+        down: bool,
+    },
+    MouseWheel {
+        direction: i8,
     },
 }

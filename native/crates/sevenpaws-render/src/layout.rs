@@ -4,7 +4,7 @@
 //! caps, the hit regions and the paw targets.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::scene::KeyDef;
 
@@ -71,6 +71,14 @@ impl LayoutId {
 
     pub fn base_center_x(self) -> f64 {
         DESK_DX + (7.5 - self.size().0 / 2.0) * KB_UNIT
+    }
+
+    pub fn key_x(self, x: f64, left_mouse: bool) -> f64 {
+        if left_mouse {
+            x - 2.0 * self.base_center_x()
+        } else {
+            x
+        }
     }
 
     pub fn base_z(self) -> f64 {
@@ -191,6 +199,19 @@ fn key_colour(code: &str, width: f64, accent: Option<Accent>) -> [f32; 3] {
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
+static LEFT_MOUSE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_left_mouse(left_mouse: bool) {
+    LEFT_MOUSE.store(left_mouse, Ordering::Relaxed);
+}
+
+pub fn left_mouse() -> bool {
+    LEFT_MOUSE.load(Ordering::Relaxed)
+}
+
+pub fn desk_direction() -> f64 {
+    if left_mouse() { -1.0 } else { 1.0 }
+}
 
 /// Selects the layout the scene renders. Rebuilding the scene afterwards is
 /// the caller's job.
@@ -506,6 +527,20 @@ const KEYS_98_SPEC: &[RowSpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn left_mouse_moves_the_keyboard_without_mirroring_keys() {
+        for layout in [LayoutId::K65, LayoutId::K98, LayoutId::K104] {
+            assert_eq!(
+                layout.key_x(layout.base_center_x(), true),
+                -layout.base_center_x()
+            );
+            for pair in layout.keys().windows(2) {
+                let [a, b] = [pair[0].wx, pair[1].wx];
+                assert!((layout.key_x(a, true) - layout.key_x(b, true) - (a - b)).abs() < 1e-12);
+            }
+        }
+    }
 
     #[test]
     fn each_layout_has_the_expected_key_count() {

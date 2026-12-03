@@ -169,7 +169,7 @@ fn build_keyboard(scene: &mut Scene) {
     scene.group = GROUP_STATIC;
     let layout = crate::layout::active();
     let (units, rows) = layout.size();
-    let base_center_x = layout.base_center_x();
+    let base_center_x = layout.base_center_x() * crate::layout::desk_direction();
     let base_z = layout.base_z();
 
     let base = geometry::rounded_slab(units * KB_UNIT + 0.2, rows * KB_UNIT + 0.2, 0.11, 0.1, 6);
@@ -206,7 +206,11 @@ pub fn key_count() -> usize {
 
 /// World position of a key by index.
 pub fn key_position(index: usize) -> Option<(f64, f64)> {
-    keys().get(index).map(|key| (key.wx, key.wz))
+    let layout = crate::layout::active();
+    layout
+        .keys()
+        .get(index)
+        .map(|key| (layout.key_x(key.wx, crate::layout::left_mouse()), key.wz))
 }
 
 /// Index of a DOM key code in [`keys`], if the layout has it.

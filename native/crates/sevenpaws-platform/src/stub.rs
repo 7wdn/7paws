@@ -12,6 +12,7 @@ pub struct OverlayWindow {
 pub enum OverlayEvent {
     Pet { pressed: bool },
     DragEnd { x: i32, y: i32 },
+    OpenSettings,
 }
 
 pub fn create_overlay(
@@ -40,11 +41,13 @@ pub fn hide(_window: OverlayWindow) {}
 
 pub fn close(_window: OverlayWindow) {}
 
-pub fn start_topmost_guard(_window: OverlayWindow) {}
+pub fn set_always_on_top(_window: OverlayWindow, _enabled: bool) {}
+
+pub fn set_click_through_locked(_window: OverlayWindow, _locked: bool) {}
+
+pub fn resize_overlay(_window: OverlayWindow, _width: u32, _height: u32) {}
 
 pub fn close_after(_window: OverlayWindow, _seconds: u64) {}
-
-pub fn run_message_loop() {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -54,6 +57,7 @@ pub enum TrayCommand {
     Quit,
 }
 
+#[derive(Clone)]
 pub struct TrayLabels {
     pub tip: String,
     pub toggle_visible: String,
@@ -74,3 +78,5 @@ pub fn tray_add(
 pub fn tray_set_state(_visible: bool, _click_through: bool) {}
 
 pub fn tray_remove(_window: OverlayWindow) {}
+
+pub fn tray_set_labels(_window: OverlayWindow, _labels: TrayLabels) {}

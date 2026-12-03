@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
 
-use crate::InputEvent;
+use crate::InputSample;
 
-pub fn start(_privacy: Arc<AtomicBool>) -> Result<Receiver<InputEvent>, String> {
+pub fn start(_privacy: Arc<AtomicBool>) -> Result<Receiver<InputSample>, String> {
     let (_tx, rx) = mpsc::channel();
     Ok(rx)
 }

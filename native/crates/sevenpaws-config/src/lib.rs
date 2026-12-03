@@ -149,28 +149,107 @@ impl AppSettings {
     }
 }
 
-/// Reads settings.json; a missing or broken file yields defaults.
-pub fn load(path: &Path) -> AppSettings {
-    let Ok(content) = fs::read_to_string(path) else {
-        return AppSettings::default();
-    };
-    let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&content) else {
-        return AppSettings::default();
-    };
-    parsed.normalize();
-    parsed
+pub fn ui_language(setting: &str) -> &'static str {
+    match setting {
+        "en" => "en",
+        "zh-CN" => "zh-CN",
+        "zh-TW" => "zh-TW",
+        _ => locale_language(&sys_locale::get_locale().unwrap_or_default()),
+    }
 }
 
-/// Writes settings.json atomically (temp file then rename) so a half-written
-/// file can never leave the next launch without settings.
-pub fn save(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn locale_language(locale: &str) -> &'static str {
+    let mut parts = locale.split(['-', '_', '.']);
+    if !parts
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("zh"))
+    {
+        return "en";
     }
-    let pretty = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, pretty)?;
-    fs::rename(&temp, path)
+    if parts.any(|part| {
+        ["Hant", "HK", "MO", "TW"]
+            .iter()
+            .any(|v| part.eq_ignore_ascii_case(v))
+    }) {
+        "zh-TW"
+    } else {
+        "zh-CN"
+    }
+}
+
+fn decode(value: serde_json::Value) -> std::io::Result<AppSettings> {
+    let mut settings: AppSettings = serde_json::from_value(value)?;
+    settings.normalize();
+    Ok(settings)
+}
+
+pub fn try_load(path: &Path) -> std::io::Result<AppSettings> {
+    let fields = serde_json::from_slice(&fs::read(path)?)?;
+    decode(serde_json::Value::Object(fields))
+}
+
+pub fn load(path: &Path) -> AppSettings {
+    try_load(path).unwrap_or_default()
+}
+
+fn directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn writer_lock(path: &Path) -> std::io::Result<fs::File> {
+    fs::create_dir_all(directory(path))?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    // The lock inode must survive replacement of the settings file.
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn replace(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(directory(path))?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), value)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+pub fn save(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    let _lock = writer_lock(path)?;
+    replace(path, settings)
+}
+
+pub fn update(path: &Path, edit: impl FnOnce(&mut AppSettings)) -> std::io::Result<AppSettings> {
+    let _lock = writer_lock(path)?;
+    let (mut document, exists): (serde_json::Map<String, serde_json::Value>, _) =
+        match fs::read(path) {
+            Ok(bytes) => (serde_json::from_slice(&bytes)?, true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Default::default(), false),
+            Err(err) => return Err(err),
+        };
+    let previous = decode(serde_json::Value::Object(document.clone()))?;
+    let mut next = previous.clone();
+    edit(&mut next);
+    next.normalize();
+    if !exists {
+        replace(path, &next)?;
+    } else if next != previous {
+        let before = serde_json::to_value(previous)?;
+        let after = serde_json::to_value(&next)?;
+        for (key, value) in after.as_object().unwrap() {
+            if before.get(key) != Some(value) {
+                document.insert(key.clone(), value.clone());
+            }
+        }
+        replace(path, &document)?;
+    }
+    Ok(next)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,23 +269,81 @@ pub fn load_window_position(path: &Path) -> Option<WindowPosition> {
 
 /// Writes `x`/`y` back without touching any other key.
 pub fn save_window_position(path: &Path, position: WindowPosition) -> std::io::Result<()> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
+    let _lock = writer_lock(path)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    let mut parsed: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(&content).unwrap_or_default();
-    parsed.insert("x".into(), position.x.into());
-    parsed.insert("y".into(), position.y.into());
-    let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(parsed))
-        .map_err(std::io::Error::other)?;
-    fs::write(path, pretty)
+    let mut document: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    if document.get("x").and_then(|x| x.as_i64()) == Some(i64::from(position.x))
+        && document.get("y").and_then(|y| y.as_i64()) == Some(i64::from(position.y))
+    {
+        return Ok(());
+    }
+    document.insert("x".into(), position.x.into());
+    document.insert("y".into(), position.y.into());
+    replace(path, &document)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_and_position_writes_preserve_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"x":-600,"y":240,"coat":"my-custom-cat","future":{"id":3}}"#,
+        )
+        .unwrap();
+        update(&path, |s| s.opacity = 0.45).unwrap();
+        save_window_position(&path, WindowPosition { x: -580, y: 220 }).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["x"], -580);
+        assert_eq!(json["y"], 220);
+        assert_eq!(json["future"]["id"], 3);
+        assert_eq!(json["coat"], "my-custom-cat");
+        assert_eq!(try_load(&path).unwrap().opacity, 0.45);
+    }
+
+    #[test]
+    fn broken_file_survives_all_incremental_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for bytes in ["{", "null", "[]"] {
+            fs::write(&path, bytes).unwrap();
+            assert!(try_load(&path).is_err());
+            assert!(update(&path, |s| s.scale = 1.0).is_err());
+            assert!(save_window_position(&path, WindowPosition { x: 0, y: 0 }).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_apply_to_the_latest_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        update(&path, |s| s.sleep_minutes = 0).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| update(&path, |s| s.sleep_minutes += 1).unwrap());
+            }
+        });
+        assert_eq!(try_load(&path).unwrap().sleep_minutes, 8);
+    }
+
+    #[test]
+    fn language_follows_chinese_script_and_region() {
+        for locale in ["zh-TW", "zh_HK", "zh-MO", "zh-Hant"] {
+            assert_eq!(locale_language(locale), "zh-TW");
+        }
+        assert_eq!(locale_language("zh-Hans-CN"), "zh-CN");
+        assert_eq!(locale_language("fr-FR"), "en");
+        assert_eq!(ui_language("en"), "en");
+    }
 
     #[test]
     fn defaults_match_the_tauri_line() {

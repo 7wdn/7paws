@@ -15,5 +15,8 @@ sevenpaws-input.workspace = true
 sevenpaws-platform.workspace = true
 sevenpaws-render.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

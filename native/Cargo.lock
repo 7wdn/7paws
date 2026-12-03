@@ -5662,6 +5662,7 @@ dependencies = [
  "sevenpaws-input",
  "sevenpaws-platform",
  "sevenpaws-render",
+ "tempfile",
 ]
 
 [[package]]
@@ -5674,6 +5675,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sys-locale",
+ "tempfile",
 ]
 
 [[package]]
@@ -5695,6 +5698,7 @@ version = "0.1.0"
 name = "sevenpaws-platform"
 version = "0.1.0"
 dependencies = [
+ "sevenpaws-ui-protocol",
  "windows 0.62.2",
 ]
 
@@ -5719,6 +5723,8 @@ name = "sevenpaws-ui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "sevenpaws-config",
+ "sevenpaws-ui-protocol",
 ]
 
 [[package]]

@@ -32,6 +32,8 @@ impl KeyPose<'_> {
 /// Builds every keycap for the current key state.
 pub fn build(keys: &[KeyDef], pose: &KeyPose) -> DynamicMesh {
     let mut mesh = DynamicMesh::default();
+    let layout = crate::layout::active();
+    let left_mouse = crate::layout::left_mouse();
     for (index, key) in keys.iter().enumerate() {
         let down = pose.down.get(index).copied().unwrap_or(false);
         let glow = pose.glow.get(index).copied().unwrap_or(0.0);
@@ -41,7 +43,8 @@ pub fn build(keys: &[KeyDef], pose: &KeyPose) -> DynamicMesh {
             position[1] -= 0.045;
         }
         let y = 0.145 - if down { PRESS_DEPTH } else { 0.0 };
-        let transform = Mat4::from_translation(Vec3::new(key.wx as f32, y as f32, key.wz as f32));
+        let x = layout.key_x(key.wx, left_mouse);
+        let transform = Mat4::from_translation(Vec3::new(x as f32, y as f32, key.wz as f32));
         let color = lerp(key.base, HIT_COLOR, glow);
         mesh.push(&cap, transform, color, scene::GROUP_STATIC);
     }

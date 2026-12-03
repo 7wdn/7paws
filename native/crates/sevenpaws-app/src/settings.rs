@@ -1,0 +1,424 @@
+use sevenpaws_config::{self as config, AppSettings, WindowPosition};
+use sevenpaws_platform::{self as platform, OverlayEvent, OverlayWindow, TrayCommand, TrayLabels};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::SystemTime;
+
+struct SettingsFile {
+    path: PathBuf,
+    stamp: Option<(SystemTime, u64)>,
+    _temporary: Option<tempfile::TempDir>,
+}
+
+impl SettingsFile {
+    fn open(args: &[String], installed: &Path) -> io::Result<(Self, AppSettings)> {
+        let custom = super::parse_value(args, "--settings");
+        let preview = args.iter().any(|a| a == "--preview");
+        let temporary = (preview && custom.is_none())
+            .then(tempfile::tempdir)
+            .transpose()?;
+        let path = match (&temporary, custom) {
+            (Some(dir), _) => dir.path().join("settings.json"),
+            (None, Some(path)) => std::path::absolute(path)?,
+            (None, None) => installed.to_owned(),
+        };
+        let layout = super::parse_value(args, "--layout")
+            .and_then(|s| sevenpaws_render::layout::LayoutId::parse(&s));
+        let coat = super::parse_value(args, "--coat");
+        let scale = super::parse_value(args, "--scale").and_then(|s| s.parse().ok());
+        let privacy = args.iter().any(|a| a == "--privacy");
+        let overrides = layout.is_some() || coat.is_some() || scale.is_some() || privacy;
+        let apply = |s: &mut AppSettings| {
+            if let Some(v) = layout {
+                s.keyboard_layout = v.id().into();
+            }
+            if let Some(v) = coat {
+                s.coat = v;
+            }
+            if let Some(v) = scale {
+                s.scale = v;
+            }
+            if privacy {
+                s.privacy_mode = true;
+            }
+        };
+        let settings = if temporary.is_some() {
+            let mut s = if args.iter().any(|a| a == "--use-settings") {
+                config::load(installed)
+            } else {
+                AppSettings::default()
+            };
+            apply(&mut s);
+            s.normalize();
+            config::save(&path, &s)?;
+            s
+        } else {
+            match config::try_load(&path) {
+                Ok(s) if !overrides => s,
+                Ok(_) => config::update(&path, apply)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => config::update(&path, apply)?,
+                Err(err) => {
+                    eprintln!("[7paws] cannot read settings; keeping the original file: {err}");
+                    let mut s = AppSettings::default();
+                    apply(&mut s);
+                    s.normalize();
+                    s
+                }
+            }
+        };
+        Ok((
+            Self {
+                path,
+                stamp: None,
+                _temporary: temporary,
+            },
+            settings,
+        ))
+    }
+
+    fn changed(&mut self) -> Option<AppSettings> {
+        let meta = self.path.metadata().ok()?;
+        let stamp = (meta.modified().ok()?, meta.len());
+        if self.stamp == Some(stamp) {
+            return None;
+        }
+        let settings = config::try_load(&self.path).ok()?;
+        self.stamp = Some(stamp);
+        Some(settings)
+    }
+}
+
+pub(super) fn dimensions(s: &AppSettings) -> (u32, u32) {
+    let (w, h) = match s.keyboard_layout.as_str() {
+        "98" => (650., 520.),
+        "104" => (740., 520.),
+        _ => (660., 480.),
+    };
+    ((w * s.scale).round() as u32, (h * s.scale).round() as u32)
+}
+
+fn labels(setting: &str) -> TrayLabels {
+    let (visible, locked, settings, quit) = match config::ui_language(setting) {
+        "zh-CN" => ("显示小猫", "锁定鼠标穿透（Alt 解锁）", "设置…", "退出"),
+        "zh-TW" => ("顯示小貓", "鎖定滑鼠穿透（Alt 解鎖）", "設定…", "結束"),
+        _ => (
+            "Show pet",
+            "Lock mouse pass-through (Alt unlocks)",
+            "Settings…",
+            "Quit",
+        ),
+    };
+    TrayLabels {
+        tip: "7paws".into(),
+        toggle_visible: visible.into(),
+        toggle_click_through: locked.into(),
+        open_settings: settings.into(),
+        quit: quit.into(),
+    }
+}
+
+#[derive(Default)]
+struct SettingsWindow {
+    child: Option<Child>,
+    retry_open: bool,
+}
+
+impl SettingsWindow {
+    fn open(&mut self, pet: OverlayWindow, path: &Path) -> io::Result<()> {
+        self.reap()?;
+        if let Some(child) = &self.child {
+            self.set_retry(pet, !platform::focus_settings_window(child.id()));
+            Ok(())
+        } else {
+            self.set_retry(pet, false);
+            self.start(pet, path)
+        }
+    }
+
+    fn start(&mut self, pet: OverlayWindow, path: &Path) -> io::Result<()> {
+        let helper = std::env::current_exe()?.with_file_name("7paws-settings.exe");
+        let mut cmd = Command::new(&helper);
+        cmd.arg("--settings").arg(path);
+        if let Some(p) = platform::settings_placement(pet) {
+            cmd.arg("--placement")
+                .args([p.display.to_string(), p.x.to_string(), p.y.to_string()]);
+        }
+        self.child = Some(
+            cmd.spawn()
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", helper.display())))?,
+        );
+        Ok(())
+    }
+
+    fn reap(&mut self) -> io::Result<()> {
+        if let Some(child) = &mut self.child
+            && child.try_wait()?.is_some()
+        {
+            self.child = None;
+        }
+        Ok(())
+    }
+
+    fn set_retry(&mut self, pet: OverlayWindow, enabled: bool) {
+        if self.retry_open != enabled {
+            self.retry_open = enabled;
+            platform::set_panel_retry(pet, enabled);
+        }
+    }
+
+    fn retry(&mut self, pet: OverlayWindow, path: &Path) -> io::Result<()> {
+        if self.retry_open {
+            self.open(pet, path)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct Desktop {
+    window: OverlayWindow,
+    file: SettingsFile,
+    current: AppSettings,
+    panel: SettingsWindow,
+    privacy: Arc<AtomicBool>,
+    render: mpsc::Sender<AppSettings>,
+    commands: mpsc::Sender<TrayCommand>,
+    position: Option<(i32, i32)>,
+}
+
+pub(super) fn run(args: &[String]) -> Result<(), String> {
+    let (file, settings) =
+        SettingsFile::open(args, &config::config_path()).map_err(|e| e.to_string())?;
+    let (w, h) = dimensions(&settings);
+    let window = platform::create_overlay(w, h, settings.x.zip(settings.y))?;
+    let privacy = Arc::new(AtomicBool::new(settings.privacy_mode));
+    let input = sevenpaws_input::start(Arc::clone(&privacy))?;
+    let running = Arc::new(AtomicBool::new(true));
+    let petting = Arc::new(AtomicBool::new(false));
+    let (tx, events) = mpsc::channel();
+    platform::set_event_sink(tx);
+    let (commands, tray) = mpsc::channel();
+    let (render, changes) = mpsc::channel();
+    let mut desktop = Desktop {
+        window,
+        file,
+        current: settings.clone(),
+        position: settings.x.zip(settings.y),
+        panel: SettingsWindow::default(),
+        privacy,
+        commands,
+        render,
+    };
+    platform::set_click_through_locked(window, settings.click_through_locked);
+    platform::set_always_on_top(window, settings.always_on_top);
+    if settings.show_tray_icon {
+        desktop.add_tray();
+    }
+    let seconds = super::parse_seconds(args).unwrap_or(if args.iter().any(|s| s == "--preview") {
+        10
+    } else {
+        0
+    });
+    if seconds > 0 {
+        platform::close_after(window, seconds);
+    }
+    println!("[7paws] overlay created ({w}x{h}) on the win32 loop");
+    super::log_rss("after overlay");
+    let live = Arc::clone(&running);
+    let touching = Arc::clone(&petting);
+    let renderer = std::thread::spawn(move || {
+        if std::env::var_os("SEVENPAWS_NO_RENDER").is_none() {
+            super::render_loop(window, &live, input, touching, settings, changes);
+        }
+    });
+    let result = platform::run_desktop_loop(window, |tick| {
+        for event in events.try_iter() {
+            match event {
+                OverlayEvent::Pet { pressed } => petting.store(pressed, Ordering::Relaxed),
+                OverlayEvent::DragEnd { .. } => desktop.save_position(),
+                OverlayEvent::OpenSettings => desktop.command(TrayCommand::OpenSettings),
+            }
+        }
+        for cmd in tray.try_iter() {
+            desktop.command(cmd);
+        }
+        match tick {
+            platform::LoopTick::Settings => {
+                if let Some(s) = desktop.file.changed() {
+                    desktop.adopt(s);
+                }
+                if let Err(err) = desktop.panel.reap() {
+                    eprintln!("[7paws] cannot check settings process: {err}");
+                }
+            }
+            platform::LoopTick::PanelRetry => {
+                if let Err(err) = desktop.panel.retry(window, &desktop.file.path) {
+                    desktop.panel.set_retry(window, false);
+                    eprintln!("[7paws] cannot open settings: {err}");
+                }
+            }
+            platform::LoopTick::Position => desktop.save_position(),
+            platform::LoopTick::Message => {}
+        }
+    });
+    running.store(false, Ordering::Release);
+    renderer
+        .join()
+        .map_err(|_| "render thread panicked".to_string())?;
+    drop(desktop.panel);
+    println!("[7paws] pet closed");
+    result
+}
+
+impl Desktop {
+    fn add_tray(&self) {
+        let commands = self.commands.clone();
+        platform::tray_add(
+            self.window,
+            labels(&self.current.language),
+            platform::is_visible(self.window),
+            self.current.click_through_locked,
+            Box::new(move |cmd| {
+                let _ = commands.send(cmd);
+            }),
+        );
+    }
+
+    fn adopt(&mut self, mut next: AppSettings) {
+        // External writers may supply coordinates, but a running pet owns its position.
+        (next.x, next.y) = (self.current.x, self.current.y);
+        if self.current == next {
+            return;
+        }
+        let old = std::mem::replace(&mut self.current, next);
+        let s = &self.current;
+        if s.always_on_top != old.always_on_top {
+            platform::set_always_on_top(self.window, s.always_on_top);
+        }
+        if s.click_through_locked != old.click_through_locked {
+            platform::set_click_through_locked(self.window, s.click_through_locked);
+        }
+        self.privacy.store(s.privacy_mode, Ordering::Release);
+        if dimensions(s) != dimensions(&old) {
+            let (w, h) = dimensions(s);
+            platform::resize_overlay(self.window, w, h);
+        }
+        if s.show_tray_icon != old.show_tray_icon {
+            if s.show_tray_icon {
+                self.add_tray();
+            } else {
+                if !platform::is_visible(self.window) {
+                    platform::show(self.window);
+                }
+                platform::tray_remove(self.window);
+            }
+        } else if s.show_tray_icon && s.language != old.language {
+            platform::tray_set_labels(self.window, labels(&s.language));
+        }
+        platform::tray_set_state(platform::is_visible(self.window), s.click_through_locked);
+        let _ = self.render.send(s.clone());
+    }
+
+    fn command(&mut self, cmd: TrayCommand) {
+        match cmd {
+            TrayCommand::OpenSettings => {
+                if let Err(e) = self.panel.open(self.window, &self.file.path) {
+                    eprintln!("[7paws] cannot open settings: {e}");
+                }
+            }
+            TrayCommand::Quit => platform::close(self.window),
+            TrayCommand::ToggleVisible => {
+                let visible = platform::is_visible(self.window);
+                if visible {
+                    platform::hide(self.window);
+                } else {
+                    platform::show(self.window);
+                }
+                platform::tray_set_state(!visible, self.current.click_through_locked);
+            }
+            TrayCommand::ToggleClickThrough => match config::update(&self.file.path, |s| {
+                s.click_through_locked = !s.click_through_locked
+            }) {
+                Ok(s) => self.adopt(s),
+                Err(e) => eprintln!("[7paws] cannot save click-through setting: {e}"),
+            },
+        }
+    }
+
+    fn save_position(&mut self) {
+        if !platform::is_visible(self.window) {
+            return;
+        }
+        if let Some((x, y)) = platform::window_position(self.window)
+            && self.position != Some((x, y))
+            && config::save_window_position(&self.file.path, WindowPosition { x, y }).is_ok()
+        {
+            self.position = Some((x, y));
+            (self.current.x, self.current.y) = (Some(x), Some(y));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_preview_never_writes_the_installed_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("settings.json");
+        config::update(&installed, |s| s.coat = "calico".into()).unwrap();
+        let original = std::fs::read(&installed).unwrap();
+        let (mut file, s) =
+            SettingsFile::open(&["--preview".into(), "--use-settings".into()], &installed).unwrap();
+        assert_ne!(file.path, installed);
+        assert_eq!(s.coat, "calico");
+        config::update(&file.path, |s| s.opacity = 0.4).unwrap();
+        assert_eq!(file.changed().unwrap().opacity, 0.4);
+        assert!(file.changed().is_none());
+        let preview = file.path.clone();
+        drop(file);
+        assert!(!preview.exists());
+        assert_eq!(std::fs::read(&installed).unwrap(), original);
+    }
+
+    #[test]
+    fn watcher_skips_a_partial_file_then_accepts_the_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("my settings.json");
+        let (mut file, _) = SettingsFile::open(
+            &[
+                "--preview".into(),
+                "--settings".into(),
+                path.to_str().unwrap().into(),
+            ],
+            &dir.path().join("installed.json"),
+        )
+        .unwrap();
+        assert!(file.changed().is_some());
+        std::fs::write(&path, "{").unwrap();
+        assert!(file.changed().is_none());
+        std::fs::write(&path, r#"{"scale":0.8,"keyboardLayout":"104"}"#).unwrap();
+        let next = file.changed().unwrap();
+        assert_eq!(dimensions(&next), (592, 416));
+        assert!(file.changed().is_none());
+    }
+
+    #[test]
+    fn tray_language_tracks_the_selection() {
+        assert_eq!(labels("en").open_settings, "Settings…");
+        assert_eq!(labels("zh-TW").open_settings, "設定…");
+        assert_eq!(labels("zh-CN").open_settings, "设置…");
+    }
+}

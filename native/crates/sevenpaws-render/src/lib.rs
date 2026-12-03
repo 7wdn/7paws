@@ -24,9 +24,15 @@ pub use scene::{key_count, key_index, key_position};
 
 /// Where the head sits on screen, in the same normalized, down-positive
 /// coordinates the cursor is reported in. Used for "watch the cursor".
-pub fn head_screen(width: u32, height: u32) -> (f32, f32) {
+pub fn head_screen(width: u32, height: u32, anim: scene_render::Anim) -> (f32, f32) {
     let view_proj = scene::view_proj(width, height);
-    let p = view_proj * glam::Vec3::new(0.0, 2.3, 0.18).extend(1.0);
+    let [x, y, z] = scene::HEAD_PIVOT;
+    let center = glam::Vec3::new(
+        x + anim.shear_x * y,
+        y * (1.0 - anim.fwd * anim.fwd * 0.35) * anim.squat + anim.head_drop,
+        z + anim.fwd * y,
+    );
+    let p = view_proj * center.extend(1.0);
     let n = p.truncate() / p.w;
     (n.x, -n.y)
 }

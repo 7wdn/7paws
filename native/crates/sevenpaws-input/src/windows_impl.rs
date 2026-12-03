@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::InputEvent;
 use crate::keymap;
+use crate::{InputEvent, InputSample, MouseButton};
 
 #[derive(Clone, Copy, Debug)]
 enum Raw {
@@ -26,19 +28,21 @@ enum Raw {
         x: i32,
         y: i32,
     },
+    MouseButton(MouseButton, bool),
+    MouseWheel(i16),
 }
 
 static RAW_TX: OnceLock<SyncSender<Raw>> = OnceLock::new();
 
 /// Starts both hooks and returns the consumer side. Repeat detection matches
 /// the Tauri line: a key seen down twice inside 2 s is a repeat, not a press.
-pub fn start(privacy: Arc<AtomicBool>) -> Result<Receiver<InputEvent>, String> {
+pub fn start(privacy: Arc<AtomicBool>) -> Result<Receiver<InputSample>, String> {
     let (raw_tx, raw_rx) = mpsc::sync_channel::<Raw>(1024);
     RAW_TX
         .set(raw_tx)
         .map_err(|_| "input hooks already started".to_string())?;
 
-    let (event_tx, event_rx) = mpsc::channel::<InputEvent>();
+    let (event_tx, event_rx) = mpsc::channel();
     std::thread::spawn(move || run_consumer(raw_rx, event_tx, privacy));
     std::thread::spawn(run_hook_loop);
     Ok(event_rx)
@@ -91,19 +95,37 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && wparam.0 as u32 == WM_MOUSEMOVE {
+    if code >= 0
+        && let Some(tx) = RAW_TX.get()
+    {
         // Safety: the OS passes a valid MSLLHOOKSTRUCT while code >= 0.
         let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if let Some(tx) = RAW_TX.get() {
-            let raw = Raw::Mouse {
-                x: ms.pt.x,
-                y: ms.pt.y,
-            };
+        if let Some(raw) = raw_mouse(wparam.0 as u32, ms) {
             let _ = tx.try_send(raw);
         }
     }
     // Safety: mandatory pass-through.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn raw_mouse(message: u32, ms: &MSLLHOOKSTRUCT) -> Option<Raw> {
+    Some(match message {
+        WM_MOUSEMOVE => Raw::Mouse {
+            x: ms.pt.x,
+            y: ms.pt.y,
+        },
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            Raw::MouseButton(MouseButton::Left, message == WM_LBUTTONDOWN)
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONUP => {
+            Raw::MouseButton(MouseButton::Right, message == WM_RBUTTONDOWN)
+        }
+        WM_MBUTTONDOWN | WM_MBUTTONUP => {
+            Raw::MouseButton(MouseButton::Middle, message == WM_MBUTTONDOWN)
+        }
+        WM_MOUSEWHEEL => Raw::MouseWheel((ms.mouseData >> 16) as i16),
+        _ => return None,
+    })
 }
 
 /// Turns raw hook samples into pet events: dedupe, privacy taps and a 30 Hz
@@ -112,10 +134,12 @@ struct Filter {
     pressed_at: [Option<Instant>; 1024],
     last_mouse_emit: Option<Instant>,
     last_mouse_xy: Option<(i32, i32)>,
+    last_wheel_emit: Option<Instant>,
 }
 
 const REPEAT_WINDOW: Duration = Duration::from_secs(2);
 const MOUSE_INTERVAL: Duration = Duration::from_millis(33);
+const WHEEL_INTERVAL: Duration = Duration::from_millis(24);
 
 impl Filter {
     fn new() -> Self {
@@ -123,6 +147,7 @@ impl Filter {
             pressed_at: [None; 1024],
             last_mouse_emit: None,
             last_mouse_xy: None,
+            last_wheel_emit: None,
         }
     }
 
@@ -178,11 +203,25 @@ impl Filter {
         self.last_mouse_xy = Some((x, y));
         Some(InputEvent::MouseMoved { x, y })
     }
+
+    fn wheel(&mut self, delta: i16, now: Instant) -> Option<InputEvent> {
+        if delta == 0
+            || self
+                .last_wheel_emit
+                .is_some_and(|at| now.duration_since(at) < WHEEL_INTERVAL)
+        {
+            return None;
+        }
+        self.last_wheel_emit = Some(now);
+        Some(InputEvent::MouseWheel {
+            direction: delta.signum() as i8,
+        })
+    }
 }
 
 fn run_consumer(
     raw_rx: Receiver<Raw>,
-    event_tx: mpsc::Sender<InputEvent>,
+    event_tx: mpsc::Sender<InputSample>,
     privacy: Arc<AtomicBool>,
 ) {
     let mut filter = Filter::new();
@@ -191,9 +230,11 @@ fn run_consumer(
         let event = match raw {
             Raw::Key { .. } => filter.key(raw, privacy.load(Ordering::Relaxed), now),
             Raw::Mouse { x, y } => filter.mouse(x, y, now),
+            Raw::MouseButton(button, down) => Some(InputEvent::MouseButton { button, down }),
+            Raw::MouseWheel(delta) => filter.wheel(delta, now),
         };
         if let Some(event) = event
-            && event_tx.send(event).is_err()
+            && event_tx.send(InputSample { event, at: now }).is_err()
         {
             return;
         }
@@ -203,6 +244,35 @@ fn run_consumer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_keeps_its_sign_and_throttles_independently_of_motion() {
+        let now = Instant::now();
+        let mut filter = Filter::new();
+        let mouse_data = MSLLHOOKSTRUCT {
+            mouseData: u32::from(-120_i16 as u16) << 16,
+            ..Default::default()
+        };
+        assert!(matches!(
+            raw_mouse(WM_MOUSEWHEEL, &mouse_data),
+            Some(Raw::MouseWheel(-120))
+        ));
+        assert!(matches!(
+            raw_mouse(WM_RBUTTONUP, &mouse_data),
+            Some(Raw::MouseButton(MouseButton::Right, false))
+        ));
+        assert!(filter.mouse(0, 0, now).is_some());
+        assert_eq!(filter.wheel(0, now), None);
+        assert_eq!(
+            filter.wheel(-120, now),
+            Some(InputEvent::MouseWheel { direction: -1 })
+        );
+        assert_eq!(filter.wheel(120, now + Duration::from_millis(23)), None);
+        assert_eq!(
+            filter.wheel(120, now + Duration::from_millis(24)),
+            Some(InputEvent::MouseWheel { direction: 1 })
+        );
+    }
 
     #[test]
     fn repeat_within_two_seconds_is_ignored() {

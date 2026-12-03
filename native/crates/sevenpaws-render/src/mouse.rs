@@ -10,7 +10,7 @@ use crate::scene::GROUP_STATIC;
 pub const BASE_Z: f64 = 1.08;
 
 pub fn base_x() -> f64 {
-    crate::layout::active().mouse_x()
+    crate::layout::active().mouse_x() * crate::layout::desk_direction()
 }
 
 const KEY_PLAIN: [f32; 3] = hex(0xfbfbf3);
@@ -30,15 +30,23 @@ const fn hex(rgb: u32) -> [f32; 3] {
 pub struct MousePose {
     pub wig_x: f32,
     pub wig_z: f32,
+    pub pressed: bool,
+    pub wheel: f32,
 }
 
 impl MousePose {
     pub fn position(&self) -> [f64; 3] {
-        [
-            base_x() + self.wig_x.min(0.05) as f64,
-            0.0,
-            BASE_Z + self.wig_z as f64,
-        ]
+        let x = if crate::layout::left_mouse() {
+            self.wig_x.max(-0.05)
+        } else {
+            self.wig_x.min(0.05)
+        };
+        [base_x() + x as f64, 0.0, BASE_Z + self.wig_z as f64]
+    }
+
+    pub fn paw_target(&self) -> [f64; 3] {
+        let [x, _, z] = self.position();
+        [x, if self.pressed { 0.25 } else { 0.3 }, z + 0.02]
     }
 }
 
@@ -46,22 +54,30 @@ impl MousePose {
 pub fn bounds() -> [f32; 6] {
     let x = base_x();
     [
-        (x - 0.25) as f32,
-        0.0,
-        (BASE_Z - 0.4) as f32,
-        (x + 0.35) as f32,
+        (x - if crate::layout::left_mouse() {
+            0.29
+        } else {
+            0.40
+        }) as f32,
+        -0.07,
+        (BASE_Z - 0.54) as f32,
+        (x + if crate::layout::left_mouse() {
+            0.40
+        } else {
+            0.29
+        }) as f32,
         0.3,
-        (BASE_Z + 0.5) as f32,
+        (BASE_Z + 0.54) as f32,
     ]
 }
 
 /// Builds the mouse at its current nudge offset.
 pub fn build(pose: MousePose) -> DynamicMesh {
-    let at = Mat4::from_translation(Vec3::new(
-        pose.position()[0] as f32,
-        0.0,
-        pose.position()[2] as f32,
-    ));
+    let [x, _, z] = pose.position();
+    let at = Mat4::from_translation(Vec3::new(x as f32, 0.0, z as f32))
+        * Mat4::from_rotation_x(-pose.wheel * 0.07);
+    let hit = Vec3::from_array(crate::coat::active().eye);
+    let roll = pose.wheel.abs();
     let mut mesh = DynamicMesh::default();
 
     let ball = geometry::uv_sphere(24, 16);
@@ -69,7 +85,11 @@ pub fn build(pose: MousePose) -> DynamicMesh {
         &ball,
         at * Mat4::from_translation(Vec3::new(0.0, 0.1, 0.0))
             * Mat4::from_scale(Vec3::new(0.21, 0.126, 0.36)),
-        KEY_PLAIN,
+        if pose.pressed {
+            hit.to_array()
+        } else {
+            KEY_PLAIN
+        },
         GROUP_STATIC,
     );
     mesh.push_back(
@@ -82,12 +102,16 @@ pub fn build(pose: MousePose) -> DynamicMesh {
     mesh.push(
         &geometry::box_mesh(0.018, 0.02, 0.16),
         at * Mat4::from_translation(Vec3::new(0.0, 0.215, 0.24)),
-        INK,
+        Vec3::from_array(INK).lerp(hit, roll).to_array(),
         GROUP_STATIC,
     );
     mesh.push(
         &geometry::box_mesh(0.04, 0.03, 0.09),
-        at * Mat4::from_translation(Vec3::new(0.0, 0.222, 0.16)),
+        at * Mat4::from_translation(Vec3::new(
+            0.0,
+            0.222 - 0.006 * roll,
+            0.16 + 0.022 * pose.wheel,
+        )),
         ACCENT,
         GROUP_STATIC,
     );
@@ -104,9 +128,27 @@ mod tests {
         let nudged = build(MousePose {
             wig_x: 0.05,
             wig_z: 0.1,
+            ..Default::default()
         });
         assert_eq!(rest.positions.len(), nudged.positions.len());
         let shift = nudged.positions[0][0] - rest.positions[0][0];
         assert!((shift - 0.05).abs() < 1e-4, "x shift {shift}");
+    }
+
+    #[test]
+    fn pressed_paw_and_scroll_have_distinct_poses() {
+        let rest = MousePose::default();
+        let pressed = MousePose {
+            pressed: true,
+            ..rest
+        };
+        let rolling = MousePose {
+            wheel: -1.0,
+            ..rest
+        };
+        assert!((rest.paw_target()[1] - pressed.paw_target()[1] - 0.05).abs() < 1e-7);
+        assert_ne!(build(rest).colors, build(pressed).colors);
+        assert_ne!(build(rest).positions, build(rolling).positions);
+        assert_eq!(rest.position(), rolling.position());
     }
 }

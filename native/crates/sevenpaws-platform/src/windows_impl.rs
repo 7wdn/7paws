@@ -1,34 +1,44 @@
-//! Win32 overlay window, layered presenter, hit-testing and drag (Phase 0).
+//! Win32 overlay, pointer routing, tray and settings window placement.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, ScreenToClient};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromRect, ScreenToClient,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_MENU,
+};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyMenu, ICONINFO, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WM_APP, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, EnumWindows, GWL_EXSTYLE, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IsIconic, IsWindowVisible, KillTimer,
+    LWA_ALPHA, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage,
+    RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow,
-    IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-};
-use windows::core::w;
+use windows::core::{BOOL, w};
+
+use sevenpaws_ui_protocol::{SETTINGS_SIZE, SettingsPlacement};
 
 const HTCLIENT: isize = 1;
 const HTTRANSPARENT: isize = -1;
@@ -40,6 +50,8 @@ pub enum OverlayEvent {
     Pet { pressed: bool },
     /// A drag finished at this window position (physical pixels).
     DragEnd { x: i32, y: i32 },
+    /// A right click on the pet, even if the notification icon is hidden.
+    OpenSettings,
 }
 
 /// What the tray menu asked for. The app decides what each means.
@@ -52,6 +64,7 @@ pub enum TrayCommand {
 }
 
 /// Menu text; the caller supplies it in the UI language.
+#[derive(Clone)]
 pub struct TrayLabels {
     pub tip: String,
     pub toggle_visible: String,
@@ -68,37 +81,41 @@ const CMD_SETTINGS: usize = 3;
 const CMD_QUIT: usize = 4;
 
 struct TrayState {
+    hwnd: HWND,
+    icon: HICON,
     labels: TrayLabels,
     visible: bool,
     click_through: bool,
-    handler: Box<dyn Fn(TrayCommand) + Send + Sync>,
+    handler: Rc<dyn Fn(TrayCommand) + Send + Sync>,
 }
 
-static TRAY: Mutex<Option<TrayState>> = Mutex::new(None);
-
+#[derive(Clone, Copy)]
 struct Drag {
     cursor: (i32, i32),
     origin: (i32, i32),
     petting: bool,
 }
 
-#[derive(Default)]
-struct HitState {
-    /// Window-normalized hit rectangles `[x, y, w, h]`, head first.
-    regions: Vec<[f32; 4]>,
-    drag: Option<Drag>,
-}
+const POINTER_TIMER: usize = 1;
+const TOPMOST_TIMER: usize = 2;
 
-static HIT: Mutex<HitState> = Mutex::new(HitState {
-    regions: Vec::new(),
-    drag: None,
-});
+// There is one pet on the Win32 UI thread. Only regions and the event sink
+// are shared with workers. Never borrow UI state across a Win32 call.
+thread_local! {
+    static TRAY: RefCell<Option<TrayState>> = const { RefCell::new(None) };
+    static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+    static CLICK_LOCKED: Cell<bool> = const { Cell::new(false) };
+    static POINTER_INTERVAL: Cell<u32> = const { Cell::new(0) };
+    static ALWAYS_ON_TOP: Cell<bool> = const { Cell::new(true) };
+    static LAST_TOPMOST: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
+}
+static HIT_REGIONS: Mutex<Vec<[f32; 4]>> = Mutex::new(Vec::new());
 static SINK: Mutex<Option<mpsc::Sender<OverlayEvent>>> = Mutex::new(None);
 
 /// Replaces the hit rectangles; an empty set makes the whole window
 /// click-through.
 pub fn set_hit_regions(regions: &[[f32; 4]]) {
-    HIT.lock().unwrap().regions = regions.to_vec();
+    regions.clone_into(&mut HIT_REGIONS.lock().unwrap());
 }
 
 pub fn set_event_sink(sender: mpsc::Sender<OverlayEvent>) {
@@ -162,15 +179,7 @@ pub fn create_overlay(
         .map_err(|err| format!("CreateWindowExW failed: {err}"))?;
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        sync_pointer_routing(hwnd);
 
         Ok(OverlayWindow {
             hwnd_raw: hwnd.0 as isize,
@@ -185,11 +194,164 @@ pub fn window_position(window: OverlayWindow) -> Option<(i32, i32)> {
     position_of(window.hwnd())
 }
 
+pub fn window_scale(window: OverlayWindow) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(window.hwnd()) };
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
 fn position_of(hwnd: HWND) -> Option<(i32, i32)> {
-    let mut rect = RECT::default();
-    // Safety: reads the rectangle of a live window handle.
-    unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
+    let rect = rect_of(hwnd)?;
     Some((rect.left, rect.top))
+}
+
+fn rect_of(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
+    Some(rect)
+}
+
+fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    ok.as_bool().then_some(info.rcWork)
+}
+
+fn clamp_origin(value: i32, by: i32, min: i32, max: i32) -> i32 {
+    value.clamp(min, (max - by).max(min))
+}
+
+pub fn resize_overlay(window: OverlayWindow, width: u32, height: u32) {
+    let hwnd = window.hwnd();
+    let Some(rect) = rect_of(hwnd) else {
+        return;
+    };
+    let (w, h) = (width as i32, height as i32);
+    let at = |area: RECT| {
+        let x = rect.left + (rect.right - rect.left - w) / 2;
+        let y = rect.bottom - h;
+        (
+            clamp_origin(x, w, area.left, area.right),
+            clamp_origin(y, h, area.top, area.bottom),
+        )
+    };
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+    let Some((x, y)) = work_area(monitor).map(at) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    sync_pointer_routing(hwnd);
+}
+
+fn settings_origin(pet: RECT, area: RECT, width: i32, height: i32, gap: i32) -> (i32, i32) {
+    let left = pet.left - gap - width;
+    let right = pet.right + gap;
+    let x = if right + width <= area.right
+        || (left < area.left && area.right - pet.right >= pet.left - area.left)
+    {
+        right
+    } else {
+        left
+    };
+    (
+        clamp_origin(x, width, area.left, area.right),
+        clamp_origin(pet.bottom - height, height, area.top, area.bottom),
+    )
+}
+
+pub fn focus_settings_window(child_pid: u32) -> bool {
+    struct Find {
+        pid: u32,
+        hwnd: HWND,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        let query = unsafe { &mut *(data.0 as *mut Find) };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != query.pid || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return true.into();
+        }
+        let mut text = [0u16; 80];
+        let count = unsafe { GetWindowTextW(hwnd, &mut text) } as usize;
+        if count == 0
+            || !text[..count]
+                .iter()
+                .copied()
+                .eq(super::SETTINGS_WINDOW_TITLE.encode_utf16())
+        {
+            return true.into();
+        }
+        query.hwnd = hwnd;
+        false.into()
+    }
+    let mut query = Find {
+        pid: child_pid,
+        hwnd: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM((&mut query as *mut Find) as isize));
+    }
+    if query.hwnd.is_invalid() {
+        return false;
+    }
+    let hwnd = query.hwnd;
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+pub fn settings_placement(window: OverlayWindow) -> Option<SettingsPlacement> {
+    let pet = rect_of(window.hwnd())?;
+    let monitor = unsafe { MonitorFromRect(&pet, MONITOR_DEFAULTTONEAREST) };
+    let area = work_area(monitor)?;
+    let regions = HIT_REGIONS.lock().unwrap();
+    let visible = if regions.is_empty() {
+        pet
+    } else {
+        let w = (pet.right - pet.left) as f32;
+        let h = (pet.bottom - pet.top) as f32;
+        let edges = regions
+            .iter()
+            .fold([1.0_f32, 1.0, 0.0, 0.0], |edges, &[x, y, rw, rh]| {
+                [
+                    edges[0].min(x),
+                    edges[1].min(y),
+                    edges[2].max(x + rw),
+                    edges[3].max(y + rh),
+                ]
+            });
+        RECT {
+            left: pet.left + (edges[0] * w) as i32,
+            top: pet.top + (edges[1] * h) as i32,
+            right: pet.left + (edges[2] * w) as i32,
+            bottom: pet.top + (edges[3] * h) as i32,
+        }
+    };
+    drop(regions);
+    let scale = window_scale(window);
+    let device = |logical: u32| (logical as f32 * scale).round() as i32;
+    let (x, y) = settings_origin(
+        visible,
+        area,
+        device(SETTINGS_SIZE.0),
+        device(SETTINGS_SIZE.1),
+        device(8),
+    );
+    Some(SettingsPlacement {
+        display: monitor.0 as u64,
+        x: x as f32 / scale,
+        y: y as f32 / scale,
+    })
 }
 
 pub fn is_visible(window: OverlayWindow) -> bool {
@@ -220,17 +382,9 @@ pub fn tray_add(
     click_through: bool,
     handler: Box<dyn Fn(TrayCommand) + Send + Sync>,
 ) {
-    if let Some(old) = TRAY.lock().unwrap().take() {
-        drop(old);
-        tray_remove(window);
+    if let Some(old) = TRAY.with(|tray| tray.borrow_mut().take()) {
+        remove_icon(old);
     }
-    let tip = labels.tip.clone();
-    *TRAY.lock().unwrap() = Some(TrayState {
-        labels,
-        visible,
-        click_through,
-        handler,
-    });
     // Safety: the icon is built from the embedded pixels and owned by the
     // tray until `tray_remove`.
     unsafe {
@@ -244,10 +398,21 @@ pub fn tray_add(
             hIcon: icon,
             ..Default::default()
         };
-        fill_tip(&mut data, &tip);
+        fill_tip(&mut data, &labels.tip);
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            TRAY.with(|tray| {
+                tray.replace(Some(TrayState {
+                    hwnd: window.hwnd(),
+                    icon,
+                    labels,
+                    visible,
+                    click_through,
+                    handler: handler.into(),
+                }))
+            });
             println!("[7paws] tray icon added");
         } else {
+            let _ = DestroyIcon(icon);
             eprintln!("[7paws] Shell_NotifyIconW(NIM_ADD) failed");
         }
     }
@@ -255,32 +420,67 @@ pub fn tray_add(
 
 /// Updates the menu's checkbox states without rebuilding the icon.
 pub fn tray_set_state(visible: bool, click_through: bool) {
-    if let Some(state) = TRAY.lock().unwrap().as_mut() {
-        state.visible = visible;
-        state.click_through = click_through;
+    TRAY.with(|tray| {
+        if let Some(state) = tray.borrow_mut().as_mut() {
+            state.visible = visible;
+            state.click_through = click_through;
+        }
+    });
+}
+
+pub fn tray_set_labels(window: OverlayWindow, labels: TrayLabels) {
+    let tip = TRAY.with(|tray| {
+        let mut tray = tray.borrow_mut();
+        let state = tray.as_mut().filter(|s| s.hwnd == window.hwnd())?;
+        let tip = (state.labels.tip != labels.tip).then(|| labels.tip.clone());
+        state.labels = labels;
+        tip
+    });
+    if let Some(tip) = tip {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: window.hwnd(),
+            uID: TRAY_ID,
+            uFlags: NIF_TIP,
+            ..Default::default()
+        };
+        fill_tip(&mut data, &tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
     }
 }
 
-/// Removes the icon; safe to call when none was added.
 pub fn tray_remove(window: OverlayWindow) {
-    unsafe { tray_remove_hwnd(window.hwnd()) };
+    tray_remove_hwnd(window.hwnd());
 }
 
-unsafe fn tray_remove_hwnd(hwnd: HWND) {
-    let had = TRAY.lock().unwrap().take().is_some();
-    if had {
-        // Safety: matches the NIM_ADD in `tray_add`.
-        unsafe {
-            let data = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: TRAY_ID,
-                ..Default::default()
-            };
-            if Shell_NotifyIconW(NIM_DELETE, &data).as_bool() {
-                println!("[7paws] tray icon removed");
-            }
+fn tray_remove_hwnd(hwnd: HWND) {
+    let old = TRAY.with(|tray| {
+        let mut tray = tray.borrow_mut();
+        if tray.as_ref().is_some_and(|state| state.hwnd == hwnd) {
+            tray.take()
+        } else {
+            None
         }
+    });
+    if let Some(old) = old {
+        remove_icon(old);
+    }
+}
+
+fn remove_icon(old: TrayState) {
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: old.hwnd,
+        uID: TRAY_ID,
+        ..Default::default()
+    };
+    unsafe {
+        if Shell_NotifyIconW(NIM_DELETE, &data).as_bool() {
+            println!("[7paws] tray icon removed");
+        }
+        let _ = DestroyIcon(old.icon);
     }
 }
 
@@ -324,22 +524,17 @@ unsafe fn on_tray_message(hwnd: HWND, lparam: LPARAM) {
     }
     // Safety: builds and destroys a menu around the blocking track call.
     unsafe {
-        let (labels, visible, click_through) = {
-            let guard = TRAY.lock().unwrap();
-            let Some(state) = guard.as_ref() else {
-                return;
-            };
-            (
-                TrayLabels {
-                    tip: state.labels.tip.clone(),
-                    toggle_visible: state.labels.toggle_visible.clone(),
-                    toggle_click_through: state.labels.toggle_click_through.clone(),
-                    open_settings: state.labels.open_settings.clone(),
-                    quit: state.labels.quit.clone(),
-                },
-                state.visible,
-                state.click_through,
-            )
+        let Some((labels, visible, click_through, handler)) = TRAY.with(|tray| {
+            let tray = tray.borrow();
+            let s = tray.as_ref().filter(|s| s.hwnd == hwnd)?;
+            Some((
+                s.labels.clone(),
+                s.visible,
+                s.click_through,
+                Rc::clone(&s.handler),
+            ))
+        }) else {
+            return;
         };
 
         let menu = match CreatePopupMenu() {
@@ -393,7 +588,7 @@ unsafe fn on_tray_message(hwnd: HWND, lparam: LPARAM) {
         let _ = SetForegroundWindow(hwnd);
         let command = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
             cursor.x,
             cursor.y,
             None,
@@ -411,51 +606,111 @@ unsafe fn on_tray_message(hwnd: HWND, lparam: LPARAM) {
             _ => None,
         };
         if let Some(command) = chosen {
-            let guard = TRAY.lock().unwrap();
-            if let Some(state) = guard.as_ref() {
-                (state.handler)(command);
-            }
+            handler(command);
         }
     }
 }
 
-/// Restores topmost after focus changes: a foreground switch re-asserts at
-/// once, and a 900 ms fallback covers anything else. The reference line does
-/// the same and it keeps an idle pet at a few wakeups per second instead of
-/// seven Z-order pokes per second.
-pub fn start_topmost_guard(window: OverlayWindow) {
-    std::thread::spawn(move || {
-        let mut last_foreground: isize = 0;
-        let mut last_assert = std::time::Instant::now();
-        loop {
-            std::thread::sleep(Duration::from_millis(150));
-            // Safety: handle validity is checked first.
-            unsafe {
-                if !IsWindow(Some(window.hwnd())).as_bool() {
-                    return;
-                }
-                if !IsWindowVisible(window.hwnd()).as_bool() {
-                    continue;
-                }
-                let foreground = GetForegroundWindow().0 as isize;
-                let switched = foreground != last_foreground;
-                last_foreground = foreground;
-                if !switched && last_assert.elapsed() < Duration::from_millis(900) {
-                    continue;
-                }
-                let _ = SetWindowPos(
-                    window.hwnd(),
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                last_assert = std::time::Instant::now();
-            }
+pub fn set_always_on_top(window: OverlayWindow, enabled: bool) {
+    ALWAYS_ON_TOP.set(enabled);
+    let hwnd = window.hwnd();
+    unsafe {
+        let band = if enabled {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(band),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        if enabled {
+            SetTimer(Some(hwnd), TOPMOST_TIMER, 150, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TOPMOST_TIMER);
         }
-    });
+    }
+}
+
+fn guard_topmost(hwnd: HWND) {
+    if !ALWAYS_ON_TOP.get() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    if LAST_TOPMOST.get().is_some_and(|(previous, at)| {
+        previous == foreground && at.elapsed() < Duration::from_millis(900)
+    }) {
+        return;
+    }
+    LAST_TOPMOST.set(Some((foreground, Instant::now())));
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn set_click_through_locked(window: OverlayWindow, locked: bool) {
+    CLICK_LOCKED.set(locked);
+    sync_pointer_routing(window.hwnd());
+}
+
+fn pointer_unlocked() -> bool {
+    !CLICK_LOCKED.get() || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 }
+}
+
+fn sync_pointer_routing(hwnd: HWND) {
+    let point = normalized_cursor(hwnd);
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let accepts_mouse = DRAG.get().is_some() || (visible && pointer_unlocked() && hit(point));
+    let interval = if !visible {
+        120
+    } else if point.is_some_and(|(x, y)| (-0.15..=1.15).contains(&x) && (-0.15..=1.15).contains(&y))
+    {
+        25
+    } else {
+        50
+    };
+    if POINTER_INTERVAL.replace(interval) != interval {
+        unsafe {
+            SetTimer(Some(hwnd), POINTER_TIMER, interval, None);
+        }
+    }
+    unsafe {
+        let previous = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let pass = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as i32;
+        let next = if accepts_mouse {
+            previous & !pass
+        } else {
+            previous | pass
+        };
+        if next != previous {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+            if !accepts_mouse {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
 }
 
 fn ensure_window_class(instance: HINSTANCE) -> Result<(), String> {
@@ -492,14 +747,66 @@ fn normalized_cursor(hwnd: HWND) -> Option<(f32, f32)> {
         if !ScreenToClient(hwnd, &mut cursor).as_bool() {
             return None;
         }
-        let mut rect = RECT::default();
+        normalized_client(hwnd, cursor)
+    }
+}
+
+fn normalized_client(hwnd: HWND, point: POINT) -> Option<(f32, f32)> {
+    let mut rect = RECT::default();
+    unsafe {
         GetClientRect(hwnd, &mut rect).ok()?;
-        let width = (rect.right - rect.left) as f32;
-        let height = (rect.bottom - rect.top) as f32;
-        if width <= 0.0 || height <= 0.0 {
-            return None;
-        }
-        Some((cursor.x as f32 / width, cursor.y as f32 / height))
+    }
+    let w = (rect.right - rect.left) as f32;
+    let h = (rect.bottom - rect.top) as f32;
+    (w > 0.0 && h > 0.0).then_some((point.x as f32 / w, point.y as f32 / h))
+}
+
+fn unpack_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lparam.0 as i16),
+        y: i32::from((lparam.0 >> 16) as i16),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_stay_beside_the_pet_inside_a_negative_origin_monitor() {
+        let area = RECT {
+            left: -1000,
+            top: 0,
+            right: 0,
+            bottom: 800,
+        };
+        let pet = RECT {
+            left: -290,
+            top: 500,
+            right: -40,
+            bottom: 730,
+        };
+        assert_eq!(settings_origin(pet, area, 244, 516, 8), (-542, 214));
+        let near_left = RECT {
+            left: -980,
+            right: -730,
+            ..pet
+        };
+        assert_eq!(settings_origin(near_left, area, 244, 516, 8), (-722, 214));
+        let top = RECT {
+            top: 60,
+            bottom: 300,
+            ..pet
+        };
+        assert_eq!(settings_origin(top, area, 244, 516, 8), (-542, 0));
+    }
+
+    #[test]
+    fn hit_testing_keeps_the_sign_of_monitor_coordinates() {
+        let point = unpack_point(LPARAM(
+            ((-35_i32 as u16 as isize) << 16) | (-820_i32 as u16 as isize),
+        ));
+        assert_eq!((point.x, point.y), (-820, -35));
     }
 }
 
@@ -511,9 +818,9 @@ fn hit(cursor: Option<(f32, f32)>) -> bool {
     let Some((x, y)) = cursor else {
         return false;
     };
-    let state = HIT.lock().unwrap();
-    state
-        .regions
+    HIT_REGIONS
+        .lock()
+        .unwrap()
         .iter()
         .any(|rect| region_contains(*rect, x, y))
 }
@@ -522,9 +829,9 @@ fn head_hit(cursor: Option<(f32, f32)>) -> bool {
     let Some((x, y)) = cursor else {
         return false;
     };
-    let state = HIT.lock().unwrap();
-    state
-        .regions
+    HIT_REGIONS
+        .lock()
+        .unwrap()
         .first()
         .is_some_and(|rect| region_contains(*rect, x, y))
 }
@@ -539,17 +846,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_NCHITTEST => {
             // Transparent pixels belong to the desktop; only the projected
             // part rectangles accept the mouse.
-            if hit(normalized_cursor(hwnd)) {
+            let mut point = unpack_point(lparam);
+            let local = unsafe { ScreenToClient(hwnd, &mut point).as_bool() };
+            if DRAG.get().is_some()
+                || (pointer_unlocked() && local && hit(normalized_client(hwnd, point)))
+            {
                 LRESULT(HTCLIENT)
             } else {
                 LRESULT(HTTRANSPARENT)
             }
         }
+        WM_TIMER if wparam.0 == POINTER_TIMER => {
+            sync_pointer_routing(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TOPMOST_TIMER => {
+            guard_topmost(hwnd);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if pointer_unlocked() && hit(normalized_client(hwnd, unpack_point(lparam))) {
+                emit(OverlayEvent::OpenSettings);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let cursor = normalized_cursor(hwnd);
-            let Some((_cx, _cy)) = cursor else {
+            if !pointer_unlocked() || !hit(cursor) {
                 return LRESULT(0);
-            };
+            }
             let mut origin = POINT::default();
             // Safety: standard capture and geometry queries for a live window.
             unsafe {
@@ -560,24 +885,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Safety: reads the window rectangle of a live handle.
             let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
             let petting = head_hit(cursor);
-            HIT.lock().unwrap().drag = Some(Drag {
+            DRAG.set(Some(Drag {
                 cursor: (origin.x, origin.y),
                 origin: (rect.left, rect.top),
                 petting,
-            });
+            }));
             if petting {
                 emit(OverlayEvent::Pet { pressed: true });
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let drag = HIT
-                .lock()
-                .unwrap()
-                .drag
-                .as_ref()
-                .map(|d| (d.cursor, d.origin, d.petting));
-            if let Some(((start_x, start_y), (ox, oy), false)) = drag {
+            if let Some(Drag {
+                cursor: (start_x, start_y),
+                origin: (ox, oy),
+                petting: false,
+            }) = DRAG.get()
+            {
                 let mut cursor = POINT::default();
                 // Safety: reads the cursor of this thread's input queue.
                 if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
@@ -598,7 +922,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let drag = HIT.lock().unwrap().drag.take();
+            let drag = DRAG.take();
             // Safety: releases the capture taken on press.
             unsafe {
                 let _ = ReleaseCapture();
@@ -610,10 +934,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     emit(OverlayEvent::DragEnd { x, y });
                 }
             }
+            sync_pointer_routing(hwnd);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            let drag = HIT.lock().unwrap().drag.take();
+            let drag = DRAG.take();
             if let Some(drag) = drag
                 && drag.petting
             {
@@ -637,17 +962,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-pub fn run_message_loop() {
-    // Safety: the loop owns the thread's message queue for the lifetime of the spike.
-    unsafe {
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
     }
 }
 
