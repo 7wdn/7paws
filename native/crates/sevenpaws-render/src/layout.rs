@@ -58,10 +58,10 @@ impl LayoutId {
                         u += width;
                     }
                 }
-                place(&specs, 5.0)
+                place(&specs, self)
             }),
-            Self::K98 => KEYS_98.get_or_init(|| place(KEYS_98_SPEC, 6.25)),
-            Self::K104 => KEYS_104.get_or_init(|| place(KEYS_104_SPEC, 6.25)),
+            Self::K98 => KEYS_98.get_or_init(|| place(KEYS_98_SPEC, self)),
+            Self::K104 => KEYS_104.get_or_init(|| place(KEYS_104_SPEC, self)),
         }
     }
 
@@ -160,11 +160,13 @@ impl RowSpec {
     }
 }
 
-fn place(specs: &[RowSpec], total_rows: f64) -> Vec<KeyDef> {
+fn place(specs: &[RowSpec], layout: LayoutId) -> Vec<KeyDef> {
+    let (_, total_rows) = layout.size();
     specs
         .iter()
         .map(|spec| KeyDef {
             code: spec.code,
+            label: key_label(layout, spec.code),
             wx: DESK_DX + (7.5 - (spec.u_start + spec.u_width / 2.0)) * KB_UNIT,
             wz: KB_Z0 + (total_rows - (spec.row_y + spec.row_span / 2.0)) * KB_UNIT,
             width: spec.u_width,
@@ -172,6 +174,91 @@ fn place(specs: &[RowSpec], total_rows: f64) -> Vec<KeyDef> {
             base: key_colour(spec.code, spec.u_width, spec.accent),
         })
         .collect()
+}
+
+fn key_label(layout: LayoutId, code: &'static str) -> &'static str {
+    let compact = layout == LayoutId::K65;
+    match code {
+        "Escape" => "Esc",
+        "Backquote" => "`",
+        "Minus" | "NumpadSubtract" => "-",
+        "Equal" => "=",
+        "Backspace" => "⌫",
+        "Tab" => "⇥",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        "Backslash" => "\\",
+        "CapsLock" => "⇪",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Enter" => "⏎",
+        "ShiftLeft" | "ShiftRight" => "⇧",
+        "Comma" => ",",
+        "Period" | "NumpadDecimal" => ".",
+        "Slash" | "NumpadDivide" => "/",
+        "ControlLeft" | "ControlRight" => {
+            if compact {
+                "⌃"
+            } else {
+                "Ctrl"
+            }
+        }
+        "MetaLeft" | "MetaRight" => {
+            if compact {
+                "⌘"
+            } else {
+                "Win"
+            }
+        }
+        "AltLeft" | "AltRight" => {
+            if compact {
+                "⌥"
+            } else {
+                "Alt"
+            }
+        }
+        "Space" => {
+            if compact {
+                "space"
+            } else {
+                "␣"
+            }
+        }
+        "PrintScreen" => "Prt",
+        "ScrollLock" => "Scr",
+        "Pause" => "Pau",
+        "Insert" => "Ins",
+        "Delete" => "Del",
+        "Home" => "Hm",
+        "PageUp" => {
+            if layout == LayoutId::K98 {
+                "PgUp"
+            } else {
+                "PU"
+            }
+        }
+        "PageDown" => {
+            if layout == LayoutId::K98 {
+                "PgDn"
+            } else {
+                "PD"
+            }
+        }
+        "ContextMenu" => "▤",
+        "ArrowUp" => "↑",
+        "ArrowDown" => "↓",
+        "ArrowLeft" => "←",
+        "ArrowRight" => "→",
+        "NumLock" => "Num",
+        "NumpadMultiply" => "*",
+        "NumpadAdd" => "+",
+        "NumpadEnter" => "↵",
+        _ => code
+            .strip_prefix("Key")
+            .or_else(|| code.strip_prefix("Digit"))
+            .or_else(|| code.strip_prefix("Numpad"))
+            .unwrap_or(code),
+    }
 }
 
 fn key_colour(code: &str, width: f64, accent: Option<Accent>) -> [f32; 3] {
@@ -527,6 +614,31 @@ const KEYS_98_SPEC: &[RowSpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_labels_follow_the_layout() {
+        fn label(layout: LayoutId, code: &str) -> &'static str {
+            layout.keys()[layout.key_index(code).unwrap()].label
+        }
+        for layout in [LayoutId::K65, LayoutId::K98, LayoutId::K104] {
+            assert_eq!(label(layout, "KeyA"), "A");
+            assert_eq!(label(layout, "Digit8"), "8");
+            assert_eq!(label(layout, "Backslash"), "\\");
+            assert_eq!(label(layout, "Backspace"), "⌫");
+            assert!(
+                layout
+                    .keys()
+                    .iter()
+                    .all(|key| !key.label.is_empty() && key.label.chars().count() <= 5)
+            );
+        }
+        assert_eq!(label(LayoutId::K65, "Space"), "space");
+        assert_eq!(label(LayoutId::K65, "ControlLeft"), "⌃");
+        assert_eq!(label(LayoutId::K98, "Space"), "␣");
+        assert_eq!(label(LayoutId::K98, "PageUp"), "PgUp");
+        assert_eq!(label(LayoutId::K104, "PageUp"), "PU");
+        assert_eq!(label(LayoutId::K104, "NumpadEnter"), "↵");
+    }
 
     #[test]
     fn left_mouse_moves_the_keyboard_without_mirroring_keys() {

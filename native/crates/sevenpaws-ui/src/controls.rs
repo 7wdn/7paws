@@ -132,16 +132,18 @@ pub enum Toggle {
     Idle,
     Tray,
     LeftMouse,
+    KeyLabels,
 }
 
 impl Toggle {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::OnTop,
         Self::ClickThrough,
         Self::Tray,
         Self::LeftMouse,
         Self::Privacy,
         Self::Idle,
+        Self::KeyLabels,
     ];
 
     pub fn set(self, s: &mut AppSettings, value: bool) {
@@ -152,6 +154,7 @@ impl Toggle {
             Self::Idle => s.idle_actions = value,
             Self::Tray => s.show_tray_icon = value,
             Self::LeftMouse => s.left_mouse = value,
+            Self::KeyLabels => s.show_key_labels = value,
         }
     }
 
@@ -163,6 +166,7 @@ impl Toggle {
             Self::Idle => ["Idle actions", "闲置自由动作", "閒置自由動作"],
             Self::Tray => ["Show tray icon", "显示托盘图标", "顯示托盤圖示"],
             Self::LeftMouse => ["Mouse on left side", "鼠标在左手边", "滑鼠在左手邊"],
+            Self::KeyLabels => ["Show key letters", "显示按键字母", "顯示按鍵字母"],
         })
     }
 
@@ -174,6 +178,7 @@ impl Toggle {
             Self::Idle => s.idle_actions,
             Self::Tray => s.show_tray_icon,
             Self::LeftMouse => s.left_mouse,
+            Self::KeyLabels => s.show_key_labels,
         }
     }
 }

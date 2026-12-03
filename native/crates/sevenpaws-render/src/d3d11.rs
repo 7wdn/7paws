@@ -19,6 +19,7 @@ use super::Anim;
 use crate::coat::Coat;
 use crate::ears;
 use crate::face;
+use crate::key_chip_draw::KeyChipDraw;
 use crate::keys;
 use crate::limbs;
 use crate::mouse;
@@ -142,6 +143,7 @@ pub struct SceneRenderer {
     context: ID3D11DeviceContext,
     geometry: Geometry,
     coat_id: &'static str,
+    chip_draw: Option<Result<KeyChipDraw, String>>,
     uniform_buffer: windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
     target: RenderTarget,
     samples: u32,
@@ -629,6 +631,7 @@ impl SceneRenderer {
                 context,
                 geometry,
                 coat_id: coat.id,
+                chip_draw: None,
                 uniform_buffer,
                 target,
                 samples,
@@ -812,23 +815,6 @@ impl SceneRenderer {
                 }
             }
 
-            // Restore the static buffers for the next frame's first draw.
-            let buffers = [Some(self.geometry.vertices.clone())];
-            let strides = [std::mem::size_of::<Vertex>() as u32];
-            let offsets = [0u32];
-            self.context.IASetVertexBuffers(
-                0,
-                1,
-                Some(buffers.as_ptr()),
-                Some(strides.as_ptr()),
-                Some(offsets.as_ptr()),
-            );
-            self.context.IASetIndexBuffer(
-                &self.geometry.indices,
-                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
-                0,
-            );
-
             if let Some(source) = &self.multisampled {
                 let Ok(target) = self.target.color(&self.device) else {
                     return Vec::new();
@@ -842,6 +828,24 @@ impl SceneRenderer {
                     0,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                 );
+            }
+
+            if !frame.chips.is_empty() {
+                let draw = self.chip_draw.get_or_insert_with(|| {
+                    KeyChipDraw::new(&self.device).inspect_err(|err| eprintln!("[7paws] {err}"))
+                });
+                if let Ok(draw) = draw
+                    && let Ok(target) = self.target.color(&self.device)
+                {
+                    self.context.RSSetState(&self.raster_any);
+                    draw.draw(
+                        &self.context,
+                        &target.view,
+                        frame,
+                        (self.width, self.height),
+                        self.opacity,
+                    );
+                }
             }
 
             let target = match &self.target {
@@ -1198,7 +1202,77 @@ fn create_swap_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_render::Frame;
+    use crate::scene_render::{Frame, KeyChip};
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn key_chips_render_above_the_key_move_and_clear() {
+        let (width, height) = (396, 288);
+        let mut renderer = SceneRenderer::new(width, height).unwrap();
+        let (x, z) = crate::key_index("KeyA")
+            .and_then(crate::key_position)
+            .unwrap();
+        let chip = KeyChip {
+            label: "A",
+            anchor: [x as f32, z as f32],
+            rise: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+        };
+        let mut frame = Frame {
+            anim: Anim::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            chips: &[],
+            chip_dpi: 1.0,
+            rebuild: true,
+        };
+        let baseline = renderer.render(&frame);
+        frame.rebuild = false;
+        let clip = scene::view_proj(width, height)
+            * glam::Vec4::new(chip.anchor[0], 0.75, chip.anchor[1], 1.0);
+        let x = ((clip.x / clip.w + 1.0) * 0.5 * width as f32) as usize;
+        let y = ((1.0 - clip.y / clip.w) * 0.5 * height as f32) as usize;
+        let pixel = |data: &[u8], x, y| data.as_chunks::<4>().0[y * width as usize + x];
+
+        frame.chips = std::slice::from_ref(&chip);
+        let with_chip = renderer.render(&frame);
+        assert!(with_chip.as_chunks::<4>().0.contains(&[246, 253, 255, 255]));
+        assert!(
+            with_chip
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(baseline.as_chunks::<4>().0)
+                .any(|(with, before)| with[3] > before[3])
+        );
+        assert_ne!(pixel(&with_chip, x + 9, y), pixel(&baseline, x + 9, y));
+        let risen = KeyChip {
+            rise: 20.0,
+            opacity: 0.5,
+            ..chip
+        };
+        frame.chips = std::slice::from_ref(&risen);
+        let moved = renderer.render(&frame);
+        assert_ne!(
+            pixel(&moved, x + 9, y - 20),
+            pixel(&baseline, x + 9, y - 20)
+        );
+        assert_eq!(pixel(&moved, x + 9, y + 4), pixel(&baseline, x + 9, y + 4));
+        assert!(
+            moved
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[..3].iter().all(|c| *c <= pixel[3]))
+        );
+        frame.chips = &[];
+        assert_eq!(renderer.render(&frame), baseline);
+    }
 
     #[test]
     #[ignore = "requires a Windows hardware adapter"]
@@ -1213,6 +1287,8 @@ mod tests {
             tail: Default::default(),
             mouse: Default::default(),
             ears: Default::default(),
+            chips: &[],
+            chip_dpi: 1.0,
             rebuild: true,
         };
         let mut prior = Vec::new();
@@ -1252,6 +1328,8 @@ mod tests {
             tail: Default::default(),
             mouse: Default::default(),
             ears: Default::default(),
+            chips: &[],
+            chip_dpi: 1.0,
             rebuild: true,
         };
 

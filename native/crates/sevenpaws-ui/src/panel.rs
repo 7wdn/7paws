@@ -535,7 +535,7 @@ impl SettingsPanel {
         button(("toggle", field as usize), label, t)
             .role(Role::Switch)
             .aria_toggled(on.into())
-            .h(px(29.))
+            .h(px(27.))
             .px(px(2.))
             .rounded(px(6.))
             .justify_between()
@@ -553,7 +553,15 @@ impl SettingsPanel {
                     .when(on, |el| el.justify_end())
                     .child(div().size(px(12.)).rounded_full().bg(rgb(0xffffff))),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.write(|s| field.set(s, !on), cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.write(
+                    |s| {
+                        let enabled = field.value(s);
+                        field.set(s, !enabled);
+                    },
+                    cx,
+                );
+            }))
     }
 }
 

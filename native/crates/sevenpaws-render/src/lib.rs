@@ -9,6 +9,10 @@ pub mod coat;
 pub mod ears;
 pub mod face;
 mod geometry;
+#[cfg(windows)]
+mod key_chip_atlas;
+#[cfg(windows)]
+mod key_chip_draw;
 pub mod keys;
 pub mod layout;
 pub mod limbs;

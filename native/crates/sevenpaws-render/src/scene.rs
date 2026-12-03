@@ -184,6 +184,7 @@ fn build_keyboard(scene: &mut Scene) {
 #[derive(Clone, Debug)]
 pub struct KeyDef {
     pub code: &'static str,
+    pub label: &'static str,
     pub wx: f64,
     pub wz: f64,
     pub width: f64,

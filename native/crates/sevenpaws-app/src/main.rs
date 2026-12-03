@@ -1,6 +1,8 @@
 //! 7paws native entry point (Phase 0 scaffold).
 
 #[cfg(windows)]
+mod key_chips;
+#[cfg(windows)]
 mod mouse_motion;
 #[cfg(windows)]
 mod settings;
@@ -75,6 +77,8 @@ fn render_loop(
     pose.set_sleep_minutes(settings.sleep_minutes);
     pose.set_idle_actions(settings.idle_actions);
     pose.privacy = settings.privacy_mode;
+    pose.chips
+        .enable(settings.show_key_labels && !settings.privacy_mode);
     if let Err(err) = renderer.set_opacity(settings.opacity) {
         eprintln!("[7paws] cannot set initial opacity: {err}");
     }
@@ -124,6 +128,8 @@ fn render_loop(
                 pose.privacy = next.privacy_mode;
                 last_presented = None;
             }
+            pose.chips
+                .enable(next.show_key_labels && !next.privacy_mode);
             if settings.sleep_minutes != next.sleep_minutes {
                 pose.set_sleep_minutes(next.sleep_minutes);
             }
@@ -135,9 +141,9 @@ fn render_loop(
             // ~6 keys/s alternating hands: the reference's steady typing load.
             sim_tick += 1;
             if sim_tick.is_multiple_of(6) {
-                pose.simulate_key((sim_tick / 6).is_multiple_of(2), true);
+                pose.simulate_key((sim_tick / 6).is_multiple_of(2), true, frame_start);
             } else if sim_tick % 6 == 3 {
-                pose.simulate_key((sim_tick / 6).is_multiple_of(2), false);
+                pose.simulate_key((sim_tick / 6).is_multiple_of(2), false, frame_start);
             }
         }
         let got_input = pose.advance(window, &input, &mut anim, frame_start);
@@ -145,6 +151,7 @@ fn render_loop(
         let paws = pose.paws();
         let mouse = pose.mouse.pose(frame_start, pose.asleep);
         let busy = pose.busy(frame_start);
+        let chips_changed = pose.chips.update(frame_start);
 
         // Uniform-only frames (breathing, head turn) reuse the dynamic mesh;
         // face/keys/paws changes rebuild it. Nothing at all is drawn when the
@@ -189,7 +196,8 @@ fn render_loop(
             || uniforms_moved
             || paws_changed
             || tail_changed
-            || mouse_moved;
+            || mouse_moved
+            || chips_changed;
         if meshes_moved {
             let rebuild = face_changed
                 || paws_changed
@@ -206,6 +214,12 @@ fn render_loop(
                 tail: pose.tail(),
                 mouse,
                 ears: pose.ears(),
+                chips: &pose.chips.frame,
+                chip_dpi: if pose.chips.frame.is_empty() {
+                    1.0
+                } else {
+                    sevenpaws_platform::window_scale(window)
+                },
                 rebuild,
             };
             let _ = renderer.render(&frame);
@@ -372,8 +386,7 @@ struct Paw {
     rest: [f64; 3],
     tap_at: Option<std::time::Instant>,
     held: bool,
-    held_at: Option<std::time::Instant>,
-    landed: bool,
+    pending_key: Option<usize>,
 }
 
 #[cfg(windows)]
@@ -387,27 +400,28 @@ impl Paw {
             rest,
             tap_at: None,
             held: false,
-            held_at: None,
-            landed: true,
+            pending_key: None,
         }
     }
 
-    fn strike(&mut self, to: [f64; 3], now: std::time::Instant) {
+    fn strike(
+        &mut self,
+        to: [f64; 3],
+        now: std::time::Instant,
+        key: Option<usize>,
+    ) -> Option<usize> {
         self.from = self.pos;
         self.to = to;
         self.tap_at = Some(now);
-        self.landed = false;
+        std::mem::replace(&mut self.pending_key, key)
     }
 
-    fn update(&mut self, now: std::time::Instant, dt: f32, goal: Option<([f64; 3], f64)>) {
-        // The system can miss a key-up (another window grabbing focus, a
-        // virtual keyboard): never hold a paw down for more than 1.4 s.
-        if let Some(at) = self.held_at
-            && now.duration_since(at).as_millis() > 1400
-        {
-            self.held = false;
-            self.held_at = None;
-        }
+    fn update(
+        &mut self,
+        now: std::time::Instant,
+        dt: f32,
+        goal: Option<([f64; 3], f64)>,
+    ) -> Option<usize> {
         const RISE: f64 = 30.0;
         const FALL: f64 = 46.0;
         const STRIKE: f64 = RISE + FALL;
@@ -432,7 +446,6 @@ impl Paw {
                 mix(self.from[1].max(self.to[1] + 0.7), self.to[1] - 0.03, u * u)
             };
         } else {
-            self.landed = true;
             let ease = |speed: f64| 1.0 - (-(dt as f64) * speed).exp();
             if self.held {
                 let target = [self.to[0], self.to[1] - 0.04, self.to[2]];
@@ -448,6 +461,11 @@ impl Paw {
                     self.pos[axis] += (self.rest[axis] - self.pos[axis]) * ease(9.0);
                 }
             }
+        }
+        if since >= STRIKE {
+            self.pending_key.take()
+        } else {
+            None
         }
     }
 }
@@ -467,7 +485,8 @@ fn paw_moved(a: [f64; 3], b: [f64; 3]) -> bool {
 #[cfg(windows)]
 struct Pose {
     privacy: bool,
-    held: std::collections::HashMap<&'static str, bool>,
+    held: std::collections::HashMap<&'static str, (bool, std::time::Instant)>,
+    chips: key_chips::KeyChips,
     left: Paw,
     right: Paw,
     /// Body shear: sideways (arms reaching) and forward (typing).
@@ -524,6 +543,7 @@ impl Pose {
             privacy: false,
             petting,
             held: std::collections::HashMap::new(),
+            chips: key_chips::KeyChips::default(),
             left: Paw::new(sevenpaws_render::scene_render::PawPose::default().left),
             right: Paw::new(sevenpaws_render::scene_render::PawPose::default().right),
             shear: 0.0,
@@ -637,12 +657,82 @@ impl Pose {
 
     fn reset_keys(&mut self) {
         self.held.clear();
+        self.chips.clear();
         self.key_down = vec![false; sevenpaws_render::key_count()];
         self.key_glow = vec![0.0; self.key_down.len()];
         for paw in [&mut self.left, &mut self.right] {
             paw.held = false;
-            paw.held_at = None;
+            paw.pending_key = None;
         }
+    }
+
+    fn land_key(&mut self, index: usize, now: std::time::Instant) {
+        let code = sevenpaws_render::layout::active().keys()[index].code;
+        let held = self.held.contains_key(code);
+        self.key_down[index] = held;
+        self.key_glow[index] = 1.0;
+        self.chips.land(index, held, now);
+    }
+
+    fn release_key(&mut self, code: &str, now: std::time::Instant) -> bool {
+        let Some((screen_left, _)) = self.held.remove(code) else {
+            return false;
+        };
+        if let Some(index) = sevenpaws_render::key_index(code) {
+            self.key_down[index] = false;
+            self.chips.release(index, now);
+        }
+        if !self.held.values().any(|&(left, _)| left == screen_left) {
+            let paw = if screen_left {
+                &mut self.left
+            } else {
+                &mut self.right
+            };
+            paw.held = false;
+        }
+        true
+    }
+
+    fn key_input(&mut self, code: &'static str, down: bool, at: std::time::Instant) -> bool {
+        use sevenpaws_render::layout;
+        if self.privacy {
+            return false;
+        }
+        if !down {
+            return self.release_key(code, at);
+        }
+        if self.held.contains_key(code) {
+            return false;
+        }
+
+        let active_layout = layout::active();
+        let index = active_layout.key_index(code);
+        let screen_left = if code == "Space" && self.mouse.reaching(at) {
+            layout::left_mouse()
+        } else {
+            !sevenpaws_input::keymap::is_left_hand(code)
+        };
+        let sign = if screen_left { -1.0 } else { 1.0 };
+        let (x, z) = index
+            .and_then(sevenpaws_render::key_position)
+            .unwrap_or((sign * 0.8, 1.47));
+        let center = active_layout.base_center_x() * layout::desk_direction();
+        let half_width = active_layout.size().0 * layout::KB_UNIT / 2.0;
+        self.look_offset = ((x - center) / half_width).clamp(-1.0, 1.0);
+        let strike_x = if code == "Space" { x + sign * 0.3 } else { x };
+        let paw = if screen_left {
+            &mut self.left
+        } else {
+            &mut self.right
+        };
+        let previous = paw.strike([strike_x, 0.29, z], at, index);
+        paw.held = true;
+        if let Some(index) = previous {
+            self.land_key(index, at);
+        }
+        self.held.insert(code, (screen_left, at));
+        self.last_key = at;
+        true
     }
 
     fn set_idle_actions(&mut self, enabled: bool) {
@@ -654,13 +744,9 @@ impl Pose {
     }
 
     /// Synthetic key state for the metric run; never used in production paths.
-    fn simulate_key(&mut self, left_hand: bool, down: bool) {
+    fn simulate_key(&mut self, left_hand: bool, down: bool, now: std::time::Instant) {
         let code = if left_hand { "KeyQ" } else { "KeyP" };
-        if down {
-            self.held.insert(code, !left_hand);
-        } else {
-            self.held.remove(&code);
-        }
+        self.key_input(code, down, now);
     }
 
     fn busy(&self, now: std::time::Instant) -> bool {
@@ -712,54 +798,7 @@ impl Pose {
         for InputSample { event, at } in events {
             got_input = true;
             let wake = match event {
-                InputEvent::Key { code, down } => {
-                    if self.privacy {
-                        continue;
-                    }
-                    let index = sevenpaws_render::key_index(code);
-                    if down {
-                        let screen_left = if code == "Space" && self.mouse.reaching(at) {
-                            layout::left_mouse()
-                        } else {
-                            !sevenpaws_input::keymap::is_left_hand(code)
-                        };
-                        self.held.insert(code, screen_left);
-                        self.last_key = at;
-                        let paw = if screen_left {
-                            &mut self.left
-                        } else {
-                            &mut self.right
-                        };
-                        let sign = if screen_left { -1.0 } else { 1.0 };
-                        let (x, z) = index
-                            .and_then(sevenpaws_render::key_position)
-                            .unwrap_or((sign * 0.8, 1.47));
-                        let center = active_layout.base_center_x() * layout::desk_direction();
-                        let half_width = active_layout.size().0 * layout::KB_UNIT / 2.0;
-                        self.look_offset = ((x - center) / half_width).clamp(-1.0, 1.0);
-                        let strike_x = if code == "Space" { x + sign * 0.3 } else { x };
-                        paw.strike([strike_x, 0.29, z], at);
-                        paw.held = true;
-                        paw.held_at = Some(at);
-                    } else if let Some(screen_left) = self.held.remove(code)
-                        && !self.held.values().any(|&left| left == screen_left)
-                    {
-                        let paw = if screen_left {
-                            &mut self.left
-                        } else {
-                            &mut self.right
-                        };
-                        paw.held = false;
-                        paw.held_at = None;
-                    }
-                    if let Some(index) = index {
-                        self.key_down[index] = down;
-                        if down {
-                            self.key_glow[index] = 1.0;
-                        }
-                    }
-                    down
-                }
+                InputEvent::Key { code, down } => self.key_input(code, down, at) && down,
                 InputEvent::Tap { left } => {
                     // Left-hand tap works the screen-right paw, as in the
                     // reference's plainTap.
@@ -769,7 +808,7 @@ impl Pose {
                         &mut self.left
                     };
                     let x = if paw.side_left { -0.7 } else { 0.7 };
-                    paw.strike([x, 0.29, 1.35], at);
+                    paw.strike([x, 0.29, 1.35], at, None);
                     self.last_key = at;
                     self.look_offset = 0.0;
                     true
@@ -813,6 +852,11 @@ impl Pose {
         view: (u32, u32),
         now: std::time::Instant,
     ) {
+        while let Some(code) = self.held.iter().find_map(|(&code, &(_, at))| {
+            (now.duration_since(at) >= key_chips::HOLD_LIMIT).then_some(code)
+        }) {
+            self.release_key(code, now);
+        }
         let dt = now
             .duration_since(std::mem::replace(&mut self.last_frame, now))
             .as_secs_f32()
@@ -946,8 +990,13 @@ impl Pose {
                 ActGoal::None => hover_goal(&self.right, 1.8),
             }
         };
-        self.left.update(now, dt, left_goal);
-        self.right.update(now, dt, right_goal);
+        let landed = [
+            self.left.update(now, dt, left_goal),
+            self.right.update(now, dt, right_goal),
+        ];
+        for index in landed.into_iter().flatten() {
+            self.land_key(index, now);
+        }
 
         // Body: shear toward a far-reaching paw and toward the mouse, lean
         // forward over the keys while typing. Never from plain cursor motion.
@@ -1167,6 +1216,65 @@ mod motion_tests {
     use sevenpaws_render::{layout, scene_render::Anim};
 
     #[test]
+    fn key_chips_follow_contacts_releases_and_privacy() {
+        let mut pose = Pose::new(Default::default());
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        let view = (396, 288);
+        let a = layout::active().key_index("KeyA").unwrap();
+        let s = layout::active().key_index("KeyS").unwrap();
+        pose.chips.enable(true);
+
+        assert!(pose.key_input("KeyA", true, at(0)));
+        assert!(!pose.key_input("KeyA", true, at(10)));
+        assert!(!pose.chips.update(at(10)));
+        assert!(!pose.key_down[a]);
+        assert!(pose.key_input("KeyA", false, at(20)));
+        pose.step(&mut anim, view, at(75));
+        assert!(!pose.chips.update(at(75)));
+        pose.step(&mut anim, view, at(76));
+        assert!(pose.chips.update(at(156)));
+        assert_eq!(pose.chips.frame.len(), 1);
+        assert_eq!(pose.chips.frame[0].label, "A");
+        assert!(!pose.key_down[a]);
+
+        pose.key_input("KeyS", true, at(200));
+        pose.key_input("KeyA", true, at(225));
+        assert!(
+            pose.key_down[s],
+            "the next strike lands the same paw's pending key"
+        );
+        pose.step(&mut anim, view, at(310));
+        assert!(pose.key_down[a]);
+        pose.key_input("KeyA", false, at(315));
+        assert!(
+            pose.right.held,
+            "another key from that paw is still pressed"
+        );
+        pose.step(&mut anim, view, at(1600));
+        assert!(!pose.key_down[s]);
+        assert!(!pose.right.held);
+        assert!(pose.chips.update(at(1600)));
+        assert!(pose.chips.frame.is_empty());
+
+        pose.key_input("Escape", true, at(1650));
+        pose.step(&mut anim, view, at(1730));
+        assert!(
+            !pose.chips.update(at(1730)),
+            "the 65% board has no Escape key"
+        );
+        pose.key_input("KeyA", true, at(1800));
+        pose.reset_keys();
+        pose.privacy = true;
+        pose.chips.enable(false);
+        assert!(!pose.key_input("KeyS", true, at(1830)));
+        pose.step(&mut anim, view, at(1930));
+        assert!(!pose.chips.update(at(1930)));
+        assert!(pose.key_down.iter().all(|&pressed| !pressed));
+    }
+
+    #[test]
     fn mouse_reach_gaze_and_typing_can_overlap_on_either_side() {
         for left_mouse in [false, true] {
             layout::set_left_mouse(left_mouse);
@@ -1333,12 +1441,23 @@ fn run_shot(path: String) {
     }
     let mut key_down = vec![false; sevenpaws_render::key_count()];
     let mut key_glow = vec![0.0f32; sevenpaws_render::key_count()];
-    if let Some(code) = parse_value(&std::env::args().skip(1).collect::<Vec<_>>(), "--key")
-        && let Some(index) = sevenpaws_render::key_index(&code)
-    {
+    let key = parse_value(&shot_args, "--key").and_then(|code| layout.key_index(&code));
+    if let Some(index) = key {
         key_down[index] = true;
         key_glow[index] = 1.0;
     }
+    let chip = key
+        .filter(|_| shot_args.iter().any(|arg| arg == "--key-label"))
+        .map(|i| {
+            let (x, z) = sevenpaws_render::key_position(i).unwrap();
+            sevenpaws_render::scene_render::KeyChip {
+                label: layout.keys()[i].label,
+                anchor: [x as f32, z as f32],
+                rise: 0.0,
+                scale: 1.0,
+                opacity: 1.0,
+            }
+        });
     let key_pose = sevenpaws_render::scene_render::KeyPose {
         down: &key_down,
         glow: &key_glow,
@@ -1373,6 +1492,8 @@ fn run_shot(path: String) {
         tail: tail_pose,
         mouse: sevenpaws_render::mouse::MousePose::default(),
         ears: sevenpaws_render::ears::EarPose::default(),
+        chips: chip.as_slice(),
+        chip_dpi: 1.0,
         rebuild: true,
     });
 

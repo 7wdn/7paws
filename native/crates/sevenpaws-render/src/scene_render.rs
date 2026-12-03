@@ -23,6 +23,17 @@ pub use crate::limbs::PawPose;
 pub use crate::mouse::MousePose;
 pub use crate::tail::TailPose;
 
+pub const MAX_KEY_CHIPS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyChip {
+    pub label: &'static str,
+    pub anchor: [f32; 2],
+    pub rise: f32,
+    pub scale: f32,
+    pub opacity: f32,
+}
+
 /// Everything a frame needs, so the render call stays short.
 pub struct Frame<'a> {
     pub anim: Anim,
@@ -32,6 +43,8 @@ pub struct Frame<'a> {
     pub tail: TailPose,
     pub mouse: MousePose,
     pub ears: EarPose,
+    pub chips: &'a [KeyChip],
+    pub chip_dpi: f32,
     /// False while only the uniforms move: reuse the dynamic vertices.
     pub rebuild: bool,
 }
