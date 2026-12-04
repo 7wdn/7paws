@@ -1,12 +1,55 @@
-use sevenpaws_config::{self as config, AppSettings, WindowPosition};
+use sevenpaws_config::{
+    self as config, AppSettings, WindowPosition,
+    cats::{self, CustomCat},
+};
 use sevenpaws_platform::{self as platform, OverlayEvent, OverlayWindow, TrayCommand, TrayLabels};
-use sevenpaws_ui_protocol::SettingsAction;
+use sevenpaws_ui_protocol::{SettingsAction, StartupPolicy};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
+
+#[derive(Clone)]
+pub(super) struct SceneSettings {
+    pub settings: AppSettings,
+    pub cat: Option<CustomCat>,
+}
+
+#[derive(Default)]
+struct CatsFile {
+    stamp: Option<(SystemTime, u64)>,
+}
+
+impl CatsFile {
+    fn changed(&mut self, path: &Path) -> Option<Vec<CustomCat>> {
+        let stamp = match cats::path(path).metadata() {
+            Ok(meta) => Some((meta.modified().ok()?, meta.len())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        if self.stamp == stamp {
+            return None;
+        }
+        let next = cats::load(path).ok()?;
+        self.stamp = stamp;
+        Some(next)
+    }
+}
+
+fn startup_policy(args: &[String]) -> StartupPolicy {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--preview" | "--settings" | "--seconds"))
+    {
+        StartupPolicy::Isolated
+    } else if platform::startup::is_elevated() {
+        StartupPolicy::Elevated
+    } else {
+        StartupPolicy::Standard
+    }
+}
 
 struct SettingsFile {
     path: PathBuf,
@@ -55,6 +98,10 @@ impl SettingsFile {
             apply(&mut s);
             s.normalize();
             config::save(&path, &s)?;
+            if args.iter().any(|arg| arg == "--use-settings") {
+                let custom_cats = cats::load(installed)?;
+                cats::save(&path, &custom_cats)?;
+            }
             s
         } else {
             match config::try_load(&path) {
@@ -125,6 +172,7 @@ struct SettingsWindow {
     child: Option<Child>,
     retry_open: bool,
     actions: mpsc::Sender<SettingsAction>,
+    startup_policy: StartupPolicy,
 }
 
 impl SettingsWindow {
@@ -145,6 +193,8 @@ impl SettingsWindow {
         cmd.arg("--settings")
             .arg(path)
             .arg("--action-pipe")
+            .arg("--startup-policy")
+            .arg(self.startup_policy.flag())
             .stdout(Stdio::piped());
         if let Some(p) = platform::settings_placement(pet) {
             cmd.arg("--placement")
@@ -207,14 +257,56 @@ struct Desktop {
     current: AppSettings,
     panel: SettingsWindow,
     privacy: Arc<AtomicBool>,
-    render: mpsc::Sender<AppSettings>,
+    render: mpsc::Sender<SceneSettings>,
+    cats: Vec<CustomCat>,
+    cat_file: CatsFile,
+    launch_args: Vec<String>,
+    restarting: bool,
+    restarted: mpsc::Sender<Result<bool, String>>,
     commands: mpsc::Sender<TrayCommand>,
     position: Option<(i32, i32)>,
+    reminder: sevenpaws_reminder::Scheduler,
+    speech: sevenpaws_reminder::Speech,
 }
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
-    let (file, settings) =
+    let policy = startup_policy(args);
+    let _guard = if policy != StartupPolicy::Isolated {
+        let Some(guard) = platform::startup::acquire_instance()? else {
+            return Ok(());
+        };
+        config::migrate_legacy_settings(&config::config_path()).map_err(|e| e.to_string())?;
+        Some(guard)
+    } else {
+        None
+    };
+    let (file, mut settings) =
         SettingsFile::open(args, &config::config_path()).map_err(|e| e.to_string())?;
+    if policy == StartupPolicy::Standard && settings.run_as_admin {
+        match platform::startup::request_admin(args) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => eprintln!("[7paws] could not request administrator startup: {err}"),
+        }
+    }
+    if policy != StartupPolicy::Isolated && settings.autostart {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if let Err(err) = platform::startup::set_autostart(true, &exe) {
+            eprintln!("[7paws] cannot register autostart: {err}");
+        }
+    }
+    let custom_cats = cats::load(&file.path).unwrap_or_else(|err| {
+        eprintln!("[7paws] cannot read custom cats: {err}");
+        Vec::new()
+    });
+    cats::resolve(&mut settings, &custom_cats);
+    let scene = SceneSettings {
+        cat: custom_cats
+            .iter()
+            .find(|cat| cat.id == settings.coat)
+            .cloned(),
+        settings: settings.clone(),
+    };
     let (w, h) = dimensions(&settings);
     let window = platform::create_overlay(w, h, settings.x.zip(settings.y))?;
     let privacy = Arc::new(AtomicBool::new(settings.privacy_mode));
@@ -226,6 +318,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let (commands, tray) = mpsc::channel();
     let (panel_actions, panel_requests) = mpsc::channel();
     let (render, changes) = mpsc::channel();
+    let (restarted, restart_results) = mpsc::channel();
     let mut desktop = Desktop {
         window,
         file,
@@ -235,11 +328,20 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             child: None,
             retry_open: false,
             actions: panel_actions,
+            startup_policy: policy,
         },
         privacy,
         commands,
         render,
+        cats: custom_cats,
+        cat_file: CatsFile::default(),
+        launch_args: args.to_vec(),
+        restarting: false,
+        restarted,
+        reminder: sevenpaws_reminder::Scheduler::default(),
+        speech: sevenpaws_reminder::Speech::default(),
     };
+    desktop.configure_reminder();
     platform::set_click_through_locked(window, settings.click_through_locked);
     platform::set_always_on_top(window, settings.always_on_top);
     if settings.show_tray_icon {
@@ -259,7 +361,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let touching = Arc::clone(&petting);
     let renderer = std::thread::spawn(move || {
         if std::env::var_os("SEVENPAWS_NO_RENDER").is_none() {
-            super::render_loop(window, &live, input, touching, settings, changes);
+            super::render_loop(window, &live, input, touching, scene, changes);
         }
     });
     let result = platform::run_desktop_loop(window, |tick| {
@@ -276,13 +378,35 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         for action in panel_requests.try_iter() {
             desktop.panel_action(action);
         }
+        for result in restart_results.try_iter() {
+            desktop.restarting = false;
+            match result {
+                Ok(true) => platform::close(window),
+                Ok(false) => {}
+                Err(err) => platform::startup::show_error(
+                    config::ui_language(&desktop.current.language),
+                    &err,
+                ),
+            }
+        }
         match tick {
             platform::LoopTick::Settings => {
+                desktop.reload_cats();
                 if let Some(s) = desktop.file.changed() {
                     desktop.adopt(s);
                 }
                 if let Err(err) = desktop.panel.reap() {
                     eprintln!("[7paws] cannot check settings process: {err}");
+                }
+                if let Some(text) = desktop.reminder.poll(std::time::Instant::now()) {
+                    if desktop.current.reminder_text_enabled
+                        && let Err(err) = platform::show_reminder_bubble(window, text)
+                    {
+                        eprintln!("[7paws] could not show reminder: {err}");
+                    }
+                    desktop
+                        .speech
+                        .say(text, config::ui_language(&desktop.current.language));
                 }
             }
             platform::LoopTick::PanelRetry => {
@@ -296,6 +420,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         }
     });
     running.store(false, Ordering::Release);
+    platform::close_reminder_bubble();
     renderer
         .join()
         .map_err(|_| "render thread panicked".to_string())?;
@@ -305,6 +430,28 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
 }
 
 impl Desktop {
+    fn scene(&self) -> SceneSettings {
+        SceneSettings {
+            settings: self.current.clone(),
+            cat: self
+                .cats
+                .iter()
+                .find(|cat| cat.id == self.current.coat)
+                .cloned(),
+        }
+    }
+
+    fn reload_cats(&mut self) {
+        if let Some(cats) = self.cat_file.changed(&self.file.path)
+            && cats != self.cats
+        {
+            self.cats = cats;
+            let next = config::try_load(&self.file.path).unwrap_or_else(|_| self.current.clone());
+            self.adopt(next);
+            let _ = self.render.send(self.scene());
+        }
+    }
+
     fn add_tray(&self) {
         let commands = self.commands.clone();
         platform::tray_add(
@@ -321,6 +468,19 @@ impl Desktop {
     fn adopt(&mut self, mut next: AppSettings) {
         // External writers may supply coordinates, but a running pet owns its position.
         (next.x, next.y) = (self.current.x, self.current.y);
+        cats::resolve(&mut next, &self.cats);
+        if next.autostart != self.current.autostart
+            && self.panel.startup_policy != StartupPolicy::Isolated
+        {
+            let result = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| platform::startup::set_autostart(next.autostart, &exe));
+            if let Err(err) = result {
+                next.autostart = self.current.autostart;
+                let _ = config::update(&self.file.path, |s| s.autostart = next.autostart);
+                platform::startup::show_error(config::ui_language(&next.language), &err);
+            }
+        }
         if self.current == next {
             return;
         }
@@ -350,7 +510,8 @@ impl Desktop {
             platform::tray_set_labels(self.window, labels(&s.language));
         }
         platform::tray_set_state(platform::is_visible(self.window), s.click_through_locked);
-        let _ = self.render.send(s.clone());
+        let _ = self.render.send(self.scene());
+        self.configure_reminder();
     }
 
     fn command(&mut self, cmd: TrayCommand) {
@@ -364,6 +525,7 @@ impl Desktop {
             TrayCommand::ToggleVisible => {
                 let visible = platform::is_visible(self.window);
                 if visible {
+                    platform::close_reminder_bubble();
                     platform::hide(self.window);
                 } else {
                     platform::show(self.window);
@@ -397,6 +559,19 @@ impl Desktop {
         Ok(())
     }
 
+    fn configure_reminder(&mut self) {
+        let s = &self.current;
+        self.reminder.configure(
+            s.reminder_enabled,
+            &s.reminder_text,
+            s.reminder_interval_minutes,
+            std::time::Instant::now(),
+        );
+        if !s.reminder_enabled || !s.reminder_text_enabled {
+            platform::close_reminder_bubble();
+        }
+    }
+
     fn panel_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::ResetPosition => {
@@ -409,6 +584,20 @@ impl Desktop {
                 }
             }
             SettingsAction::Quit => self.command(TrayCommand::Quit),
+            SettingsAction::RestartAsAdmin => {
+                if self.panel.startup_policy != StartupPolicy::Standard || self.restarting {
+                    return;
+                }
+                self.save_position();
+                self.restarting = true;
+                let args = self.launch_args.clone();
+                let tx = self.restarted.clone();
+                let window = self.window;
+                std::thread::spawn(move || {
+                    let _ = tx.send(platform::startup::request_admin(&args));
+                    platform::wake_desktop(window);
+                });
+            }
         }
     }
 }
@@ -416,6 +605,36 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_and_explicit_paths_never_apply_startup_preferences() {
+        for args in [
+            vec!["--preview"],
+            vec!["--settings", "test.json"],
+            vec!["--seconds", "2"],
+        ] {
+            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+            assert_eq!(startup_policy(&args), StartupPolicy::Isolated);
+        }
+    }
+
+    #[test]
+    fn cat_watcher_keeps_partial_files_and_accepts_same_id_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut cat = CustomCat::default();
+        cat.normalize();
+        cats::save(&path, &[cat.clone()]).unwrap();
+        let mut watcher = CatsFile::default();
+        assert_eq!(watcher.changed(&path).unwrap()[0], cat);
+        assert!(watcher.changed(&path).is_none());
+        std::fs::write(cats::path(&path), "{").unwrap();
+        assert!(watcher.changed(&path).is_none());
+        cat.eye2 = "#abcdef".into();
+        cats::save(&path, &[cat.clone()]).unwrap();
+        assert_eq!(watcher.changed(&path).unwrap()[0], cat);
+        assert!(watcher.changed(&path).is_none());
+    }
 
     #[test]
     fn read_only_preview_never_writes_the_installed_settings() {

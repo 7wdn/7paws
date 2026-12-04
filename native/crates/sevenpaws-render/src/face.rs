@@ -164,7 +164,13 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
                 s * EYE_TILT,
                 0.008,
             ),
-            if shut { coat.shut } else { coat.eye },
+            if shut {
+                coat.shut
+            } else if side < 0.0 {
+                coat.eye
+            } else {
+                coat.eye2
+            },
             head,
         );
 

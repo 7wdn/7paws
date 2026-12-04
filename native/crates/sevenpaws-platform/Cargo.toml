@@ -7,7 +7,10 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 sevenpaws-ui-protocol.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Security", "Win32_System_Com", "Win32_System_Registry"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_StationsAndDesktops", "Win32_Security"] }
 
 [lints]
 workspace = true

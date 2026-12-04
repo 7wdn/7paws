@@ -1,5 +1,4 @@
-//! MCP stdio server, autostart, update check and data-path migration.
-//!
-//! Phase 3; `--mcp` stays an early exit in the app entry point.
+#![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
-#![deny(unsafe_op_in_unsafe_fn)]
+pub mod mcp;

@@ -281,7 +281,7 @@ fn build_body(scene: &mut Scene, coat: &Coat) {
         cat * Mat4::from_scale(Vec3::new(BODY_W as f32, BODY_H_SCALE as f32, 1.0)),
         coat.fur,
     );
-    if matches!(coat.pattern, Pattern::Tabby | Pattern::Patches { .. }) {
+    if coat.textured || matches!(coat.pattern, Pattern::Tabby | Pattern::Patches { .. }) {
         for (i, uv) in scene.coat_uvs[body_start..].iter_mut().enumerate() {
             *uv = body_uv(i);
         }
@@ -331,7 +331,7 @@ fn build_head(scene: &mut Scene, coat: &Coat) {
         head_at * Mat4::from_scale(Vec3::from_array(HEAD_R.map(|r| r as f32))),
         coat.fur,
     );
-    if coat.pattern != Pattern::Solid {
+    if coat.textured || coat.pattern != Pattern::Solid {
         for (i, uv) in scene.coat_uvs[start..].iter_mut().enumerate() {
             *uv = head_uv(i);
         }
@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn hit_regions_cover_five_parts_in_order() {
-        let scene = Scene::build(crate::coat::active());
+        let scene = Scene::build(&crate::coat::active());
         let regions = scene.hit_regions(view_proj(660, 480));
         assert_eq!(regions.len(), 5, "head, body, tail, keyboard, mouse");
         assert_eq!(
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn keyboard_sits_below_the_head() {
-        let scene = Scene::build(crate::coat::active());
+        let scene = Scene::build(&crate::coat::active());
         let regions = scene.hit_regions(view_proj(660, 480));
         let head = regions[0];
         let keyboard = regions[3];

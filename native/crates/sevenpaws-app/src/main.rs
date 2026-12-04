@@ -1,5 +1,7 @@
 //! 7paws native entry point (Phase 0 scaffold).
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod key_chips;
 #[cfg(windows)]
@@ -13,8 +15,19 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|arg| arg == "--mcp") {
-        eprintln!("[7paws] --mcp is not implemented in the native scaffold yet (Phase 3)");
-        std::process::exit(2);
+        let path = parse_value(&args, "--settings")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(sevenpaws_config::config_path);
+        if path == sevenpaws_config::config_path()
+            && let Err(err) = sevenpaws_config::migrate_legacy_settings(&path)
+        {
+            eprintln!("[7paws] cannot migrate settings: {err}");
+        }
+        if let Err(err) = sevenpaws_integrations::mcp::run_stdio(&path) {
+            eprintln!("[7paws] MCP I/O failed: {err}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     #[cfg(windows)]
@@ -22,6 +35,16 @@ fn main() {
         if let Some(path) = parse_value(&args, "--shot") {
             run_shot(path);
             return;
+        }
+        if let Some(pid) = parse_value(&args, "--wait-pid") {
+            let result = pid
+                .parse::<u32>()
+                .map_err(|e| e.to_string())
+                .and_then(sevenpaws_platform::startup::wait_for_parent);
+            if let Err(err) = result {
+                eprintln!("[7paws] cannot finish restart: {err}");
+                std::process::exit(1);
+            }
         }
         if let Err(err) = settings::run(&args) {
             eprintln!("[7paws] {err}");
@@ -42,13 +65,15 @@ fn render_loop(
     running: &std::sync::atomic::AtomicBool,
     input: std::sync::mpsc::Receiver<sevenpaws_input::InputSample>,
     petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    mut settings: sevenpaws_config::AppSettings,
-    changes: std::sync::mpsc::Receiver<sevenpaws_config::AppSettings>,
+    scene: settings::SceneSettings,
+    changes: std::sync::mpsc::Receiver<settings::SceneSettings>,
 ) {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    select_scene(&settings);
+    let mut settings = scene.settings;
+    let mut custom = scene.cat;
+    select_scene(&settings, custom.as_ref());
     let mut renderer = match sevenpaws_render::scene_render::SceneRenderer::new_for_window(
         window.hwnd_raw(),
         window.width,
@@ -100,13 +125,15 @@ fn render_loop(
     let mut next_purr = Instant::now();
 
     while running.load(Ordering::Acquire) {
-        if let Some(next) = changes.try_iter().last() {
+        if let Some(scene) = changes.try_iter().last() {
+            let next = scene.settings;
+            let cat_changed = settings.coat != next.coat || custom != scene.cat;
+            custom = scene.cat;
             let layout_changed = settings.keyboard_layout != next.keyboard_layout;
             let desk_changed = layout_changed || settings.left_mouse != next.left_mouse;
             let (w, h) = settings::dimensions(&next);
-            if desk_changed || settings.coat != next.coat || (window.width, window.height) != (w, h)
-            {
-                select_scene(&next);
+            if desk_changed || cat_changed || (window.width, window.height) != (w, h) {
+                select_scene(&next, custom.as_ref());
                 if let Err(err) = renderer.reconfigure(w, h) {
                     eprintln!("[7paws] scene reconfiguration failed: {err}");
                     sevenpaws_platform::close(window);
@@ -298,11 +325,16 @@ fn capture_color(settings: &sevenpaws_config::AppSettings) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn select_scene(settings: &sevenpaws_config::AppSettings) {
+fn select_scene(
+    settings: &sevenpaws_config::AppSettings,
+    cat: Option<&sevenpaws_config::cats::CustomCat>,
+) {
     use sevenpaws_render::{coat, layout};
     layout::set_active(layout::LayoutId::parse(&settings.keyboard_layout).unwrap_or_default());
     layout::set_left_mouse(settings.left_mouse);
-    if !coat::set_active(&settings.coat) {
+    if let Some(cat) = cat {
+        coat::set_custom(cat);
+    } else if !coat::set_active(&settings.coat) {
         coat::set_active("tuxedo");
     }
 }
@@ -1396,7 +1428,6 @@ fn parse_float(name: &str) -> Option<f32> {
         .and_then(|value| value.parse().ok())
 }
 
-#[cfg(windows)]
 fn parse_value(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|arg| arg == name)
@@ -1413,11 +1444,17 @@ fn run_shot(path: String) {
         .and_then(|value| sevenpaws_render::layout::LayoutId::parse(&value))
         .unwrap_or_default();
     sevenpaws_render::layout::set_active(layout);
-    if let Some(coat) = parse_value(&shot_args, "--coat")
-        && !sevenpaws_render::coat::set_active(&coat)
-    {
-        eprintln!("[7paws] unknown coat {coat}, keeping tuxedo");
+    let settings_path = parse_value(&shot_args, "--settings")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(sevenpaws_config::config_path);
+    let custom_cats = sevenpaws_config::cats::load(&settings_path).unwrap_or_default();
+    let mut settings = sevenpaws_config::load(&settings_path);
+    settings.keyboard_layout = layout.id().into();
+    if let Some(id) = parse_value(&shot_args, "--coat") {
+        settings.coat = id;
     }
+    let custom = custom_cats.iter().find(|cat| cat.id == settings.coat);
+    select_scene(&settings, custom);
     let (width, height) = parse_value(&shot_args, "--size")
         .and_then(|value| {
             let (w, h) = value.split_once('x')?;

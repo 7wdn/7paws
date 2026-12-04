@@ -10,9 +10,15 @@ pub const SETTINGS_WINDOW_TITLE: &str = "7paws Settings";
 #[cfg(windows)]
 mod event_loop;
 #[cfg(windows)]
+mod reminder_bubble;
+#[cfg(windows)]
+pub mod startup;
+#[cfg(windows)]
 mod tray_icon;
 #[cfg(windows)]
 pub use event_loop::{LoopTick, run_desktop_loop, set_panel_retry};
+#[cfg(windows)]
+pub use reminder_bubble::{close_reminder_bubble, show_reminder_bubble};
 #[cfg(windows)]
 mod windows_impl;
 #[cfg(windows)]

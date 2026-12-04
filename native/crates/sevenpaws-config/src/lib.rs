@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod cats;
+
 pub fn app_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -18,7 +20,16 @@ pub fn app_data_dir() -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."));
         base.join("7paws")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        home.join("Library")
+            .join("Application Support")
+            .join("7paws")
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
@@ -29,6 +40,25 @@ pub fn app_data_dir() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     app_data_dir().join("settings.json")
+}
+
+pub fn migrate_legacy_settings(path: &Path) -> std::io::Result<()> {
+    let _lock = writer_lock(path)?;
+    if path.exists() {
+        return Ok(());
+    }
+    let Some(parent) = path.parent().and_then(Path::parent) else {
+        return Ok(());
+    };
+    let old = parent.join("cat-pet").join("settings.json");
+    let bytes = match fs::read(old) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let value: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    decode(serde_json::Value::Object(value.clone()))?;
+    replace(path, &value)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,14 +181,18 @@ impl AppSettings {
         {
             self.capture_background = CAPTURE_BACKGROUNDS[0].0.to_string();
         }
-        if !COAT_IDS.contains(&self.coat.as_str())
-            && !self.coat.chars().all(|c| c.is_ascii_hexdigit())
+        if self.coat.is_empty()
+            || self.coat.len() > 32
+            || !self
+                .coat
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
         {
-            // Custom ids are hex-like; anything else falls back.
             self.coat = "tuxedo".to_string();
         }
         self.sleep_minutes = self.sleep_minutes.clamp(0, 120);
         self.reminder_interval_minutes = self.reminder_interval_minutes.clamp(1, 24 * 60);
+        self.reminder_text = self.reminder_text.chars().take(120).collect();
     }
 }
 
@@ -304,6 +338,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_migration_preserves_source_and_never_overwrites_a_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("cat-pet");
+        std::fs::create_dir(&old).unwrap();
+        let source = old.join("settings.json");
+        let destination = dir.path().join("7paws").join("settings.json");
+        std::fs::write(&source, r#"{"scale":0.8,"future":{"v":9}}"#).unwrap();
+        migrate_legacy_settings(&destination).unwrap();
+        assert_eq!(try_load(&destination).unwrap().scale, 0.8);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&destination).unwrap()).unwrap();
+        assert_eq!(json["future"]["v"], 9);
+        assert!(source.exists());
+        update(&destination, |s| s.scale = 0.4).unwrap();
+        migrate_legacy_settings(&destination).unwrap();
+        assert_eq!(try_load(&destination).unwrap().scale, 0.4);
+        let malformed = dir.path().join("bad").join("settings.json");
+        std::fs::write(&source, "[]").unwrap();
+        assert!(migrate_legacy_settings(&malformed).is_err());
+        assert!(!malformed.exists());
+    }
+
+    #[test]
     fn edits_and_position_writes_preserve_other_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -374,7 +431,7 @@ mod tests {
             scale: 9.0,
             opacity: 0.0,
             keyboard_layout: "bad".into(),
-            coat: "not-a-coat".into(),
+            coat: "not a coat".into(),
             ..Default::default()
         };
         s.normalize();

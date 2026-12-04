@@ -2,8 +2,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod controls;
+mod mcp_config;
 mod panel;
+mod photo;
 mod theme;
+mod updates;
 
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
@@ -11,11 +14,12 @@ use gpui_kit::{
     AppContext, Bounds, DisplayId, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use panel::SettingsPanel;
-use sevenpaws_ui_protocol::{SETTINGS_SIZE, SettingsPlacement};
+use sevenpaws_ui_protocol::{SETTINGS_SIZE, SettingsPlacement, StartupPolicy};
 
 struct Launch {
     path: PathBuf,
     action_pipe: bool,
+    startup_policy: StartupPolicy,
     placement: Option<SettingsPlacement>,
 }
 
@@ -29,6 +33,11 @@ fn launch_args(args: impl Iterator<Item = OsString>) -> Option<Launch> {
         return None;
     }
     let action_pipe = args.next_if(|flag| flag == "--action-pipe").is_some();
+    let startup_policy = if args.next_if(|flag| flag == "--startup-policy").is_some() {
+        StartupPolicy::parse(args.next()?.to_str()?)?
+    } else {
+        StartupPolicy::Isolated
+    };
     let placement = match args.next() {
         None => None,
         Some(flag) if flag == "--placement" => {
@@ -45,6 +54,7 @@ fn launch_args(args: impl Iterator<Item = OsString>) -> Option<Launch> {
     Some(Launch {
         path: path.into(),
         action_pipe,
+        startup_policy,
         placement,
     })
 }
@@ -53,11 +63,12 @@ fn main() -> ExitCode {
     let Some(Launch {
         path,
         action_pipe,
+        startup_policy,
         placement,
     }) = launch_args(std::env::args_os().skip(1))
     else {
         eprintln!(
-            "Usage: 7paws-settings --settings <path> [--action-pipe] [--placement <display> <x> <y>]"
+            "Usage: 7paws-settings --settings <path> [--action-pipe] [--startup-policy isolated|standard|elevated] [--placement <display> <x> <y>]"
         );
         return ExitCode::from(2);
     };
@@ -86,7 +97,7 @@ fn main() -> ExitCode {
             ..Default::default()
         };
         if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| SettingsPanel::new(path, action_pipe, window, cx))
+            cx.new(|cx| SettingsPanel::new(path, action_pipe, startup_policy, window, cx))
         }) {
             eprintln!("Could not open settings: {err}");
             cx.quit();
@@ -98,6 +109,40 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_policy_is_explicit_and_defaults_to_isolated() {
+        let launch =
+            launch_args(["--settings", "test.json"].into_iter().map(OsString::from)).unwrap();
+        assert_eq!(launch.startup_policy, StartupPolicy::Isolated);
+        for (value, policy) in [
+            ("isolated", StartupPolicy::Isolated),
+            ("standard", StartupPolicy::Standard),
+            ("elevated", StartupPolicy::Elevated),
+        ] {
+            let launch = launch_args(
+                [
+                    "--settings",
+                    "test.json",
+                    "--action-pipe",
+                    "--startup-policy",
+                    value,
+                ]
+                .into_iter()
+                .map(OsString::from),
+            )
+            .unwrap();
+            assert_eq!(launch.startup_policy, policy);
+        }
+        assert!(
+            launch_args(
+                ["--settings", "test.json", "--startup-policy", "invalid"]
+                    .into_iter()
+                    .map(OsString::from)
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn launch_args_keep_the_path_and_signed_monitor_coordinates() {

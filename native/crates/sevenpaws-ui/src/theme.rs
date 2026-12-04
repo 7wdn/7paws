@@ -1,4 +1,4 @@
-use gpui_kit::{Rgba, WindowAppearance, rgb};
+use gpui_kit::{Rgba, WindowAppearance, rgb, rgba};
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -36,14 +36,14 @@ impl Theme {
             Self {
                 paper: rgb(0xfcf8ee),
                 ink: rgb(0x191917),
-                muted: rgb(0x716b60),
-                line: rgb(0xe5dfd3),
+                muted: rgb(0x7c766a),
+                line: rgba(0x1919171a),
                 control: rgb(0xffffff),
-                hover: rgb(0xf2ecdf),
+                hover: rgba(0x1919170c),
                 accent: rgb(0xf2b25c),
                 accent_soft: rgb(0xf8d9a8),
-                off: rgb(0xcac3b5),
-                danger: rgb(0xaa402c),
+                off: rgba(0x19191729),
+                danger: rgb(0xc4553f),
             }
         }
     }

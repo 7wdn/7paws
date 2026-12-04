@@ -14,7 +14,7 @@ pub(crate) struct CoatTexture {
 
 impl CoatTexture {
     pub fn new(coat: &Coat) -> Self {
-        if coat.pattern == Pattern::Solid {
+        if coat.pattern == Pattern::Solid && !coat.textured {
             return Self {
                 size: 1,
                 layers: [vec![vec![255; 4]], vec![vec![255; 4]]],
@@ -38,12 +38,50 @@ impl CoatTexture {
                 }
             }
             Pattern::Point { mask } => face_mask(&mut head, coat.fur, mask),
-            Pattern::Solid => unreachable!(),
+            Pattern::Solid => {}
+        }
+        if coat.custom {
+            crate::coat::with_spots(|spots| {
+                for spot in spots {
+                    let map = if spot.part == "head" {
+                        &mut head
+                    } else {
+                        &mut body
+                    };
+                    draw_spot(map, spot);
+                }
+            });
         }
         Self {
             size: SIZE,
             layers: [mips(body.take()), mips(head.take())],
         }
+    }
+}
+
+fn draw_spot(map: &mut Pixmap, spot: &sevenpaws_config::cats::CatSpot) {
+    let mut builder = PathBuilder::new();
+    builder.push_oval(tiny_skia::Rect::from_xywh(-1.0, -1.0, 2.0, 2.0).unwrap());
+    let path = builder.finish().unwrap();
+    let color = crate::coat::rgb(u32::from_str_radix(&spot.color[1..], 16).unwrap());
+    let mut paint = paint(color);
+    let [r, g, b] = bytes(color);
+    paint.set_color_rgba8(r, g, b, (spot.opacity * 255.0).round() as u8);
+    paint.anti_alias = true;
+    let (sin, cos) = (spot.rotation as f32).to_radians().sin_cos();
+    let s = SIZE as f32;
+    let rx = spot.rx as f32 * s;
+    let ry = spot.ry as f32 * s;
+    for offset in [-1.0, 0.0, 1.0] {
+        let transform = Transform::from_row(
+            cos * rx,
+            sin * rx,
+            -sin * ry,
+            cos * ry,
+            (spot.x as f32 + offset) * s,
+            (1.0 - spot.y as f32) * s,
+        );
+        map.fill_path(&path, &paint, FillRule::Winding, transform, None);
     }
 }
 
@@ -246,6 +284,52 @@ mod tests {
         let s = map.size as usize;
         let i = ((y * s as f32) as usize * s + (x * s as f32) as usize) * 4;
         map.layers[part][0][i..i + 3].try_into().unwrap()
+    }
+
+    #[test]
+    fn custom_spots_wrap_rotate_and_blend_in_order() {
+        use sevenpaws_config::cats::{CatSpot, CustomCat};
+        let mut cat = CustomCat {
+            fur: "#000000".into(),
+            pattern: "solid".into(),
+            spots: vec![CatSpot {
+                x: 0.0,
+                y: 0.5,
+                rx: 0.06,
+                ry: 0.2,
+                color: "#00ff00".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cat.normalize();
+        crate::coat::set_custom(&cat);
+        let map = CoatTexture::new(&crate::coat::active());
+        assert_eq!(texel(&map, 0, 0.01, 0.5), [0, 255, 0]);
+        assert_eq!(texel(&map, 0, 0.99, 0.5), [0, 255, 0]);
+        assert_eq!(texel(&map, 1, 0.01, 0.5), [0, 0, 0]);
+        assert_eq!(texel(&map, 0, 0.12, 0.5), [0, 0, 0]);
+        cat.spots[0].rotation = 90.0;
+        crate::coat::set_custom(&cat);
+        let rotated = CoatTexture::new(&crate::coat::active());
+        assert_eq!(texel(&rotated, 0, 0.12, 0.5), [0, 255, 0]);
+        cat.spots.push(CatSpot {
+            color: "#ff0000".into(),
+            opacity: 0.5,
+            ..cat.spots[0].clone()
+        });
+        crate::coat::set_custom(&cat);
+        let blended = CoatTexture::new(&crate::coat::active());
+        let pixel = texel(&blended, 0, 0.01, 0.5);
+        assert!(pixel[0].abs_diff(128) <= 1 && pixel[1].abs_diff(127) <= 1 && pixel[2] == 0);
+        assert!(
+            blended.layers.iter().all(|layer| layer[0]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255))
+        );
+        crate::coat::set_active("tuxedo");
     }
 
     #[test]

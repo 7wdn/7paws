@@ -26,6 +26,8 @@ pub enum Menu {
     Layout,
     Sleep,
     CaptureBackground,
+    Pattern,
+    McpClient,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,10 +37,13 @@ pub enum Choice<'a> {
     Layout(&'a str),
     Sleep(u32),
     CaptureBackground(&'a str),
+    Custom(usize),
+    Pattern(&'a str),
+    McpClient(usize),
 }
 
 impl Menu {
-    pub const COUNT: usize = Self::CaptureBackground as usize + 1;
+    pub const COUNT: usize = Self::McpClient as usize + 1;
 
     pub fn label(self, lang: Lang) -> &'static str {
         lang.text(match self {
@@ -47,6 +52,8 @@ impl Menu {
             Self::Layout => ["Keyboard", "键盘", "鍵盤"],
             Self::Sleep => ["Sleep after", "多久睡着", "多久睡著"],
             Self::CaptureBackground => ["Key color", "抠像背景", "去背背景"],
+            Self::Pattern => ["Pattern", "花纹", "花紋"],
+            Self::McpClient => ["AI client", "AI 客户端", "AI 用戶端"],
         })
     }
 
@@ -61,6 +68,13 @@ impl Menu {
             Self::CaptureBackground => CAPTURE_BACKGROUNDS
                 .map(|(id, _)| Choice::CaptureBackground(id))
                 .into(),
+            Self::Pattern => sevenpaws_config::cats::PATTERNS
+                .into_iter()
+                .map(Choice::Pattern)
+                .collect(),
+            Self::McpClient => (0..crate::mcp_config::CLIENTS.len())
+                .map(Choice::McpClient)
+                .collect(),
         }
     }
 
@@ -71,6 +85,8 @@ impl Menu {
             Self::Layout => Choice::Layout(&s.keyboard_layout),
             Self::Sleep => Choice::Sleep(s.sleep_minutes),
             Self::CaptureBackground => Choice::CaptureBackground(&s.capture_background),
+            Self::Pattern => Choice::Pattern("bicolor"),
+            Self::McpClient => Choice::McpClient(0),
         }
     }
 }
@@ -83,6 +99,7 @@ impl Choice<'_> {
             Self::Layout(id) => s.keyboard_layout = id.into(),
             Self::Sleep(minutes) => s.sleep_minutes = minutes,
             Self::CaptureBackground(id) => s.capture_background = id.into(),
+            Self::Custom(_) | Self::Pattern(_) | Self::McpClient(_) => unreachable!(),
         }
     }
 
@@ -101,6 +118,14 @@ impl Choice<'_> {
                 "98" => lang.text(["98-key compact", "98 键紧凑", "98 鍵緊湊"]),
                 "104" => lang.text(["104-key full", "104 键全尺寸", "104 鍵全尺寸"]),
                 _ => id,
+            },
+            Self::Custom(_) => lang.text(["Custom cat", "自定义猫", "自訂貓"]),
+            Self::McpClient(index) => crate::mcp_config::CLIENTS[index].name,
+            Self::Pattern(id) => match id {
+                "solid" => lang.text(["Solid", "纯色", "純色"]),
+                "bicolor" => lang.text(["Bicolor", "双色", "雙色"]),
+                "tabby" => lang.text(["Tabby", "虎斑", "虎斑"]),
+                _ => lang.text(["Calico", "三花", "三花"]),
             },
             Self::Sleep(0) => lang.text(["Never", "不睡", "不睡"]),
             Self::Sleep(n) => return format!("{n} {}", lang.text(["min", "分钟", "分鐘"])),
@@ -153,14 +178,20 @@ pub enum Toggle {
     StreamBackdrop,
     PurrPet,
     PurrSleep,
+    ReminderVoice,
+    ReminderBubble,
+    Autostart,
+    RunAsAdmin,
+    Mcp,
 }
 
 impl Toggle {
-    pub const GENERAL: [Self; 9] = [
+    pub const GENERAL: [Self; 10] = [
+        Self::LeftMouse,
         Self::OnTop,
         Self::ClickThrough,
         Self::Tray,
-        Self::LeftMouse,
+        Self::Autostart,
         Self::Privacy,
         Self::PurrPet,
         Self::PurrSleep,
@@ -180,13 +211,22 @@ impl Toggle {
             Self::StreamBackdrop => s.stream_green_screen = value,
             Self::PurrPet => s.purr_pet = value,
             Self::PurrSleep => s.purr_sleep = value,
+            Self::ReminderVoice => s.reminder_enabled = value,
+            Self::ReminderBubble => s.reminder_text_enabled = value,
+            Self::Autostart => s.autostart = value,
+            Self::RunAsAdmin => s.run_as_admin = value,
+            Self::Mcp => s.mcp_enabled = value,
         }
     }
 
     pub fn label(self, lang: Lang) -> &'static str {
         lang.text(match self {
             Self::OnTop => ["Always on top", "始终置顶", "始終置頂"],
-            Self::ClickThrough => ["Lock mouse pass-through", "锁定鼠标穿透", "鎖定滑鼠穿透"],
+            Self::ClickThrough => [
+                "Lock mouse pass-through (Alt unlocks)",
+                "锁定鼠标穿透（Alt 解锁）",
+                "鎖定滑鼠穿透（Alt 解鎖）",
+            ],
             Self::Privacy => ["Privacy mode", "隐私模式", "隱私模式"],
             Self::Idle => ["Idle actions", "闲置自由动作", "閒置自由動作"],
             Self::Tray => ["Show tray icon", "显示托盘图标", "顯示托盤圖示"],
@@ -195,6 +235,19 @@ impl Toggle {
             Self::StreamBackdrop => ["Green screen", "直播绿幕", "直播綠幕"],
             Self::PurrPet => ["Purr when petted", "按住呼噜声", "按住呼嚕聲"],
             Self::PurrSleep => ["Purr in sleep", "自动睡眠呼噜声", "自動睡眠呼嚕聲"],
+            Self::ReminderVoice => ["Voice reminders", "开启语音提醒", "開啟語音提醒"],
+            Self::ReminderBubble => ["Text bubble", "文字提醒", "文字提醒"],
+            Self::Autostart => ["Start at login", "开机自启", "開機自啟"],
+            Self::RunAsAdmin => [
+                "Run as administrator by default",
+                "默认以管理员身份运行",
+                "預設以系統管理員身分執行",
+            ],
+            Self::Mcp => [
+                "Allow AI access (MCP)",
+                "允许 AI 接入（MCP）",
+                "允許 AI 接入（MCP）",
+            ],
         })
     }
 
@@ -210,6 +263,11 @@ impl Toggle {
             Self::StreamBackdrop => s.stream_green_screen,
             Self::PurrPet => s.purr_pet,
             Self::PurrSleep => s.purr_sleep,
+            Self::ReminderVoice => s.reminder_enabled,
+            Self::ReminderBubble => s.reminder_text_enabled,
+            Self::Autostart => s.autostart,
+            Self::RunAsAdmin => s.run_as_admin,
+            Self::Mcp => s.mcp_enabled,
         }
     }
 }

@@ -143,6 +143,7 @@ pub struct SceneRenderer {
     context: ID3D11DeviceContext,
     geometry: Geometry,
     coat_id: &'static str,
+    coat_revision: u64,
     chip_draw: Option<Result<KeyChipDraw, String>>,
     uniform_buffer: windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
     target: RenderTarget,
@@ -443,7 +444,7 @@ impl SceneRenderer {
             return Err("render dimensions must be nonzero".into());
         }
         let coat = crate::coat::active();
-        let scene = Scene::build(coat);
+        let scene = Scene::build(&coat);
         println!(
             "[7paws] scene: {} vertices, {} + {} triangles",
             scene.positions.len(),
@@ -475,7 +476,7 @@ impl SceneRenderer {
 
             let geometry = Geometry::upload(&device, scene, width, height)?;
             init_coat_sampler(&device, &context)?;
-            bind_coat(&device, &context, coat)?;
+            bind_coat(&device, &context, &coat)?;
 
             let uniform_buffer = {
                 let desc = D3D11_BUFFER_DESC {
@@ -632,6 +633,7 @@ impl SceneRenderer {
                 context,
                 geometry,
                 coat_id: coat.id,
+                coat_revision: crate::coat::revision(),
                 chip_draw: None,
                 uniform_buffer,
                 target,
@@ -669,7 +671,7 @@ impl SceneRenderer {
             return Err("render dimensions must be nonzero".into());
         }
         let coat = crate::coat::active();
-        let geometry = Geometry::upload(&self.device, Scene::build(coat), width, height)?;
+        let geometry = Geometry::upload(&self.device, Scene::build(&coat), width, height)?;
         if (width, height) != (self.width, self.height) {
             let multisampled = (self.samples > 1)
                 .then(|| ColorTarget::new(&self.device, width, height, self.samples))
@@ -689,9 +691,10 @@ impl SceneRenderer {
             self.width = width;
             self.height = height;
         }
-        if coat.id != self.coat_id {
-            bind_coat(&self.device, &self.context, coat)?;
+        if coat.id != self.coat_id || crate::coat::revision() != self.coat_revision {
+            bind_coat(&self.device, &self.context, &coat)?;
             self.coat_id = coat.id;
+            self.coat_revision = crate::coat::revision();
         }
         self.geometry = geometry;
         // Reuse dynamic buffer capacity, but force an upload on the next frame.
@@ -1360,6 +1363,64 @@ mod tests {
             prior = open;
         }
         assert!(crate::coat::set_active(saved));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn custom_eyes_and_same_id_spot_edits_refresh_one_device() {
+        use sevenpaws_config::cats::{CatSpot, CustomCat};
+        let mut cat = CustomCat {
+            fur: "#ddeeff".into(),
+            pattern: "solid".into(),
+            eye: "#00ff00".into(),
+            eye2: "#0000ff".into(),
+            ..Default::default()
+        };
+        cat.normalize();
+        crate::coat::set_custom(&cat);
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let frame = Frame {
+            anim: Anim::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            chips: &[],
+            chip_dpi: 1.0,
+            rebuild: true,
+        };
+        let before = renderer.render(&frame);
+        for pixel in [[0, 255, 0, 255], [255, 0, 0, 255]] {
+            assert!(before.as_chunks::<4>().0.contains(&pixel));
+        }
+        cat.spots.push(CatSpot {
+            x: 0.25,
+            y: 0.42,
+            rx: 0.15,
+            ry: 0.2,
+            color: "#ff0000".into(),
+            ..Default::default()
+        });
+        crate::coat::set_custom(&cat);
+        renderer.reconfigure(396, 288).unwrap();
+        let marked = renderer.render(&frame);
+        assert_ne!(marked, before);
+        assert!(marked.as_chunks::<4>().0.contains(&[0, 0, 255, 255]));
+        cat.spots[0].color = "#ff00ff".into();
+        crate::coat::set_custom(&cat);
+        renderer.reconfigure(396, 288).unwrap();
+        let edited = renderer.render(&frame);
+        assert_ne!(edited, marked);
+        assert!(edited.as_chunks::<4>().0.contains(&[255, 0, 255, 255]));
+        cat.spots.clear();
+        crate::coat::set_custom(&cat);
+        renderer.reconfigure(396, 288).unwrap();
+        assert_eq!(renderer.render(&frame), before);
+        crate::coat::set_active("tuxedo");
+        renderer.reconfigure(396, 288).unwrap();
+        assert_ne!(renderer.render(&frame), before);
     }
 
     #[test]

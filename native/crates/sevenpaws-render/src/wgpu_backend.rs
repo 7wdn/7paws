@@ -81,7 +81,7 @@ impl SceneRenderer {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|err| format!("no wgpu device: {err}"))?;
         let coat = crate::coat::active();
-        let scene = Scene::build(coat);
+        let scene = Scene::build(&coat);
         let hit_regions = scene.hit_regions(scene::view_proj(width, height));
         println!(
             "[7paws] scene: {} vertices, {} + {} triangles",
@@ -136,7 +136,7 @@ impl SceneRenderer {
             bytemuck::bytes_of(&Uniforms::new(width, height, Anim::default())),
         );
 
-        let coat_view = upload_coat(&device, &queue, &CoatTexture::new(coat));
+        let coat_view = upload_coat(&device, &queue, &CoatTexture::new(&coat));
         let coat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
