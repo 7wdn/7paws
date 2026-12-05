@@ -13,6 +13,7 @@ pub enum OverlayEvent {
     Pet { pressed: bool },
     DragEnd { x: i32, y: i32 },
     OpenSettings,
+    CloseSettings,
 }
 
 pub fn create_overlay(

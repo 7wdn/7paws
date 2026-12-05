@@ -168,9 +168,15 @@ fn labels(setting: &str) -> TrayLabels {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelRetry {
+    Open,
+    Close,
+}
+
 struct SettingsWindow {
     child: Option<Child>,
-    retry_open: bool,
+    retry: Option<PanelRetry>,
     actions: mpsc::Sender<SettingsAction>,
     startup_policy: StartupPolicy,
 }
@@ -179,10 +185,13 @@ impl SettingsWindow {
     fn open(&mut self, pet: OverlayWindow, path: &Path) -> io::Result<()> {
         self.reap()?;
         if let Some(child) = &self.child {
-            self.set_retry(pet, !platform::focus_settings_window(child.id()));
+            self.set_retry(
+                pet,
+                (!platform::focus_settings_window(child.id())).then_some(PanelRetry::Open),
+            );
             Ok(())
         } else {
-            self.set_retry(pet, false);
+            self.set_retry(pet, None);
             self.start(pet, path)
         }
     }
@@ -227,16 +236,29 @@ impl SettingsWindow {
         Ok(())
     }
 
-    fn set_retry(&mut self, pet: OverlayWindow, enabled: bool) {
-        if self.retry_open != enabled {
-            self.retry_open = enabled;
-            platform::set_panel_retry(pet, enabled);
+    fn close(&mut self, pet: OverlayWindow) -> io::Result<()> {
+        self.reap()?;
+        let retry = self
+            .child
+            .as_ref()
+            .filter(|child| !platform::close_settings_window(child.id()))
+            .map(|_| PanelRetry::Close);
+        self.set_retry(pet, retry);
+        Ok(())
+    }
+
+    fn set_retry(&mut self, pet: OverlayWindow, retry: Option<PanelRetry>) {
+        if self.retry.is_some() != retry.is_some() {
+            platform::set_panel_retry(pet, retry.is_some());
         }
+        self.retry = retry;
     }
 
     fn retry(&mut self, pet: OverlayWindow, path: &Path) -> io::Result<()> {
-        if self.retry_open {
-            self.open(pet, path)?;
+        match self.retry {
+            Some(PanelRetry::Open) => self.open(pet, path)?,
+            Some(PanelRetry::Close) => self.close(pet)?,
+            None => {}
         }
         Ok(())
     }
@@ -326,7 +348,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         position: settings.x.zip(settings.y),
         panel: SettingsWindow {
             child: None,
-            retry_open: false,
+            retry: None,
             actions: panel_actions,
             startup_policy: policy,
         },
@@ -370,6 +392,11 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
                 OverlayEvent::Pet { pressed } => petting.store(pressed, Ordering::Relaxed),
                 OverlayEvent::DragEnd { .. } => desktop.save_position(),
                 OverlayEvent::OpenSettings => desktop.command(TrayCommand::OpenSettings),
+                OverlayEvent::CloseSettings => {
+                    if let Err(err) = desktop.panel.close(window) {
+                        eprintln!("[7paws] cannot close settings: {err}");
+                    }
+                }
             }
         }
         for cmd in tray.try_iter() {
@@ -411,8 +438,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             }
             platform::LoopTick::PanelRetry => {
                 if let Err(err) = desktop.panel.retry(window, &desktop.file.path) {
-                    desktop.panel.set_retry(window, false);
-                    eprintln!("[7paws] cannot open settings: {err}");
+                    desktop.panel.set_retry(window, None);
+                    eprintln!("[7paws] cannot retry settings window action: {err}");
                 }
             }
             platform::LoopTick::Position => desktop.save_position(),

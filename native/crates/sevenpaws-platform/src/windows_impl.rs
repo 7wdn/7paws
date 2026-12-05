@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect, ScreenToClient,
+    ClientToScreen, CreateBitmap, DeleteObject, GetMonitorInfoW, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -33,9 +34,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
@@ -48,11 +50,17 @@ const HTTRANSPARENT: isize = -1;
 #[derive(Clone, Copy, Debug)]
 pub enum OverlayEvent {
     /// The head was pressed (start) or released (end): petting.
-    Pet { pressed: bool },
+    Pet {
+        pressed: bool,
+    },
     /// A drag finished at this window position (physical pixels).
-    DragEnd { x: i32, y: i32 },
+    DragEnd {
+        x: i32,
+        y: i32,
+    },
     /// A right click on the pet, even if the notification icon is hidden.
     OpenSettings,
+    CloseSettings,
 }
 
 /// What the tray menu asked for. The app decides what each means.
@@ -315,7 +323,7 @@ fn settings_origin(pet: RECT, area: RECT, width: i32, height: i32, gap: i32) -> 
     )
 }
 
-pub fn focus_settings_window(child_pid: u32) -> bool {
+fn settings_hwnd(child_pid: u32) -> Option<HWND> {
     struct Find {
         pid: u32,
         hwnd: HWND,
@@ -349,10 +357,20 @@ pub fn focus_settings_window(child_pid: u32) -> bool {
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM((&mut query as *mut Find) as isize));
     }
-    if query.hwnd.is_invalid() {
+    (!query.hwnd.is_invalid()).then_some(query.hwnd)
+}
+
+pub fn close_settings_window(child_pid: u32) -> bool {
+    let Some(hwnd) = settings_hwnd(child_pid) else {
         return false;
-    }
-    let hwnd = query.hwnd;
+    };
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
+pub fn focus_settings_window(child_pid: u32) -> bool {
+    let Some(hwnd) = settings_hwnd(child_pid) else {
+        return false;
+    };
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
@@ -954,15 +972,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            if pointer_unlocked() && hit(normalized_client(hwnd, unpack_point(lparam))) {
+                emit(OverlayEvent::CloseSettings);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
-            let cursor = normalized_cursor(hwnd);
+            let cursor = normalized_client(hwnd, unpack_point(lparam));
             if !pointer_unlocked() || !hit(cursor) {
                 return LRESULT(0);
             }
-            let mut origin = POINT::default();
-            // Safety: standard capture and geometry queries for a live window.
+            emit(OverlayEvent::CloseSettings);
+            let mut origin = unpack_point(lparam);
+            // The press coordinates must not be replaced by a later cursor sample.
             unsafe {
-                let _ = GetCursorPos(&mut origin);
+                let _ = ClientToScreen(hwnd, &mut origin);
                 let _ = SetCapture(hwnd);
             }
             let mut rect = RECT::default();

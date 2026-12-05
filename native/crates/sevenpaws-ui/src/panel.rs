@@ -1455,12 +1455,13 @@ impl SettingsPanel {
             .border_color(t.line)
             .child(
                 div()
+                    .id("title-drag")
                     .flex_1()
                     .h_full()
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .text_size(px(14.))
