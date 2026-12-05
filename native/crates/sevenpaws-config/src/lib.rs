@@ -82,6 +82,7 @@ pub struct AppSettings {
     pub show_key_labels: bool,
     pub keyboard_layout: String,
     pub language: String,
+    pub theme: String,
     pub capture_background: String,
     pub stream_green_screen: bool,
     pub show_tray_icon: bool,
@@ -113,6 +114,7 @@ impl Default for AppSettings {
             show_key_labels: true,
             keyboard_layout: "65".to_string(),
             language: "auto".to_string(),
+            theme: "auto".to_string(),
             capture_background: "green".to_string(),
             stream_green_screen: false,
             show_tray_icon: true,
@@ -174,6 +176,9 @@ impl AppSettings {
         }
         if !matches!(self.language.as_str(), "auto" | "en" | "zh-CN" | "zh-TW") {
             self.language = "auto".to_string();
+        }
+        if !matches!(self.theme.as_str(), "auto" | "light" | "dark") {
+            self.theme = "auto".to_string();
         }
         if !CAPTURE_BACKGROUNDS
             .iter()
@@ -413,6 +418,35 @@ mod tests {
         assert_eq!(locale_language("zh-Hans-CN"), "zh-CN");
         assert_eq!(locale_language("fr-FR"), "en");
         assert_eq!(ui_language("en"), "en");
+    }
+
+    #[test]
+    fn theme_defaults_normalizes_and_survives_other_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"coat":"orange","language":"zh-CN","future":{"v":7}}"#,
+        )
+        .unwrap();
+        assert_eq!(try_load(&path).unwrap().theme, "auto");
+        for theme in ["light", "dark", "auto"] {
+            update(&path, |s| s.theme = theme.into()).unwrap();
+            update(&path, |s| s.opacity = 0.6).unwrap();
+            let saved = try_load(&path).unwrap();
+            assert_eq!(saved.theme, theme);
+            assert_eq!(saved.coat, "orange");
+            assert_eq!(saved.language, "zh-CN");
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(value["future"]["v"], 7);
+        }
+        let mut s = AppSettings {
+            theme: "invalid".into(),
+            ..Default::default()
+        };
+        s.normalize();
+        assert_eq!(s.theme, "auto");
     }
 
     #[test]

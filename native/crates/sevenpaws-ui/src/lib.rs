@@ -4,7 +4,10 @@
 
 pub use gpui_kit;
 
-gpui_kit::assets::icon_assets!(SettingsIcons, [X, ChevronDown, Plus, Github, RefreshCw]);
+gpui_kit::assets::icon_assets!(
+    SettingsIcons,
+    [X, ChevronDown, Plus, Github, RefreshCw, Monitor, Sun, Moon]
+);
 
 /// Starts the GPUI application loop on the calling (main) thread.
 ///

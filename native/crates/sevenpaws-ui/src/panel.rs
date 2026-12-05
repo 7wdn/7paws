@@ -20,7 +20,7 @@ use sevenpaws_ui_protocol::{SettingsAction, StartupPolicy};
 use crate::{
     controls::{Choice, Lang, Menu, Slider, Toggle},
     mcp_config, photo,
-    theme::Theme,
+    theme::{Theme, ThemeMode},
     updates,
 };
 
@@ -142,6 +142,39 @@ impl Render for HeaderTooltip {
             .line_height(px(14.))
             .shadow_md()
             .child(self.label)
+    }
+}
+
+struct ThemeTooltip {
+    panel: WeakEntity<SettingsPanel>,
+}
+
+impl Render for ThemeTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(panel) = self.panel.upgrade() else {
+            return div().id("theme-tooltip");
+        };
+        let panel = panel.read(cx);
+        let mode = ThemeMode::parse(&panel.settings.theme);
+        let theme = Theme::for_setting(&panel.settings.theme, window.appearance());
+        div()
+            .id("theme-tooltip")
+            .role(Role::Tooltip)
+            .px(px(7.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.line)
+            .bg(theme.control)
+            .text_color(theme.ink)
+            .text_size(px(10.))
+            .line_height(px(14.))
+            .shadow_md()
+            .child(format!(
+                "{}\n{}",
+                mode.label(panel.lang),
+                mode.hint(panel.lang)
+            ))
     }
 }
 
@@ -1365,6 +1398,41 @@ impl SettingsPanel {
             }))
     }
 
+    fn theme_button(&self, t: Theme, cx: &Context<Self>) -> Stateful<Div> {
+        let mode = ThemeMode::parse(&self.settings.theme);
+        let panel = cx.entity().downgrade();
+        base_button("theme", mode.label(self.lang), t)
+            .size(px(22.))
+            .justify_center()
+            .rounded_full()
+            .hover(move |style| style.bg(Rgba { a: 0.08, ..t.ink }))
+            .child(
+                svg()
+                    .path(mode.icon().path())
+                    .size(px(14.))
+                    .text_color(t.ink),
+            )
+            .tooltip(move |_, cx| {
+                cx.new(|cx| {
+                    if let Some(panel) = panel.upgrade() {
+                        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+                    }
+                    ThemeTooltip {
+                        panel: panel.clone(),
+                    }
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.write(
+                    |settings| {
+                        settings.theme = ThemeMode::parse(&settings.theme).next().setting().into();
+                    },
+                    cx,
+                );
+            }))
+    }
+
     fn header(&self, t: Theme, cx: &Context<Self>) -> Div {
         let close = self.lang.text(["Close settings", "关闭设置", "關閉設定"]);
         let github = self
@@ -1418,6 +1486,7 @@ impl SettingsPanel {
                         .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)))
                         .a11y_disabled(self.update_busy),
                     )
+                    .child(self.theme_button(t, cx))
                     .child(
                         title_button("github", github, IconName::Github, false, false, t)
                             .on_click(|_, _, cx| cx.open_url(updates::REPOSITORY_URL)),
@@ -1754,7 +1823,11 @@ impl SettingsPanel {
                     .items_center()
                     .bg(if on { t.ink } else { t.off })
                     .when(on, |el| el.justify_end())
-                    .child(div().size(px(13.)).rounded_full().bg(rgb(0xffffff))),
+                    .child(div().size(px(13.)).rounded_full().bg(if t.paper.r < 0.5 {
+                        t.paper
+                    } else {
+                        rgb(0xffffff)
+                    })),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.write(
@@ -1914,7 +1987,7 @@ impl SettingsPanel {
 
 impl Render for SettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::for_window(window.appearance());
+        let t = Theme::for_setting(&self.settings.theme, window.appearance());
         self.sync_reminder_inputs(window, t, cx);
         self.sync_cat_inputs(window, t, cx);
         self.sync_code_input(window, t, cx);
