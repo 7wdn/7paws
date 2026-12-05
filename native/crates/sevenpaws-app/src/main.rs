@@ -111,12 +111,7 @@ fn render_loop(
         eprintln!("[7paws] cannot set initial opacity: {err}");
     }
     let mut stats = FrameStats::new();
-    let mut last_presented: Option<(
-        sevenpaws_render::scene_render::Anim,
-        sevenpaws_render::scene_render::FacePose,
-        sevenpaws_render::scene_render::PawPose,
-        f32,
-    )> = None;
+    let mut last_presented: Option<PresentedPose> = None;
     let mut last_mouse_drawn: Option<sevenpaws_render::mouse::MousePose> = None;
     let mut last_ears_drawn: Option<sevenpaws_render::ears::EarPose> = None;
     let simulate = std::env::var_os("SEVENPAWS_TYPING_SIM").is_some();
@@ -203,38 +198,20 @@ fn render_loop(
         let busy = pose.busy(frame_start);
         let chips_changed = pose.chips.update(frame_start);
 
-        // Uniform-only frames (breathing, head turn) reuse the dynamic mesh;
-        // face/keys/paws changes rebuild it. Nothing at all is drawn when the
-        // pose is completely still.
-        let uniforms_moved = last_presented.is_none_or(|(prev, prev_face, prev_paws, _)| {
-            (prev.shear_x - anim.shear_x).abs() > 0.001
-                || (prev.fwd - anim.fwd).abs() > 0.001
-                || (prev.turn - anim.turn).abs() > 0.001
-                || (prev.tilt - anim.tilt).abs() > 0.001
-                || (prev.nod - anim.nod).abs() > 0.001
-                || (prev.breath - anim.breath).abs() > 0.002
-                || (prev_face.lid - face.lid).abs() > 0.01
-                || (prev_face.gaze_x - face.gaze_x).abs() > 0.01
-                || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
-                || (prev_face.joy - face.joy).abs() > 0.01
-                || paw_moved(prev_paws.left, paws.left)
-                || paw_moved(prev_paws.right, paws.right)
-        });
-        let face_changed = last_presented.is_none_or(|(_, prev_face, _, _)| {
-            (prev_face.lid - face.lid).abs() > 0.01
-                || (prev_face.gaze_x - face.gaze_x).abs() > 0.01
-                || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
-                || (prev_face.joy - face.joy).abs() > 0.01
-        });
-        let paws_changed = last_presented.is_none_or(|(prev, _, prev_paws, _)| {
-            paw_moved(prev_paws.left, paws.left)
-                || paw_moved(prev_paws.right, paws.right)
-                || (prev.shear_x - anim.shear_x).abs() > 0.001
-                || (prev.fwd - anim.fwd).abs() > 0.001
-                || (prev.squat - anim.squat).abs() > 0.001
-        });
-        let tail_changed = last_presented
-            .is_none_or(|(_, _, _, prev_tail)| (prev_tail - pose.tail_down).abs() > 0.004);
+        let mut frame = sevenpaws_render::scene_render::Frame {
+            anim,
+            face,
+            keys: pose.key_pose(),
+            paws,
+            tail: pose.tail(),
+            mouse,
+            ears,
+            sleep_z: pose.sleep_z(frame_start),
+            chips: &pose.chips.frame,
+            chip_dpi: 1.0,
+            rebuild: false,
+        };
+        let (pose_moved, pose_rebuild) = pose_changes(last_presented, &frame);
         let ears_changed = last_ears_drawn.is_none_or(|prev| {
             (prev.flick - ears.flick).abs() > 0.001 || (prev.relax - ears.relax).abs() > 0.001
         });
@@ -246,42 +223,21 @@ fn render_loop(
         });
         let meshes_moved = got_input
             || pose.keys_animating()
-            || uniforms_moved
-            || paws_changed
-            || tail_changed
+            || pose_moved
             || ears_changed
             || mouse_moved
             || chips_changed;
         if meshes_moved {
-            let rebuild = face_changed
-                || paws_changed
-                || tail_changed
-                || ears_changed
-                || mouse_moved
-                || got_input
-                || pose.keys_animating()
-                || last_presented.is_none();
-            let frame = sevenpaws_render::scene_render::Frame {
-                anim,
-                face,
-                keys: pose.key_pose(),
-                paws,
-                tail: pose.tail(),
-                mouse,
-                ears,
-                chips: &pose.chips.frame,
-                chip_dpi: if pose.chips.frame.is_empty() {
-                    1.0
-                } else {
-                    sevenpaws_platform::window_scale(window)
-                },
-                rebuild,
-            };
+            frame.rebuild =
+                pose_rebuild || ears_changed || mouse_moved || got_input || pose.keys_animating();
+            if !pose.chips.frame.is_empty() || frame.sleep_z.is_some() {
+                frame.chip_dpi = sevenpaws_platform::window_scale(window);
+            }
             let _ = renderer.render(&frame);
             sevenpaws_platform::set_head_hit_test(renderer.head_hit_test(anim));
-            last_presented = Some((anim, face, paws, pose.tail_down));
+            last_presented = Some(drawn_pose(last_presented, &frame));
             last_mouse_drawn = Some(mouse);
-            if rebuild {
+            if frame.rebuild {
                 last_ears_drawn = Some(ears);
             }
             frames += 1;
@@ -562,6 +518,76 @@ fn paw_moved(a: [f64; 3], b: [f64; 3]) -> bool {
     (0..3).any(|axis| (a[axis] - b[axis]).abs() > 0.002)
 }
 
+#[cfg(windows)]
+type PresentedPose = (
+    sevenpaws_render::scene_render::Anim,
+    sevenpaws_render::scene_render::FacePose,
+    sevenpaws_render::scene_render::PawPose,
+    sevenpaws_render::tail::TailPose,
+);
+
+#[cfg(windows)]
+fn pose_changes(
+    previous: Option<PresentedPose>,
+    frame: &sevenpaws_render::scene_render::Frame<'_>,
+) -> (bool, bool) {
+    let Some((prev, prev_face, prev_paws, prev_tail)) = previous else {
+        return (true, true);
+    };
+    let (anim, face, paws, tail) = (frame.anim, frame.face, frame.paws, frame.tail);
+    let face_changed = (prev_face.lid - face.lid).abs() > 0.01
+        || (prev_face.gaze_x - face.gaze_x).abs() > 0.01
+        || (prev_face.gaze_y - face.gaze_y).abs() > 0.01
+        || (prev_face.joy - face.joy).abs() > 0.01
+        || (prev_face.mouth - face.mouth).abs() > 0.01
+        || (prev_face.tongue - face.tongue).abs() > 0.01;
+    let paws_changed = paw_moved(prev_paws.left, paws.left)
+        || paw_moved(prev_paws.right, paws.right)
+        || (prev.shear_x - anim.shear_x).abs() > 0.001
+        || (prev.fwd - anim.fwd).abs() > 0.001
+        || (prev.squat - anim.squat).abs() > 0.001
+        || (prev.breath - anim.breath).abs() > 0.002
+        || (prev.bounce - anim.bounce).abs() > 0.001;
+    let tail_changed =
+        (prev_tail.down - tail.down).abs() > 0.002 || (prev_tail.wag - tail.wag).abs() > 0.002;
+    let uniforms_moved = (prev.shear_x - anim.shear_x).abs() > 0.001
+        || (prev.fwd - anim.fwd).abs() > 0.001
+        || (prev.turn - anim.turn).abs() > 0.001
+        || (prev.tilt - anim.tilt).abs() > 0.001
+        || (prev.nod - anim.nod).abs() > 0.001
+        || (prev.breath - anim.breath).abs() > 0.002
+        || (prev.bounce - anim.bounce).abs() > 0.001
+        || (prev.head_drop - anim.head_drop).abs() > 0.001
+        || (prev.squat - anim.squat).abs() > 0.001
+        || (prev.widen - anim.widen).abs() > 0.001
+        || (prev.depth - anim.depth).abs() > 0.001
+        || (prev.loaf - anim.loaf).abs() > 0.001
+        || (prev_tail.sway - tail.sway).abs() > 0.00001;
+    let rebuild = face_changed || paws_changed || tail_changed;
+    (
+        rebuild || uniforms_moved || frame.sleep_z.is_some(),
+        rebuild,
+    )
+}
+
+#[cfg(windows)]
+fn drawn_pose(
+    previous: Option<PresentedPose>,
+    frame: &sevenpaws_render::scene_render::Frame<'_>,
+) -> PresentedPose {
+    let mut drawn = (frame.anim, frame.face, frame.paws, frame.tail);
+    // Uniform-only draws must keep the last rebuilt geometry as their baseline.
+    if !frame.rebuild
+        && let Some((_, face, paws, tail)) = previous
+    {
+        drawn.1 = face;
+        drawn.2 = paws;
+        drawn.3.down = tail.down;
+        drawn.3.wag = tail.wag;
+    }
+    drawn
+}
+
 /// Turns input events into the pose extras: each hand works its paw, privacy
 /// taps strike without a key, and the cursor leans the body.
 #[cfg(windows)]
@@ -588,7 +614,9 @@ struct Pose {
     last_frame: std::time::Instant,
     last_face: std::time::Instant,
     last_input: std::time::Instant,
+    sleep_at: Option<std::time::Instant>,
     asleep: bool,
+    woke_at: Option<std::time::Instant>,
     tail_down: f32,
     sleep_after: f32,
     pending: Vec<sevenpaws_input::InputSample>,
@@ -607,6 +635,7 @@ struct Pose {
     next_act: std::time::Instant,
     nod_max: f32,
     tail_sway: f32,
+    tail_wag: f32,
     ear_flick: f32,
     loaf: f32,
     curl: f32,
@@ -644,7 +673,9 @@ impl Pose {
             last_frame: now - Duration::from_millis(16),
             last_face: now,
             last_input: now,
+            sleep_at: None,
             asleep: false,
+            woke_at: None,
             tail_down: 0.0,
             pending: Vec::new(),
             sleep_after: 300.0,
@@ -661,6 +692,7 @@ impl Pose {
             next_act: now + Duration::from_millis(7000),
             nod_max: 0.5,
             tail_sway: 0.0,
+            tail_wag: 0.0,
             ear_flick: 0.0,
             loaf: 0.0,
             curl: 0.0,
@@ -726,9 +758,48 @@ impl Pose {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(minutes as f32 * 60.0)
         };
-        if self.last_input.elapsed().as_secs_f32() < self.sleep_after {
+    }
+
+    fn wake(&mut self, at: std::time::Instant) {
+        self.last_input = self.last_input.max(at);
+        self.act = None;
+        let gap = 6000 + (at.duration_since(self.started).as_millis() % 5000) as u64;
+        self.next_act = at + Duration::from_millis(gap);
+        if self.sleep_at.take().is_some() {
             self.asleep = false;
+            self.blink_until = at + Duration::from_millis(320);
+            self.blink_at = at + Duration::from_millis(620);
+            self.woke_at = Some(at);
         }
+    }
+
+    fn wake_motion(&self, now: std::time::Instant) -> (f32, f32) {
+        let Some(at) = self.woke_at else {
+            return (0.0, 0.0);
+        };
+        let ms = now.duration_since(at).as_secs_f64() * 1000.0;
+        let w = ms / 750.0;
+        let shake = if w > 0.15 && w < 1.0 {
+            (w * 26.0).sin() * 0.16 * (1.0 - w)
+        } else {
+            0.0
+        };
+        // The negative first 150 ms is the wake-up pre-dip.
+        let e = (ms - 150.0) / 420.0;
+        let bounce = if e < 1.0 {
+            (std::f64::consts::PI * e).sin()
+        } else {
+            0.0
+        };
+        (shake as f32, bounce as f32)
+    }
+
+    fn sleep_z(&self, now: std::time::Instant) -> Option<sevenpaws_render::scene_render::SleepZ> {
+        self.sleep_at
+            .filter(|_| self.asleep)
+            .map(|at| sevenpaws_render::scene_render::SleepZ {
+                elapsed: now.duration_since(at).as_secs_f32(),
+            })
     }
 
     fn reset_keys(&mut self) {
@@ -822,17 +893,25 @@ impl Pose {
     /// Synthetic key state for the metric run; never used in production paths.
     fn simulate_key(&mut self, left_hand: bool, down: bool, now: std::time::Instant) {
         let code = if left_hand { "KeyQ" } else { "KeyP" };
-        self.key_input(code, down, now);
+        self.input_event(sevenpaws_input::InputSample {
+            event: sevenpaws_input::InputEvent::Key { code, down },
+            at: now,
+        });
     }
 
     fn busy(&self, now: std::time::Instant) -> bool {
         if self.asleep {
-            return now.duration_since(self.last_input).as_secs_f32() < self.sleep_after + 0.9;
+            return self
+                .sleep_at
+                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(900));
         }
         self.simulating
             || self.mouse.busy(now)
             || now.duration_since(self.last_key) < Duration::from_secs(3)
             || self.happy(now)
+            || self
+                .woke_at
+                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(750))
     }
 
     fn happy(&self, now: std::time::Instant) -> bool {
@@ -841,8 +920,14 @@ impl Pose {
 
     fn tail(&self) -> sevenpaws_render::tail::TailPose {
         sevenpaws_render::tail::TailPose {
-            down: self.tail_down,
-            wag: if self.act == Some("tail") { 0.9 } else { 0.0 },
+            down: if self.tail_down < 0.003 {
+                0.0
+            } else if self.tail_down > 0.997 {
+                1.0
+            } else {
+                self.tail_down
+            },
+            wag: self.tail_wag,
             sway: self.tail_sway,
         }
     }
@@ -861,6 +946,37 @@ impl Pose {
         }
     }
 
+    fn input_event(&mut self, sample: sevenpaws_input::InputSample) -> bool {
+        use sevenpaws_input::{InputEvent, InputSample};
+        let InputSample { event, at } = sample;
+        let wake = match event {
+            InputEvent::Key { code, down } => self.key_input(code, down, at) && down,
+            InputEvent::Tap { left } => {
+                let paw = if left {
+                    &mut self.right
+                } else {
+                    &mut self.left
+                };
+                let x = if paw.side_left { -0.7 } else { 0.7 };
+                paw.strike([x, 0.29, 1.35], at, None);
+                self.last_key = at;
+                self.look_offset = 0.0;
+                true
+            }
+            InputEvent::MouseMoved { .. } => true,
+            InputEvent::MouseButton { button, down } => self.mouse.button(button, down, at),
+            InputEvent::MouseWheel { direction } => {
+                self.mouse
+                    .scroll(direction, at, at.duration_since(self.started));
+                true
+            }
+        };
+        if wake {
+            self.wake(at);
+        }
+        wake
+    }
+
     fn advance(
         &mut self,
         window: sevenpaws_platform::OverlayWindow,
@@ -868,58 +984,25 @@ impl Pose {
         anim: &mut sevenpaws_render::scene_render::Anim,
         now: std::time::Instant,
     ) -> bool {
-        use sevenpaws_input::{InputEvent, InputSample};
-        use sevenpaws_render::layout;
-        let active_layout = layout::active();
+        use sevenpaws_input::InputEvent;
         let mut got_input = !self.pending.is_empty();
         let parked = std::mem::take(&mut self.pending);
         let events = parked.into_iter().chain(input.try_iter());
-        for InputSample { event, at } in events {
+        for sample in events {
             got_input = true;
-            let wake = match event {
-                InputEvent::Key { code, down } => self.key_input(code, down, at) && down,
-                InputEvent::Tap { left } => {
-                    // Left-hand tap works the screen-right paw, as in the
-                    // reference's plainTap.
-                    let paw = if left {
-                        &mut self.right
-                    } else {
-                        &mut self.left
-                    };
-                    let x = if paw.side_left { -0.7 } else { 0.7 };
-                    paw.strike([x, 0.29, 1.35], at, None);
-                    self.last_key = at;
-                    self.look_offset = 0.0;
-                    true
-                }
-                InputEvent::MouseMoved { x, y } => {
-                    if let Some((wx, wy)) = sevenpaws_platform::window_position(window) {
-                        let (w, h) = (window.width as f32, window.height as f32);
-                        let scale = sevenpaws_platform::window_scale(window);
-                        self.mouse.moved(
-                            ((x - wx) as f32 / w, (y - wy) as f32 / h),
-                            (w / scale, h / scale),
-                            active_layout,
-                            at,
-                        );
-                    }
-                    true
-                }
-                InputEvent::MouseButton { button, down } => self.mouse.button(button, down, at),
-                InputEvent::MouseWheel { direction } => {
-                    self.mouse
-                        .scroll(direction, at, at.duration_since(self.started));
-                    true
-                }
-            };
-            if wake {
-                self.last_input = at;
-                if self.asleep {
-                    self.asleep = false;
-                    self.blink_until = at + Duration::from_millis(320);
-                    self.blink_at = at + Duration::from_millis(620);
-                }
+            if let InputEvent::MouseMoved { x, y } = sample.event
+                && let Some((wx, wy)) = sevenpaws_platform::window_position(window)
+            {
+                let (w, h) = (window.width as f32, window.height as f32);
+                let scale = sevenpaws_platform::window_scale(window);
+                self.mouse.moved(
+                    ((x - wx) as f32 / w, (y - wy) as f32 / h),
+                    (w / scale, h / scale),
+                    sevenpaws_render::layout::active(),
+                    sample.at,
+                );
             }
+            self.input_event(sample);
         }
         let pet_generation = self.pet.generation;
         self.step(anim, (window.width, window.height), now);
@@ -937,16 +1020,7 @@ impl Pose {
         if pet.generation != self.pet.generation
             && let Some(at) = pet.pressed_at
         {
-            // Keyboard/mouse events may already have a newer timestamp.
-            self.last_input = self.last_input.max(at);
-            if self.asleep {
-                self.asleep = false;
-                self.blink_until = at + Duration::from_millis(320);
-                self.blink_at = at + Duration::from_millis(620);
-            }
-            self.act = None;
-            let gap = 6000 + (at.duration_since(self.started).as_millis() % 5000) as u64;
-            self.next_act = at + Duration::from_millis(gap);
+            self.wake(at);
         }
         self.pet = pet;
         let happy = self.happy(now);
@@ -966,7 +1040,10 @@ impl Pose {
         let since = |at: std::time::Instant| now.duration_since(at);
         let typing = since(self.last_key) < std::time::Duration::from_millis(3000);
         let hover = since(self.last_key) < std::time::Duration::from_millis(900);
-        self.asleep = since(self.last_input).as_secs_f32() > self.sleep_after;
+        if self.sleep_at.is_none() && since(self.last_input).as_secs_f32() > self.sleep_after {
+            self.sleep_at = Some(now);
+        }
+        self.asleep = self.sleep_at.is_some_and(|at| now > at);
         let asleep = self.asleep;
         // Paw on the mouse / whole attention on the mouse.
         let mouse_on = !asleep && self.mouse.reaching(now);
@@ -1032,6 +1109,8 @@ impl Pose {
         let squat = 1.0 - 0.3 * self.loaf - 0.2 * self.curl - 0.16 * self.low;
         anim.squat = squat;
         anim.widen = 1.0 + 0.1 * self.loaf + 0.18 * self.curl;
+        anim.depth = 1.0 + 0.08 * self.loaf + 0.16 * self.curl;
+        anim.loaf = self.loaf;
 
         // Paws: the mouse paw rests on the mouse; while typing both hover over
         // the keys; idle actions steer them to the face, chest or front desk.
@@ -1141,7 +1220,9 @@ impl Pose {
         anim.breath = self.phase.sin();
         anim.shear_x = self.shear;
         anim.fwd = self.fwd;
-        anim.head_drop = 0.018 * anim.breath - if asleep { 0.14 } else { 0.0 };
+        let (shake, bounce) = self.wake_motion(now);
+        anim.bounce = bounce;
+        anim.head_drop = 0.018 * anim.breath + 0.09 * bounce - if asleep { 0.14 } else { 0.0 };
 
         // Head: watch the cursor relative to where the head sits on screen.
         let looking = typing && since(self.last_key) < std::time::Duration::from_millis(1000);
@@ -1240,12 +1321,9 @@ impl Pose {
         self.gaze_x += (gx - self.gaze_x) * ease(9.0) as f32;
         self.gaze_y += (gy - self.gaze_y) * ease(9.0) as f32;
 
-        anim.turn = self.turn;
+        anim.turn = self.turn + shake;
         anim.nod = self.nod;
         anim.tilt = self.tilt;
-
-        // Tail: curls when asleep, loafing or curling; sways slowly; wags
-        // faster while typing or flicking.
         let tail_target = if asleep || loafing || curling {
             1.0
         } else {
@@ -1254,18 +1332,18 @@ impl Pose {
         self.tail_down += (tail_target - self.tail_down) * ease(2.6) as f32;
         let sway_idle = (t_ms / 900.0).sin() * 0.05 * (1.0 - self.tail_down as f64);
         let sway_typing = if typing {
-            (t_ms / 160.0).sin() * 0.03
+            (t_ms / 160.0).sin() * 0.02
         } else {
             0.0
         };
-        let sway_flick = if flicking {
-            (t_ms / 85.0).sin()
-                * ((1.0 - act_left / 1.4).clamp(0.0, 1.0) * std::f64::consts::PI).sin()
-                * 0.4
+        self.tail_sway = (sway_idle + sway_typing) as f32;
+        self.tail_wag = if flicking {
+            ((t_ms / 85.0).sin()
+                * ((1.0 - act_left / 1.4).clamp(0.0, 1.0) * std::f64::consts::PI).sin())
+                as f32
         } else {
             0.0
         };
-        self.tail_sway = (sway_idle + sway_typing + sway_flick) as f32;
 
         self.ear_flick = if act == Some("ear") {
             ((act_left / 0.42 * std::f64::consts::TAU).sin() * 0.28) as f32
@@ -1337,12 +1415,560 @@ mod motion_tests {
         pose
     }
 
+    fn sleeping_pose() -> Pose {
+        let mut pose = petting_pose();
+        pose.last_input = pose.started - Duration::from_secs(600);
+        pose.sleep_at = Some(pose.started - Duration::from_secs(1));
+        pose.asleep = true;
+        pose
+    }
+
+    fn frame_fixture() -> sevenpaws_render::scene_render::Frame<'static> {
+        sevenpaws_render::scene_render::Frame {
+            anim: Default::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            sleep_z: None,
+            chips: &[],
+            chip_dpi: 1.0,
+            rebuild: false,
+        }
+    }
+
+    fn presented(frame: &sevenpaws_render::scene_render::Frame<'_>) -> PresentedPose {
+        (frame.anim, frame.face, frame.paws, frame.tail)
+    }
+
     fn pet_event(pose: &Pose, side: i8, at: std::time::Instant) {
         pose.petting.lock().unwrap().event(side, at);
     }
 
     fn assert_close(actual: f32, expected: f32) {
         assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn sleep_entry_has_a_strict_threshold_and_an_awake_first_frame() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let at = |ms| pose.started + Duration::from_millis(ms);
+        let (threshold, entry, sleeping) = (at(100), at(101), at(102));
+        pose.sleep_after = 0.1;
+        pose.set_idle_actions(false);
+        pose.step(&mut anim, VIEW, threshold);
+        assert!(pose.sleep_at.is_none() && !pose.is_asleep());
+        pose.step(&mut anim, VIEW, entry);
+        assert_eq!(pose.sleep_at, Some(entry));
+        assert!(!pose.is_asleep() && !pose.busy(entry));
+        assert!(pose.sleep_z(entry).is_none());
+        pose.step(&mut anim, VIEW, entry);
+        assert!(!pose.is_asleep());
+        pose.step(&mut anim, VIEW, sleeping);
+        assert!(pose.is_asleep() && pose.busy(sleeping));
+        assert_close(pose.sleep_z(sleeping).unwrap().elapsed, 0.001);
+        assert!(pose.busy(entry + Duration::from_millis(899)));
+        let settled = entry + Duration::from_millis(900);
+        pose.step(&mut anim, VIEW, settled);
+        assert!(pose.is_asleep() && !pose.busy(settled));
+        assert_eq!(pose.sleep_at, Some(entry));
+        assert_close(pose.sleep_z(settled).unwrap().elapsed, 0.9);
+        assert_close(anim.head_drop, anim.breath * 0.018 - 0.14);
+    }
+
+    #[test]
+    fn late_sleep_threshold_changes_start_settling_at_entry_and_never_wake() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let now = pose.started + Duration::from_secs(600);
+        pose.set_idle_actions(false);
+        pose.sleep_after = 3600.0;
+        pose.step(&mut anim, VIEW, now);
+        assert!(pose.sleep_at.is_none());
+        pose.sleep_after = 60.0;
+        pose.step(&mut anim, VIEW, now);
+        assert_eq!(pose.sleep_at, Some(now));
+        assert!(!pose.is_asleep());
+        pose.step(&mut anim, VIEW, now + Duration::from_millis(1));
+        assert!(pose.is_asleep() && pose.busy(now + Duration::from_millis(1)));
+        pose.set_sleep_minutes(0);
+        assert!(pose.sleep_after.is_infinite());
+        assert_eq!(pose.sleep_at, Some(now));
+        assert!(pose.is_asleep());
+        pose.set_sleep_minutes(10);
+        pose.step(&mut anim, VIEW, now + Duration::from_millis(899));
+        assert!(pose.is_asleep() && pose.busy(now + Duration::from_millis(899)));
+        pose.step(&mut anim, VIEW, now + Duration::from_millis(900));
+        assert!(pose.is_asleep() && !pose.busy(now + Duration::from_millis(900)));
+        assert_eq!(pose.sleep_at, Some(now));
+        assert_close(
+            pose.sleep_z(now + Duration::from_millis(900))
+                .unwrap()
+                .elapsed,
+            0.9,
+        );
+        pose.set_sleep_minutes(0);
+        pose.wake(now + Duration::from_millis(901));
+        pose.step(&mut anim, VIEW, now + Duration::from_secs(10));
+        assert!(pose.sleep_at.is_none() && !pose.is_asleep());
+        assert!(pose.sleep_z(now + Duration::from_secs(10)).is_none());
+    }
+
+    #[test]
+    fn zero_sleep_minutes_never_enters_sleep() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let now = pose.started + Duration::from_secs(86_400);
+        pose.set_sleep_minutes(0);
+        pose.set_idle_actions(false);
+        pose.step(&mut anim, VIEW, now);
+        assert!(pose.sleep_after.is_infinite());
+        assert!(pose.sleep_at.is_none() && !pose.is_asleep());
+        assert!(pose.sleep_z(now).is_none() && !pose.busy(now));
+    }
+
+    #[test]
+    fn accepted_inputs_share_wake_idle_reset_and_blink_deadlines() {
+        use sevenpaws_input::{InputEvent, InputSample};
+        for event in [
+            InputEvent::Key {
+                code: "KeyA",
+                down: true,
+            },
+            InputEvent::Tap { left: true },
+            InputEvent::Tap { left: false },
+            InputEvent::MouseMoved { x: 10, y: 20 },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                down: true,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Right,
+                down: true,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Middle,
+                down: true,
+            },
+            InputEvent::MouseWheel { direction: 1 },
+            InputEvent::MouseWheel { direction: -1 },
+        ] {
+            let mut pose = sleeping_pose();
+            let start = pose.started;
+            let at = start + Duration::from_millis(40);
+            pose.privacy = matches!(event, InputEvent::Tap { .. });
+            pose.act = Some("groom");
+            pose.act_until = start + Duration::from_secs(5);
+            assert!(pose.input_event(InputSample { event, at }), "{event:?}");
+            assert_eq!(pose.last_input, at);
+            assert!(pose.sleep_at.is_none() && !pose.is_asleep());
+            assert_eq!(pose.act, None);
+            assert_eq!(pose.next_act, start + Duration::from_millis(6080));
+            assert_eq!(pose.blink_until, at + Duration::from_millis(320));
+            assert_eq!(pose.blink_at, at + Duration::from_millis(620));
+            assert_eq!(pose.woke_at, Some(at));
+        }
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            let mut pose = sleeping_pose();
+            let at = pose.started + Duration::from_millis(40);
+            pose.act = Some("groom");
+            pose.mouse.button(button, true, pose.started);
+            assert!(pose.input_event(InputSample {
+                event: InputEvent::MouseButton {
+                    button,
+                    down: false
+                },
+                at,
+            }));
+            assert_eq!(pose.last_input, at);
+            assert!(pose.sleep_at.is_none() && !pose.is_asleep());
+            assert_eq!(pose.act, None);
+            assert_eq!(pose.next_act, pose.started + Duration::from_millis(6080));
+            assert_eq!(pose.blink_until, at + Duration::from_millis(320));
+            assert_eq!(pose.blink_at, at + Duration::from_millis(620));
+            assert_eq!(pose.woke_at, Some(at));
+        }
+    }
+
+    #[test]
+    fn rejected_key_and_button_events_do_not_wake_or_reschedule() {
+        use sevenpaws_input::{InputEvent, InputSample};
+        let mut pose = sleeping_pose();
+        let start = pose.started;
+        let sleep_at = pose.sleep_at;
+        let next_act = pose.next_act;
+        for event in [
+            InputEvent::Key {
+                code: "KeyA",
+                down: false,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                down: false,
+            },
+        ] {
+            assert!(!pose.input_event(InputSample { event, at: start }));
+        }
+        pose.privacy = true;
+        assert!(!pose.input_event(InputSample {
+            event: InputEvent::Key {
+                code: "KeyA",
+                down: true
+            },
+            at: start,
+        }));
+        assert_eq!(pose.sleep_at, sleep_at);
+        assert!(pose.is_asleep() && pose.woke_at.is_none());
+        assert_eq!(pose.next_act, next_act);
+        assert_eq!(pose.last_input, start - Duration::from_secs(600));
+    }
+
+    #[test]
+    fn wakes_keep_newer_input_and_do_not_restart_existing_transients() {
+        use sevenpaws_input::{InputEvent, InputSample};
+        let mut pose = sleeping_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pose.input_event(InputSample {
+            event: InputEvent::Tap { left: true },
+            at: at(80),
+        });
+        pet_event(&pose, 1, at(40));
+        pose.step(&mut anim, VIEW, at(100));
+        assert_eq!(pose.last_input, at(80));
+        assert_eq!(pose.woke_at, Some(at(80)));
+        assert_eq!(pose.blink_until, at(400));
+        assert_eq!(pose.blink_at, at(700));
+        assert_eq!(pose.next_act, at(6080));
+        pose.act = Some("tail");
+        pose.input_event(InputSample {
+            event: InputEvent::MouseWheel { direction: 1 },
+            at: at(120),
+        });
+        assert_eq!(pose.last_input, at(120));
+        assert_eq!(pose.act, None);
+        assert_eq!(pose.next_act, at(6240));
+        assert_eq!(pose.woke_at, Some(at(80)));
+        assert_eq!(pose.blink_until, at(400));
+        assert_eq!(pose.blink_at, at(700));
+    }
+
+    #[test]
+    fn a_wake_cancels_entry_even_before_the_cached_asleep_flag() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let entry = pose.started + Duration::from_secs(1);
+        pose.sleep_after = 0.1;
+        pose.step(&mut anim, VIEW, entry);
+        assert!(pose.sleep_at.is_some() && !pose.is_asleep());
+        pose.wake(entry);
+        assert!(pose.sleep_at.is_none() && !pose.is_asleep());
+        assert_eq!(pose.woke_at, Some(entry));
+        assert_eq!(pose.blink_until, entry + Duration::from_millis(320));
+        assert_eq!(pose.blink_at, entry + Duration::from_millis(620));
+    }
+
+    #[test]
+    fn wake_shake_and_bounce_match_samples_predip_and_time_limits() {
+        let mut pose = sleeping_pose();
+        let start = pose.started;
+        assert_eq!(pose.wake_motion(start), (0.0, 0.0));
+        pose.wake(start);
+        let pi = std::f64::consts::PI;
+        for (us, shake, bounce) in [
+            (0, 0.0, -(5.0 * pi / 14.0).sin()),
+            (112_500, 0.0, (-5.0 * pi / 56.0).sin()),
+            (150_000, 5.2_f64.sin() * 0.128, 0.0),
+            (360_000, 12.48_f64.sin() * 0.0832, 1.0),
+            (570_000, 19.76_f64.sin() * 0.0384, 0.0),
+            (750_000, 0.0, 0.0),
+            (1_000_000, 0.0, 0.0),
+        ] {
+            let actual = pose.wake_motion(start + Duration::from_micros(us));
+            assert_close(actual.0, shake as f32);
+            assert_close(actual.1, bounce as f32);
+        }
+        assert_eq!(
+            pose.wake_motion(start + Duration::from_micros(112_499)).0,
+            0.0
+        );
+        assert!(
+            pose.wake_motion(start + Duration::from_micros(112_501))
+                .0
+                .abs()
+                > 0.01
+        );
+        assert!(pose.wake_motion(start + Duration::from_micros(149_999)).1 < 0.0);
+        assert!(pose.wake_motion(start + Duration::from_micros(150_001)).1 > 0.0);
+        assert_eq!(pose.woke_at, Some(start));
+    }
+
+    #[test]
+    fn wake_motion_is_added_after_head_easing_without_feeding_back() {
+        let mut pose = sleeping_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        pose.wake(start);
+        pose.turn = 0.2;
+        pose.phase = 0.7;
+        for ms in [0, 150, 360, 570, 750, 1000] {
+            let now = start + Duration::from_millis(ms);
+            pose.last_frame = now;
+            pose.step(&mut anim, VIEW, now);
+            let (shake, bounce) = pose.wake_motion(now);
+            assert_close(pose.turn, 0.2);
+            assert_close(anim.turn, 0.2 + shake);
+            assert_close(anim.bounce, bounce);
+            assert_close(anim.head_drop, anim.breath * 0.018 + bounce * 0.09);
+            assert_eq!(pose.woke_at, Some(start));
+            assert!(!pose.is_asleep());
+        }
+    }
+
+    #[test]
+    fn wake_transients_keep_frames_busy_without_key_or_mouse_activity() {
+        let mut pose = sleeping_pose();
+        let start = pose.started;
+        pose.wake(start);
+        for ms in [0, 150, 569, 570, 749] {
+            assert!(pose.busy(start + Duration::from_millis(ms)));
+        }
+        assert!(!pose.busy(start + Duration::from_millis(750)));
+        assert!(!pose.busy(start + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn loaf_and_curl_publish_width_depth_and_loaf_uniforms() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let now = pose.started;
+        pose.loaf = 0.4;
+        pose.curl = 0.5;
+        pose.step(&mut anim, VIEW, now);
+        assert_close(anim.loaf, 0.4);
+        assert_close(anim.widen, 1.13);
+        assert_close(anim.depth, 1.112);
+        assert_close(anim.squat, 0.78);
+    }
+
+    #[test]
+    fn tail_down_eases_into_sleep_and_back_and_snaps_only_at_endpoints() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pose.sleep_after = 0.1;
+        pose.set_idle_actions(false);
+        pose.step(&mut anim, VIEW, at(101));
+        assert_eq!(pose.tail().down, 0.0);
+        pose.step(&mut anim, VIEW, at(151));
+        assert_close(pose.tail_down, 1.0 - (-0.05_f32 * 2.6).exp());
+        assert_close(pose.tail().down, pose.tail_down);
+        for ms in (201..=3151).step_by(50) {
+            pose.step(&mut anim, VIEW, at(ms));
+        }
+        assert!(pose.tail_down > 0.997 && pose.tail_down < 1.0);
+        assert_eq!(pose.tail().down, 1.0);
+        let down = pose.tail_down;
+        pose.set_sleep_minutes(0);
+        pose.wake(at(3200));
+        pose.step(&mut anim, VIEW, at(3201));
+        assert_close(pose.tail_down, down * (-0.05_f32 * 2.6).exp());
+        for ms in (3251..=6051).step_by(50) {
+            pose.step(&mut anim, VIEW, at(ms));
+        }
+        assert!(pose.tail_down > 0.0 && pose.tail_down < 0.003);
+        assert_eq!(pose.tail().down, 0.0);
+        for (internal, drawn) in [(0.0029, 0.0), (0.003, 0.003), (0.997, 0.997), (0.9971, 1.0)] {
+            pose.tail_down = internal;
+            assert_eq!(pose.tail().down, drawn);
+        }
+    }
+
+    #[test]
+    fn loaf_and_curl_use_the_same_tail_down_target_and_ease_as_sleep() {
+        for act in ["loaf", "curl"] {
+            let mut pose = petting_pose();
+            let mut anim = Anim::default();
+            let now = pose.started + Duration::from_secs(5);
+            pose.sleep_after = f32::INFINITY;
+            pose.last_frame = now - Duration::from_millis(50);
+            pose.act = Some(act);
+            pose.act_until = now + Duration::from_secs(1);
+            pose.next_act = now + Duration::from_secs(60);
+            pose.step(&mut anim, VIEW, now);
+            assert_eq!(pose.act, Some(act));
+            assert_close(pose.tail_down, 1.0 - (-0.05_f32 * 2.6).exp());
+        }
+    }
+
+    #[test]
+    fn tail_wag_has_a_continuous_signed_envelope_and_zero_endpoints() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        pose.sleep_after = f32::INFINITY;
+        pose.act = Some("tail");
+        pose.act_until = start + Duration::from_millis(6400);
+        pose.next_act = start + Duration::from_secs(60);
+        let (mut positive, mut negative, mut previous) = (false, false, 0.0);
+        for ms in [5000, 5100, 5350, 5351, 5700, 6050, 6300, 6400, 6401] {
+            let now = start + Duration::from_millis(ms);
+            pose.last_frame = now;
+            pose.step(&mut anim, VIEW, now);
+            let progress = ((ms as f64 - 5000.0) / 1400.0).clamp(0.0, 1.0);
+            let expected = if ms <= 6400 {
+                assert_eq!(pose.act, Some("tail"));
+                (ms as f64 / 85.0).sin() * (progress * std::f64::consts::PI).sin()
+            } else {
+                assert_eq!(pose.act, None);
+                0.0
+            };
+            let tail = pose.tail();
+            assert_close(tail.wag, expected as f32);
+            assert_close(tail.sway, ((ms as f64 / 900.0).sin() * 0.05) as f32);
+            assert!(tail.wag.abs() <= 1.0);
+            positive |= tail.wag > 0.01;
+            negative |= tail.wag < -0.01;
+            if ms == 5351 {
+                assert!((tail.wag - previous).abs() < 0.02);
+            }
+            previous = tail.wag;
+            if matches!(ms, 5000 | 6400 | 6401) {
+                assert_close(tail.wag, 0.0);
+            }
+        }
+        assert!(positive && negative);
+    }
+
+    #[test]
+    fn root_sway_uses_internal_down_and_an_independent_point_zero_two_typing_wave() {
+        let pi = std::f64::consts::PI;
+        for (ms, down, typing) in [
+            (900.0 * pi / 2.0, 0.0, false),
+            (900.0 * pi / 2.0, 0.5, false),
+            (900.0 * pi / 2.0, 0.0029, false),
+            (900.0 * pi / 2.0, 0.9971, false),
+            (900.0 * pi / 2.0, 1.0, false),
+            (160.0 * pi / 2.0, 1.0, true),
+            (160.0 * pi * 1.5, 1.0, true),
+            (1000.0, 0.4, true),
+        ] {
+            let mut pose = petting_pose();
+            let mut anim = Anim::default();
+            let now = pose.started + Duration::from_secs_f64(ms / 1000.0);
+            pose.sleep_after = f32::INFINITY;
+            pose.set_idle_actions(false);
+            pose.last_frame = now;
+            pose.tail_down = down;
+            if typing {
+                pose.last_key = now;
+            }
+            pose.step(&mut anim, VIEW, now);
+            let expected = (ms / 900.0).sin() * 0.05 * (1.0 - f64::from(down))
+                + if typing {
+                    (ms / 160.0).sin() * 0.02
+                } else {
+                    0.0
+                };
+            assert_close(pose.tail().sway, expected as f32);
+            assert_eq!(pose.tail().wag, 0.0);
+            if down == 1.0 && typing {
+                assert_close(pose.tail().sway.abs(), 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn tail_sway_draws_uniforms_while_down_and_wag_rebuild_geometry() {
+        let mut frame = frame_fixture();
+        let prev = Some(presented(&frame));
+        assert_eq!(pose_changes(None, &frame), (true, true));
+        assert_eq!(pose_changes(prev, &frame), (false, false));
+        frame.tail.sway = 0.000005;
+        assert_eq!(pose_changes(prev, &frame), (false, false));
+        frame.tail.sway = 0.00002;
+        assert_eq!(pose_changes(prev, &frame), (true, false));
+        frame.tail.down = 0.003;
+        assert_eq!(pose_changes(prev, &frame), (true, true));
+        frame.tail.down = 0.0;
+        frame.tail.wag = -0.003;
+        assert_eq!(pose_changes(prev, &frame), (true, true));
+    }
+
+    #[test]
+    fn uniform_frames_retain_drawn_geometry_until_small_deltas_accumulate() {
+        let mut frame = frame_fixture();
+        let mut prev = Some(presented(&frame));
+        for delta in [0.001, 0.002, 0.003] {
+            frame.tail.down = delta;
+            frame.tail.wag = -delta;
+            frame.tail.sway = delta * 0.1;
+            let (moved, rebuild) = pose_changes(prev, &frame);
+            assert!(moved);
+            assert_eq!(rebuild, delta > 0.002);
+            frame.rebuild = rebuild;
+            prev = Some(drawn_pose(prev, &frame));
+            let tail = prev.unwrap().3;
+            assert_eq!(tail.down, if rebuild { delta } else { 0.0 });
+            assert_eq!(tail.wag, if rebuild { -delta } else { 0.0 });
+            assert_eq!(tail.sway, frame.tail.sway);
+        }
+    }
+
+    #[test]
+    fn sleep_z_elapsed_always_draws_without_rebuilding_still_geometry() {
+        let mut frame = frame_fixture();
+        let prev = Some(presented(&frame));
+        for elapsed in [0.0, 0.1, 0.9, 1.0, 10.0, 100.0] {
+            frame.sleep_z = Some(sevenpaws_render::scene_render::SleepZ { elapsed });
+            assert_eq!(pose_changes(prev, &frame), (true, false));
+        }
+        frame.sleep_z = None;
+        assert_eq!(pose_changes(prev, &frame), (false, false));
+    }
+
+    #[test]
+    fn all_body_uniforms_and_face_extras_participate_in_the_right_render_gate() {
+        let frame = frame_fixture();
+        let prev = Some(presented(&frame));
+        let uniform_changes: [fn(&mut Anim); 7] = [
+            |a| a.head_drop = 0.01,
+            |a| a.widen = 1.01,
+            |a| a.depth = 1.01,
+            |a| a.loaf = 0.01,
+            |a| a.turn = 0.01,
+            |a| a.nod = 0.01,
+            |a| a.tilt = 0.01,
+        ];
+        for change in uniform_changes {
+            let mut frame = frame_fixture();
+            change(&mut frame.anim);
+            assert_eq!(pose_changes(prev, &frame), (true, false));
+        }
+        let mesh_changes: [fn(&mut sevenpaws_render::scene_render::Frame<'_>); 12] = [
+            |f| f.anim.bounce = -0.1,
+            |f| f.anim.breath = 0.01,
+            |f| f.anim.squat = 0.99,
+            |f| f.anim.shear_x = 0.01,
+            |f| f.anim.fwd = 0.01,
+            |f| f.paws.left[1] += 0.01,
+            |f| f.face.lid = 0.02,
+            |f| f.face.gaze_x = 0.02,
+            |f| f.face.gaze_y = 0.02,
+            |f| f.face.joy = 0.02,
+            |f| f.face.mouth = 0.02,
+            |f| f.face.tongue = 0.02,
+        ];
+        for change in mesh_changes {
+            let mut frame = frame_fixture();
+            change(&mut frame);
+            assert_eq!(pose_changes(prev, &frame), (true, true));
+        }
     }
 
     #[test]
@@ -1388,12 +2014,10 @@ mod motion_tests {
 
     #[test]
     fn fast_taps_wake_and_cancel_idle_actions_once_per_press_generation() {
-        let mut pose = petting_pose();
+        let mut pose = sleeping_pose();
         let mut anim = Anim::default();
         let start = pose.started;
         let at = |ms| start + Duration::from_millis(ms);
-        pose.last_input = start - Duration::from_secs(600);
-        pose.asleep = true;
         pose.act = Some("groom");
         pose.act_until = at(5000);
         pet_event(&pose, -1, at(40));
@@ -1402,6 +2026,8 @@ mod motion_tests {
         assert!(!pose.is_asleep() && pose.happy(at(64)));
         assert!(!pose.pet.held);
         assert_eq!(pose.last_input, at(40));
+        assert!(pose.sleep_at.is_none());
+        assert_eq!(pose.woke_at, Some(at(40)));
         assert_eq!(pose.blink_until, at(360));
         assert_eq!(pose.blink_at, at(660));
         assert_eq!(pose.act, None);
@@ -1412,6 +2038,7 @@ mod motion_tests {
         assert_eq!(pose.blink_until, at(360));
         assert_eq!(pose.next_act, at(6080));
 
+        pose.sleep_at = Some(at(90));
         pose.asleep = true;
         pose.act = Some("ear");
         pet_event(&pose, 1, at(100));
@@ -1464,9 +2091,12 @@ mod motion_tests {
         pet_event(&pose, 1, start);
         pose.step(&mut anim, VIEW, start);
         pose.step(&mut anim, VIEW, at(50));
-        let (nod, tilt) = (anim.nod, anim.tilt);
         pose.step(&mut anim, VIEW, at(101));
-        assert!(pose.is_asleep() && pose.happy(at(101)));
+        assert_eq!(pose.sleep_at, Some(at(101)));
+        assert!(!pose.is_asleep());
+        let (nod, tilt) = (anim.nod, anim.tilt);
+        pose.step(&mut anim, VIEW, at(151));
+        assert!(pose.is_asleep() && pose.happy(at(151)));
         assert_close(
             anim.nod,
             nod + (0.5 - nod) * (1.0 - (-0.05_f32 * 6.0).exp()),
@@ -1475,7 +2105,7 @@ mod motion_tests {
             anim.tilt,
             tilt + (0.16 - tilt) * (1.0 - (-0.05_f32 * 5.0).exp()),
         );
-        assert!(pose.face(at(101)).lid > 0.96);
+        assert!(pose.face(at(151)).lid > 0.96);
         pose.step(&mut anim, VIEW, at(2000));
         assert!(pose.is_asleep() && pose.pet.held && pose.happy(at(2000)));
         assert!(
@@ -1631,12 +2261,16 @@ mod motion_tests {
         assert!(pose.happy(at(919)) && !pose.pet.held);
         check(&pose, at(919), false);
         pose.sleep_after = 0.1;
+        pose.sleep_at = Some(at(918));
         pose.step(&mut anim, VIEW, at(919));
         assert!(pose.is_asleep() && pose.happy(at(919)));
         check(&pose, at(919), true);
-        pose.sleep_after = f32::INFINITY;
+        pose.set_sleep_minutes(0);
         pose.step(&mut anim, VIEW, at(920));
-        assert!(!pose.happy(at(920)));
+        assert!(!pose.happy(at(920)) && pose.is_asleep());
+        check(&pose, at(920), true);
+        pose.wake(at(920));
+        pose.step(&mut anim, VIEW, at(920));
         check(&pose, at(920), false);
     }
 
@@ -1816,9 +2450,12 @@ fn run_shot(path: String) {
         nod: parse_float("--nod").unwrap_or(0.0),
         tilt: parse_float("--tilt").unwrap_or(0.0),
         breath: parse_float("--breath").unwrap_or(0.0),
+        bounce: parse_float("--bounce").unwrap_or(0.0),
         head_drop: parse_float("--head-drop").unwrap_or(0.0),
         squat: parse_float("--squat").unwrap_or(1.0),
         widen: parse_float("--widen").unwrap_or(1.0),
+        depth: parse_float("--depth").unwrap_or(1.0),
+        loaf: parse_float("--loaf").unwrap_or(0.0),
     };
     let mut face = sevenpaws_render::scene_render::FacePose {
         lid: parse_float("--lid").unwrap_or(0.0),
@@ -1834,12 +2471,15 @@ fn run_shot(path: String) {
             "loaf" => {
                 anim.squat = 0.7;
                 anim.widen = 1.1;
+                anim.depth = 1.08;
+                anim.loaf = 1.0;
                 anim.turn = 0.1;
                 anim.nod = 0.1;
             }
             "curl" => {
                 anim.squat = 0.8;
                 anim.widen = 1.18;
+                anim.depth = 1.16;
                 anim.turn = -0.14;
                 anim.nod = 0.2;
                 anim.tilt = 0.1;
@@ -1912,7 +2552,7 @@ fn run_shot(path: String) {
     let tail_pose = sevenpaws_render::tail::TailPose {
         down: parse_float("--tail-down").unwrap_or(0.0),
         wag: parse_float("--tail-wag").unwrap_or(0.0),
-        sway: 0.0,
+        sway: parse_float("--tail-sway").unwrap_or(0.0),
     };
     let pixels = renderer.render(&sevenpaws_render::scene_render::Frame {
         anim,
@@ -1922,6 +2562,8 @@ fn run_shot(path: String) {
         tail: tail_pose,
         mouse: sevenpaws_render::mouse::MousePose::default(),
         ears: sevenpaws_render::ears::EarPose::default(),
+        sleep_z: parse_float("--sleep-z")
+            .map(|elapsed| sevenpaws_render::scene_render::SleepZ { elapsed }),
         chips: chip.as_slice(),
         chip_dpi: 1.0,
         rebuild: true,

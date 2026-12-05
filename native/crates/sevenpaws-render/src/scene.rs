@@ -50,6 +50,7 @@ pub enum Part {
 pub const GROUP_STATIC: u32 = 0;
 pub const GROUP_CAT: u32 = 3;
 pub const GROUP_HEAD: u32 = 4;
+pub const GROUP_TAIL: u32 = 5;
 
 #[derive(Debug, Default)]
 pub struct Scene {

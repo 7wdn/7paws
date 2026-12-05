@@ -6,6 +6,7 @@ struct Uniforms {
     head: vec4<f32>,
     /// head rotation pivot (world), w: body widen
     pivot: vec4<f32>,
+    motion: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -38,9 +39,9 @@ fn vs_main(in: VertexIn) -> VertexOut {
     // The body shears — its base stays planted — and breathes about the desk.
     if (in.group == 3u) {
         p = vec3<f32>(
-            p.x * widen + sx * p.y,
-            p.y * squat * (1.0 - fwd * fwd * 0.35) * (1.0 + 0.012 * breath),
-            p.z * widen + fwd * p.y,
+            p.x * (widen + 0.012 * (1.0 + u.motion.z) * breath - 0.03 * u.motion.x) + sx * p.y,
+            p.y * squat * (1.0 - fwd * fwd * 0.35) * (1.0 + 0.012 * breath + 0.05 * u.motion.x),
+            p.z * (u.motion.y + 0.02 * breath) + fwd * p.y,
         );
     }
 
@@ -71,6 +72,13 @@ fn vs_main(in: VertexIn) -> VertexOut {
         // Same vertical squash as the body, so the skull keeps the neck covered.
         q.y *= squash;
         p = q + center;
+    }
+
+    if (in.group == 5u) {
+        let q = p - vec3<f32>(0.0, 0.0, 0.08);
+        let c = cos(u.motion.w);
+        let s = sin(u.motion.w);
+        p = vec3<f32>(q.x * c - q.y * s, q.x * s + q.y * c, q.z) + vec3<f32>(0.0, 0.0, 0.08);
     }
 
     var out: VertexOut;

@@ -23,6 +23,8 @@ pub mod mouse;
 mod readback;
 mod scene;
 pub mod scene_render;
+#[cfg(any(windows, test))]
+mod sleep_z;
 pub mod tail;
 pub mod texture;
 

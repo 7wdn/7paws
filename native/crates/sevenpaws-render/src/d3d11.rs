@@ -40,6 +40,7 @@ cbuffer Uniforms : register(b0) {
     float4 body;   // x: sideways shear, y: forward shear, z: breath, w: squat
     float4 head;   // x: turn, y: nod, z: tilt, w: head drop
     float4 pivot;  // head rotation pivot (world), w: body widen
+    float4 motion;
     float opacity;
 };
 
@@ -61,9 +62,9 @@ VSOut vs_main(VSIn input) {
     float3 p = input.position;
     // Body: shear about the desk line plus breathing.
     if (input.group == 3u) {
-        p = float3(p.x * pivot.w + body.x * p.y,
-                   p.y * body.w * (1.0 - body.y * body.y * 0.35) * (1.0 + 0.012 * body.z),
-                   p.z * pivot.w + body.y * p.y);
+        p = float3(p.x * (pivot.w + 0.012 * (1.0 + motion.z) * body.z - 0.03 * motion.x) + body.x * p.y,
+                   p.y * body.w * (1.0 - body.y * body.y * 0.35) * (1.0 + 0.012 * body.z + 0.05 * motion.x),
+                   p.z * (motion.y + 0.02 * body.z) + body.y * p.y);
     }
     // Head: rides the sheared body but rotates rigidly about its own centre,
     // tilt then turn then nod (the reference's Euler XYZ order).
@@ -84,6 +85,12 @@ VSOut vs_main(VSIn input) {
         q = float3(q.x, q.y * cx - q.z * sxr, q.y * sxr + q.z * cx);
         q.y *= squash;
         p = q + center;
+    }
+    if (input.group == 5u) {
+        float3 q = p - float3(0.0, 0.0, 0.08);
+        float c = cos(motion.w);
+        float s = sin(motion.w);
+        p = float3(q.x * c - q.y * s, q.x * s + q.y * c, q.z) + float3(0.0, 0.0, 0.08);
     }
     VSOut output;
     output.clip = mul(view_proj, float4(p, 1.0));
@@ -119,12 +126,13 @@ struct Uniforms {
     body: [f32; 4],
     head: [f32; 4],
     pivot: [f32; 4],
+    motion: [f32; 4],
     opacity: f32,
     _padding: [f32; 3],
 }
 
 impl Uniforms {
-    fn new(width: u32, height: u32, anim: Anim, opacity: f32) -> Self {
+    fn new(width: u32, height: u32, anim: Anim, sway: f32, opacity: f32) -> Self {
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
             body: [anim.shear_x, anim.fwd, anim.breath, anim.squat],
@@ -135,6 +143,7 @@ impl Uniforms {
                 scene::HEAD_PIVOT[2],
                 anim.widen,
             ],
+            motion: [anim.bounce, anim.depth, anim.loaf, sway],
             opacity,
             _padding: [0.0; 3],
         }
@@ -503,7 +512,7 @@ impl SceneRenderer {
                     .map_err(|err| format!("constant buffer failed: {err}"))?;
                 buffer.ok_or("constant buffer missing")?
             };
-            let initial_uniforms = Uniforms::new(width, height, Anim::default(), 1.0);
+            let initial_uniforms = Uniforms::new(width, height, Anim::default(), 0.0, 1.0);
             let uniform_bytes = bytemuck::bytes_of(&initial_uniforms);
             context.UpdateSubresource(
                 &uniform_buffer,
@@ -755,7 +764,13 @@ impl SceneRenderer {
         };
         // Safety: every handle was created by this renderer on the same device.
         unsafe {
-            let uniforms = Uniforms::new(self.width, self.height, frame.anim, opacity);
+            let uniforms = Uniforms::new(
+                self.width,
+                self.height,
+                frame.anim,
+                frame.tail.sway,
+                opacity,
+            );
             let uniform = bytemuck::bytes_of(&uniforms);
             self.context.UpdateSubresource(
                 &self.uniform_buffer,
@@ -867,7 +882,7 @@ impl SceneRenderer {
                 );
             }
 
-            if !frame.chips.is_empty() {
+            if !frame.chips.is_empty() || frame.sleep_z.is_some() || self.chip_draw.is_some() {
                 let draw = self.chip_draw.get_or_insert_with(|| {
                     KeyChipDraw::new(&self.device).inspect_err(|err| eprintln!("[7paws] {err}"))
                 });
@@ -933,6 +948,7 @@ impl SceneRenderer {
             frame.anim.fwd,
             frame.anim.breath,
             frame.anim.squat,
+            frame.anim.bounce,
         ));
         dynamic.extend(&tail::build(frame.tail));
         dynamic.extend(&mouse::build(frame.mouse));
@@ -1245,7 +1261,452 @@ fn create_swap_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_render::{Frame, KeyChip};
+    use crate::scene_render::{Frame, KeyChip, SleepZ};
+
+    fn frame<'a>() -> Frame<'a> {
+        Frame {
+            anim: Anim::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            chips: &[],
+            chip_dpi: 1.0,
+            sleep_z: None,
+            rebuild: true,
+        }
+    }
+
+    #[test]
+    fn motion_uniform_follows_pivot_and_does_not_change_head_pose() {
+        let anim = Anim {
+            bounce: 0.7,
+            depth: 0.8,
+            loaf: 0.4,
+            head_drop: 0.09 * 0.7,
+            ..Default::default()
+        };
+        let uniforms = Uniforms::new(660, 480, anim, -0.3, 0.6);
+        assert_eq!(uniforms.motion, [0.7, 0.8, 0.4, -0.3]);
+        assert_eq!(
+            uniforms.head,
+            [anim.turn, anim.nod, anim.tilt, anim.head_drop]
+        );
+        assert_eq!(uniforms.opacity, 0.6);
+        assert_eq!(std::mem::offset_of!(Uniforms, pivot), 96);
+        assert_eq!(std::mem::offset_of!(Uniforms, motion), 112);
+        assert_eq!(std::mem::offset_of!(Uniforms, opacity), 128);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 144);
+    }
+
+    fn isolated_triangle_renderer(group: u32, positions: [[f32; 3]; 3]) -> SceneRenderer {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_INDEX_BUFFER, D3D11_BIND_VERTEX_BUFFER,
+        };
+        let mut renderer = SceneRenderer::new(660, 480).unwrap();
+        let mut scene = Scene::default();
+        scene.positions.extend(positions);
+        scene.colors.extend([[0.8, 0.2, 0.6]; 3]);
+        scene.groups.extend([group; 3]);
+        scene.coat_uvs.extend([UNTEXTURED; 3]);
+        scene.indices.extend([0, 1, 2]);
+        renderer.geometry = Geometry::upload(&renderer.device, scene, 660, 480).unwrap();
+        let degenerate = Vertex {
+            position: [0.0, -100.0, 0.0],
+            color: [0.0; 3],
+            group: scene::GROUP_STATIC,
+            coat_uv: UNTEXTURED,
+        };
+        unsafe {
+            renderer.face_vertex_buffer = Some(
+                create_buffer(&renderer.device, &[degenerate], D3D11_BIND_VERTEX_BUFFER).unwrap(),
+            );
+            renderer.face_index_buffer = Some(
+                create_buffer(&renderer.device, &[0_u32; 3], D3D11_BIND_INDEX_BUFFER).unwrap(),
+            );
+        }
+        renderer.dyn_front_count = 3;
+        renderer
+    }
+
+    fn assert_projected_triangle(pixels: &[u8], positions: [[f32; 3]; 3]) {
+        let projected = positions.map(|p| {
+            let clip = scene::view_proj(660, 480) * glam::Vec3::from_array(p).extend(1.0);
+            [
+                (clip.x / clip.w + 1.0) * 330.0,
+                (1.0 - clip.y / clip.w) * 240.0,
+            ]
+        });
+        let expected = [
+            projected.iter().map(|p| p[0]).fold(f32::MAX, f32::min),
+            projected.iter().map(|p| p[1]).fold(f32::MAX, f32::min),
+            projected.iter().map(|p| p[0]).fold(f32::MIN, f32::max),
+            projected.iter().map(|p| p[1]).fold(f32::MIN, f32::max),
+        ];
+        let mut actual = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let mut covered = 0;
+        for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] > 0 {
+                let (x, y) = ((i % 660) as f32, (i / 660) as f32);
+                actual[0] = actual[0].min(x);
+                actual[1] = actual[1].min(y);
+                actual[2] = actual[2].max(x + 1.0);
+                actual[3] = actual[3].max(y + 1.0);
+                covered += 1;
+            }
+        }
+        assert!(covered > 100);
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < 1.5,
+                "pixel bound {actual} != projected {expected}"
+            );
+        }
+        let x = (projected.iter().map(|p| p[0]).sum::<f32>() / 3.0) as usize;
+        let y = (projected.iter().map(|p| p[1]).sum::<f32>() / 3.0) as usize;
+        assert_eq!(pixels.as_chunks::<4>().0[y * 660 + x], [153, 51, 204, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn body_horizontal_depth_breathing_and_bounce_match_exact_gpu_contract() {
+        let positions = [[-1.8, 0.25, 2.6], [1.7, 0.45, 2.4], [0.9, 2.35, 2.8]];
+        let mut renderer = isolated_triangle_renderer(scene::GROUP_CAT, positions);
+        let mut frame = frame();
+        frame.rebuild = false;
+        let baseline = renderer.render(&frame);
+        assert_projected_triangle(&baseline, positions);
+        for anim in [
+            Anim {
+                breath: 1.0,
+                loaf: 1.0,
+                ..Default::default()
+            },
+            Anim {
+                breath: -1.0,
+                ..Default::default()
+            },
+            Anim {
+                depth: 0.8,
+                ..Default::default()
+            },
+            Anim {
+                bounce: 0.9,
+                ..Default::default()
+            },
+            Anim {
+                bounce: -0.6,
+                depth: 1.12,
+                widen: 1.08,
+                squat: 0.83,
+                fwd: 0.14,
+                shear_x: -0.18,
+                loaf: 1.0,
+                breath: 0.6,
+                ..Default::default()
+            },
+        ] {
+            frame.anim = anim;
+            let pixels = renderer.render(&frame);
+            assert_ne!(pixels, baseline);
+            let transformed = positions.map(|p| {
+                [
+                    p[0] * (anim.widen + 0.012 * (1.0 + anim.loaf) * anim.breath
+                        - 0.03 * anim.bounce)
+                        + anim.shear_x * p[1],
+                    p[1] * anim.squat
+                        * (1.0 - anim.fwd * anim.fwd * 0.35)
+                        * (1.0 + 0.012 * anim.breath + 0.05 * anim.bounce),
+                    p[2] * (anim.depth + 0.02 * anim.breath) + anim.fwd * p[1],
+                ]
+            });
+            assert_projected_triangle(&pixels, transformed);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn tail_gpu_rotation_uses_cat_origin_not_the_hip_or_body_transform() {
+        let positions = [[0.3, 0.36, -0.67], [1.7, 0.7, -0.27], [1.2, 0.2, 0.5]];
+        let mut renderer = isolated_triangle_renderer(scene::GROUP_TAIL, positions);
+        let mut frame = frame();
+        frame.rebuild = false;
+        frame.anim = Anim {
+            shear_x: -0.5,
+            fwd: 0.3,
+            squat: 0.5,
+            widen: 1.5,
+            depth: 0.6,
+            breath: 1.0,
+            bounce: 1.0,
+            loaf: 1.0,
+            ..Default::default()
+        };
+        for sway in [0.0, -0.4, 0.35] {
+            frame.tail.sway = sway;
+            let (s, c) = sway.sin_cos();
+            let transformed = positions.map(|p| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]]);
+            assert_projected_triangle(&renderer.render(&frame), transformed);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn sleep_z_only_floats_fades_and_clears_without_changing_hit_geometry() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = frame();
+        frame.chip_dpi = 2.0;
+        let baseline = renderer.render(&frame);
+        assert!(renderer.chip_draw.is_none());
+        let regions = renderer.hit_regions().to_vec();
+        let head = renderer.head_hit_test(frame.anim);
+        let dynamic_vertices = renderer.face_vertex_buffer.clone().unwrap();
+        let dynamic_indices = renderer.face_index_buffer.clone().unwrap();
+        frame.rebuild = false;
+        frame.sleep_z = Some(SleepZ { elapsed: 0.0 });
+        let initial = renderer.render(&frame);
+        assert_ne!(initial, baseline);
+        let (resources, count) = renderer
+            .chip_draw
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .cache_snapshot();
+        assert_eq!(count, 9 * 6);
+        let changed_transparent: Vec<_> = initial
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(baseline.as_chunks::<4>().0)
+            .filter(|(with, before)| before[3] == 0 && with[3] > 0)
+            .collect();
+        assert!(changed_transparent.len() > 50);
+        assert!(
+            changed_transparent
+                .iter()
+                .all(|(p, _)| p[3] <= 142 && p[2] <= p[3])
+        );
+        assert!(!initial.as_chunks::<4>().0.contains(&[246, 253, 255, 255]));
+        frame.sleep_z = Some(SleepZ { elapsed: 1.2 });
+        let peak = renderer.render(&frame);
+        assert_ne!(peak, initial);
+        assert!(peak.as_chunks::<4>().0.contains(&[168, 230, 247, 255]));
+        assert!(
+            peak.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(baseline.as_chunks::<4>().0)
+                .any(|(p, before)| before[3] == 0 && p[3] > 142)
+        );
+        frame.sleep_z = Some(SleepZ { elapsed: 1.8 });
+        let later = renderer.render(&frame);
+        assert_ne!(later, peak);
+        assert_ne!(later, initial);
+        assert_eq!(
+            renderer
+                .chip_draw
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .cache_snapshot()
+                .0,
+            resources
+        );
+        assert_eq!(
+            renderer.face_vertex_buffer.as_ref().unwrap(),
+            &dynamic_vertices
+        );
+        assert_eq!(
+            renderer.face_index_buffer.as_ref().unwrap(),
+            &dynamic_indices
+        );
+        let sleeping_head = renderer.head_hit_test(frame.anim);
+        assert!(Arc::ptr_eq(&head.meshes[0], &sleeping_head.meshes[0]));
+        assert!(Arc::ptr_eq(&head.meshes[1], &sleeping_head.meshes[1]));
+        assert_eq!(head.bounds, sleeping_head.bounds);
+        assert_eq!(renderer.hit_regions(), regions);
+        frame.sleep_z = None;
+        assert_eq!(renderer.render(&frame), baseline);
+        assert_eq!(
+            renderer
+                .chip_draw
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .cache_snapshot(),
+            (resources, 0)
+        );
+        frame.sleep_z = Some(SleepZ { elapsed: 0.0 });
+        assert_eq!(renderer.render(&frame), initial);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn sleep_z_opacity_is_premultiplied_and_colored_capture_forces_full_opacity() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = frame();
+        frame.chip_dpi = 1.5;
+        let baseline = renderer.render(&frame);
+        frame.rebuild = false;
+        frame.sleep_z = Some(SleepZ { elapsed: 1.2 });
+        let full = renderer.render(&frame);
+        renderer.set_opacity(0.25).unwrap();
+        let faded = renderer.render(&frame);
+        assert!(
+            faded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3].iter().all(|c| *c <= p[3]))
+        );
+        let mut compared = 0;
+        for ((full, faded), baseline) in full
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(faded.as_chunks::<4>().0)
+            .zip(baseline.as_chunks::<4>().0)
+        {
+            if baseline[3] == 0 && full[3] > 0 {
+                for (&a, &b) in full.iter().zip(faded) {
+                    assert!(
+                        (f32::from(a) * 0.25 - f32::from(b)).abs() <= 2.0,
+                        "{full:?} -> {faded:?}"
+                    );
+                }
+                compared += 1;
+            }
+        }
+        assert!(compared > 50);
+        renderer.set_opacity(0.0).unwrap();
+        assert!(renderer.render(&frame).iter().all(|&v| v == 0));
+        renderer.set_opacity(0.25).unwrap();
+        for (color, corner) in [
+            (0x00ff00, [0, 255, 0, 255]),
+            (0x0000ff, [255, 0, 0, 255]),
+            (0xff00ff, [255, 0, 255, 255]),
+        ] {
+            renderer.set_capture_background(Some(color));
+            let capture = renderer.render(&frame);
+            assert_eq!(&capture[..4], &corner);
+            assert!(capture.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            renderer.set_opacity(0.9).unwrap();
+            assert_eq!(renderer.render(&frame), capture);
+            frame.sleep_z = None;
+            let awake_capture = renderer.render(&frame);
+            assert_ne!(capture, awake_capture);
+            frame.sleep_z = Some(SleepZ { elapsed: 1.2 });
+            renderer.set_opacity(0.25).unwrap();
+        }
+        renderer.set_capture_background(None);
+        assert_eq!(renderer.render(&frame), faded);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn maximum_key_chips_and_sleep_glyphs_render_together() {
+        let chips = vec![
+            KeyChip {
+                label: "Z",
+                anchor: [0.0, 1.0],
+                rise: 0.0,
+                scale: 1.0,
+                opacity: 1.0
+            };
+            crate::scene_render::MAX_KEY_CHIPS + 1
+        ];
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = frame();
+        frame.chips = &chips;
+        frame.sleep_z = Some(SleepZ { elapsed: 0.6 });
+        let pixels = renderer.render(&frame);
+        assert_eq!(pixels.len(), 396 * 288 * 4);
+        assert_eq!(
+            renderer
+                .chip_draw
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .cache_snapshot()
+                .1,
+            (128 + 9) * 6
+        );
+        assert!(pixels.as_chunks::<4>().0.contains(&[246, 253, 255, 255]));
+    }
+
+    fn buffer_bytes(renderer: &SceneRenderer, buffer: &ID3D11Buffer) -> Vec<u8> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        unsafe {
+            let mut desc = D3D11_BUFFER_DESC::default();
+            buffer.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            renderer
+                .device
+                .CreateBuffer(&desc, None, Some(&mut staging))
+                .unwrap();
+            let staging = staging.unwrap();
+            renderer.context.CopyResource(&staging, buffer);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            renderer
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let bytes =
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), desc.ByteWidth as usize)
+                    .to_vec();
+            renderer.context.Unmap(&staging, 0);
+            bytes
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn tail_root_sway_changes_pixels_with_unchanged_dynamic_buffers_and_head_cache() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = frame();
+        for down in [0.0, 1.0] {
+            frame.tail.down = down;
+            frame.tail.sway = 0.0;
+            frame.rebuild = true;
+            let baseline = renderer.render(&frame);
+            let vertex_buffer = renderer.face_vertex_buffer.clone().unwrap();
+            let index_buffer = renderer.face_index_buffer.clone().unwrap();
+            let vertices = buffer_bytes(&renderer, &vertex_buffer);
+            let indices = buffer_bytes(&renderer, &index_buffer);
+            let head = renderer.head_hit_test(frame.anim);
+            let tail = tail::build(frame.tail);
+            assert!(tail.groups.iter().all(|&group| group == scene::GROUP_TAIL));
+            frame.rebuild = false;
+            for sway in [-0.4, 0.35] {
+                frame.tail.sway = sway;
+                assert_ne!(renderer.render(&frame), baseline);
+                assert_eq!(
+                    renderer.face_vertex_buffer.as_ref().unwrap(),
+                    &vertex_buffer
+                );
+                assert_eq!(renderer.face_index_buffer.as_ref().unwrap(), &index_buffer);
+                assert_eq!(buffer_bytes(&renderer, &vertex_buffer), vertices);
+                assert_eq!(buffer_bytes(&renderer, &index_buffer), indices);
+                let moved = tail::build(frame.tail);
+                assert_eq!(tail.positions, moved.positions);
+                assert_eq!(tail.indices, moved.indices);
+                let moved_head = renderer.head_hit_test(frame.anim);
+                assert!(Arc::ptr_eq(&head.meshes[1], &moved_head.meshes[1]));
+                assert_eq!(head.bounds, moved_head.bounds);
+            }
+            frame.tail.sway = 0.0;
+            assert_eq!(renderer.render(&frame), baseline);
+        }
+    }
 
     #[test]
     #[ignore = "requires a Windows hardware adapter"]
@@ -1261,6 +1722,7 @@ mod tests {
             ears: Default::default(),
             chips: &[],
             chip_dpi: 1.0,
+            sleep_z: None,
             rebuild: true,
         };
         renderer.render(&frame);
@@ -1322,6 +1784,7 @@ mod tests {
             ears: Default::default(),
             chips: &[],
             chip_dpi: 1.0,
+            sleep_z: None,
             rebuild: true,
         };
         renderer.set_opacity(0.1).unwrap();
@@ -1371,6 +1834,7 @@ mod tests {
             ears: Default::default(),
             chips: &[],
             chip_dpi: 1.0,
+            sleep_z: None,
             rebuild: true,
         };
         let baseline = renderer.render(&frame);
@@ -1431,6 +1895,7 @@ mod tests {
             ears: Default::default(),
             chips: &[],
             chip_dpi: 1.0,
+            sleep_z: None,
             rebuild: true,
         };
         let mut prior = Vec::new();
@@ -1481,6 +1946,7 @@ mod tests {
             ears: Default::default(),
             chips: &[],
             chip_dpi: 1.0,
+            sleep_z: None,
             rebuild: true,
         };
         let before = renderer.render(&frame);
@@ -1530,6 +1996,7 @@ mod tests {
             ears: Default::default(),
             chips: &[],
             chip_dpi: 1.0,
+            sleep_z: None,
             rebuild: true,
         };
 

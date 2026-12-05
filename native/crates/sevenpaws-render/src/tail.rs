@@ -6,7 +6,7 @@ use glam::{Mat4, Vec3};
 use crate::DynamicMesh;
 use crate::geometry;
 use crate::math;
-use crate::scene::GROUP_STATIC;
+use crate::scene::GROUP_TAIL;
 
 /// Resting curve, grown out of the hip.
 pub const UP: [[f64; 3]; 6] = [
@@ -69,18 +69,7 @@ pub fn build(pose: TailPose) -> DynamicMesh {
         point[1] += (pose.wag as f64).abs() * 0.05 * tip;
     }
 
-    // Idle sway rotates the whole tail around the hip.
-    if pose.sway != 0.0 {
-        let (sin, cos) = (pose.sway as f64).sin_cos();
-        let root = [0.3f64, 0.36, -0.75];
-        for point in &mut points {
-            let dx = point[0] - root[0];
-            let dy = point[1] - root[1];
-            point[0] = root[0] + dx * cos - dy * sin;
-            point[1] = root[1] + dx * sin + dy * cos;
-        }
-    }
-
+    // Whole-tail sway is applied by the shader so idle movement reuses this mesh.
     let path = |t: f64| geometry::catmull_rom_point(&points, t, 0.5);
     let radius = |t: f64| 0.16 * TAIL_K * (1.0 + 0.7 * (1.0 - math::smooth(0.0, 0.16, t)).powi(2));
     let samples = geometry::sample_curve(path, radius, 48);
@@ -91,7 +80,7 @@ pub fn build(pose: TailPose) -> DynamicMesh {
         &mesh,
         Mat4::from_translation(Vec3::new(0.0, 0.0, 0.08)),
         crate::coat::active().tail,
-        GROUP_STATIC,
+        GROUP_TAIL,
     );
     dynamic
 }
@@ -115,6 +104,70 @@ mod tests {
             down_top < up_top - 0.3,
             "curled tail should lie much lower: {down_top} vs {up_top}"
         );
+    }
+
+    #[test]
+    fn sway_uses_the_tail_shader_group_without_rebuilding_geometry() {
+        let rest = build(TailPose::default());
+        for sway in [-0.05, 0.05] {
+            let swayed = build(TailPose {
+                sway,
+                ..TailPose::default()
+            });
+            assert_eq!(swayed.positions, rest.positions);
+            assert_eq!(swayed.indices, rest.indices);
+            assert!(swayed.groups.iter().all(|&group| group == GROUP_TAIL));
+        }
+    }
+
+    #[test]
+    fn curled_centerline_moves_continuously_and_keeps_the_root_planted() {
+        let ring_center = |mesh: &DynamicMesh, ring: usize| {
+            let mut center = [0.0_f32; 3];
+            for point in &mesh.positions[ring * 14..(ring + 1) * 14] {
+                for axis in 0..3 {
+                    center[axis] += point[axis] / 14.0;
+                }
+            }
+            center
+        };
+        let mut prior = build(TailPose::default());
+        let root = ring_center(&prior, 0);
+        for frame in 1..=120 {
+            let current = build(TailPose {
+                down: frame as f32 / 120.0,
+                ..TailPose::default()
+            });
+            assert!(
+                current
+                    .positions
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite())
+            );
+            for (actual, expected) in ring_center(&current, 0).into_iter().zip(root) {
+                assert!((actual - expected).abs() < 0.000001);
+            }
+            for ring in 0..=48 {
+                let before = Vec3::from_array(ring_center(&prior, ring));
+                let after = Vec3::from_array(ring_center(&current, ring));
+                assert!(before.distance(after) < 0.03, "frame {frame}, ring {ring}");
+            }
+            prior = current;
+        }
+    }
+
+    #[test]
+    fn tip_wag_does_not_move_the_first_two_curve_segments() {
+        let rest = build(TailPose::default());
+        for wag in [-1.0, 1.0] {
+            let moved = build(TailPose {
+                wag,
+                ..TailPose::default()
+            });
+            assert_eq!(&rest.positions[..19 * 14], &moved.positions[..19 * 14]);
+            assert_ne!(rest.positions[48 * 14], moved.positions[48 * 14]);
+        }
     }
 
     #[test]

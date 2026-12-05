@@ -25,16 +25,18 @@ struct Uniforms {
     body: [f32; 4],
     head: [f32; 4],
     pivot: [f32; 4],
+    motion: [f32; 4],
 }
 
 impl Uniforms {
-    fn new(width: u32, height: u32, anim: Anim) -> Self {
+    fn new(width: u32, height: u32, anim: Anim, sway: f32) -> Self {
         let [x, y, z] = scene::HEAD_PIVOT;
         Self {
             view_proj: scene::view_proj(width, height).to_cols_array_2d(),
             body: [anim.shear_x, anim.fwd, anim.breath, anim.squat],
             head: [anim.turn, anim.nod, anim.tilt, anim.head_drop],
             pivot: [x, y, z, anim.widen],
+            motion: [anim.bounce, anim.depth, anim.loaf, sway],
         }
     }
 }
@@ -133,7 +135,7 @@ impl SceneRenderer {
         queue.write_buffer(
             &uniform_buffer,
             0,
-            bytemuck::bytes_of(&Uniforms::new(width, height, Anim::default())),
+            bytemuck::bytes_of(&Uniforms::new(width, height, Anim::default(), 0.0)),
         );
 
         let coat_view = upload_coat(&device, &queue, &CoatTexture::new(&coat));
@@ -353,7 +355,12 @@ impl SceneRenderer {
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
-            bytemuck::bytes_of(&Uniforms::new(self.width, self.height, frame.anim)),
+            bytemuck::bytes_of(&Uniforms::new(
+                self.width,
+                self.height,
+                frame.anim,
+                frame.tail.sway,
+            )),
         );
 
         let mut encoder = self
@@ -504,4 +511,29 @@ fn upload_coat(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_uniform_follows_pivot_and_leaves_head_drop_unchanged() {
+        let anim = Anim {
+            bounce: 0.7,
+            depth: 0.8,
+            loaf: 0.4,
+            head_drop: 0.09 * 0.7,
+            ..Default::default()
+        };
+        let uniforms = Uniforms::new(660, 480, anim, -0.3);
+        assert_eq!(uniforms.motion, [0.7, 0.8, 0.4, -0.3]);
+        assert_eq!(
+            uniforms.head,
+            [anim.turn, anim.nod, anim.tilt, anim.head_drop]
+        );
+        assert_eq!(std::mem::offset_of!(Uniforms, pivot), 96);
+        assert_eq!(std::mem::offset_of!(Uniforms, motion), 112);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 128);
+    }
 }

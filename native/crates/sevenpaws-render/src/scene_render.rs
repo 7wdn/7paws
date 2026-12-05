@@ -34,6 +34,11 @@ pub struct KeyChip {
     pub opacity: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SleepZ {
+    pub elapsed: f32,
+}
+
 /// Everything a frame needs, so the render call stays short.
 pub struct Frame<'a> {
     pub anim: Anim,
@@ -45,6 +50,7 @@ pub struct Frame<'a> {
     pub ears: EarPose,
     pub chips: &'a [KeyChip],
     pub chip_dpi: f32,
+    pub sleep_z: Option<SleepZ>,
     /// False while only the uniforms move: reuse the dynamic vertices.
     pub rebuild: bool,
 }
@@ -70,6 +76,9 @@ pub struct Anim {
     pub squat: f32,
     /// Horizontally widened body while loafing or curling: 1 = normal.
     pub widen: f32,
+    pub bounce: f32,
+    pub depth: f32,
+    pub loaf: f32,
 }
 
 impl Default for Anim {
@@ -84,6 +93,20 @@ impl Default for Anim {
             head_drop: 0.0,
             squat: 1.0,
             widen: 1.0,
+            bounce: 0.0,
+            depth: 1.0,
+            loaf: 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_defaults_leave_bounce_loaf_and_depth_neutral() {
+        let anim = Anim::default();
+        assert_eq!([anim.bounce, anim.depth, anim.loaf], [0.0, 1.0, 0.0]);
     }
 }

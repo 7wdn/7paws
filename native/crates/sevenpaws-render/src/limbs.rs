@@ -44,7 +44,14 @@ impl Default for PawPose {
 
 /// Builds both limbs for the current paw positions. The shoulders ride the
 /// body's shear, so a leaning torso keeps its arms attached.
-pub fn build(pose: &PawPose, shear_x: f32, fwd: f32, breath: f32, squat: f32) -> DynamicMesh {
+pub fn build(
+    pose: &PawPose,
+    shear_x: f32,
+    fwd: f32,
+    breath: f32,
+    squat: f32,
+    bounce: f32,
+) -> DynamicMesh {
     let mut mesh = DynamicMesh::default();
     let ball = geometry::uv_sphere(40, 28);
     for (side, paw) in [(-1.0f64, pose.left), (1.0, pose.right)] {
@@ -54,6 +61,7 @@ pub fn build(pose: &PawPose, shear_x: f32, fwd: f32, breath: f32, squat: f32) ->
             fwd as f64,
             breath as f64,
             squat as f64,
+            bounce as f64,
         );
         draw_limb(&mut mesh, &ball, side, shoulder, paw);
     }
@@ -61,11 +69,11 @@ pub fn build(pose: &PawPose, shear_x: f32, fwd: f32, breath: f32, squat: f32) ->
 }
 
 /// Shoulder after the body shear (the reference's `shoulderW`).
-pub fn shoulder_of(side: f64, sx: f64, fwd: f64, breath: f64, squat: f64) -> [f64; 3] {
+pub fn shoulder_of(side: f64, sx: f64, fwd: f64, breath: f64, squat: f64, bounce: f64) -> [f64; 3] {
     let (x, y, z) = (side * SHOULDER_X, SHOULDER_Y, SHOULDER_Z);
     [
         x + sx * y,
-        y * squat * (1.0 - fwd * fwd * 0.35) + breath * 0.02,
+        y * squat * (1.0 - fwd * fwd * 0.35) + breath * 0.02 + 0.06 * bounce,
         z + fwd * y,
     ]
 }
@@ -170,7 +178,7 @@ mod tests {
 
     #[test]
     fn rest_pose_builds_two_limbs() {
-        let mesh = build(&PawPose::default(), 0.0, 0.0, 0.0, 1.0);
+        let mesh = build(&PawPose::default(), 0.0, 0.0, 0.0, 1.0, 0.0);
         assert!(!mesh.indices.is_empty());
         assert!(!mesh.back_indices.is_empty(), "outline shells exist");
         // Both paws are above the desk.
@@ -180,8 +188,8 @@ mod tests {
 
     #[test]
     fn shoulder_rides_the_shear() {
-        let at_rest = shoulder_of(-1.0, 0.0, 0.0, 0.0, 1.0);
-        let sheared = shoulder_of(-1.0, 0.1, 0.2, 0.0, 1.0);
+        let at_rest = shoulder_of(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+        let sheared = shoulder_of(-1.0, 0.1, 0.2, 0.0, 1.0, 0.0);
         assert!(
             (sheared[0] - at_rest[0]).abs() > 0.01,
             "sideways shear moves x"
@@ -191,12 +199,38 @@ mod tests {
     }
 
     #[test]
+    fn bounce_lifts_shoulders_without_moving_paw_targets() {
+        for side in [-1.0, 1.0] {
+            let rest = shoulder_of(side, -0.2, 0.18, 0.4, 0.7, 0.0);
+            for bounce in [-1.0, 0.5, 1.0] {
+                let moved = shoulder_of(side, -0.2, 0.18, 0.4, 0.7, bounce);
+                assert_eq!(rest[0], moved[0]);
+                assert_eq!(rest[2], moved[2]);
+                assert!((moved[1] - rest[1] - 0.06 * bounce).abs() < 0.000001);
+            }
+        }
+        let pose = PawPose::default();
+        let rest = build(&pose, 0.0, 0.0, 0.0, 1.0, 0.0);
+        let bounce = build(&pose, 0.0, 0.0, 0.0, 1.0, 1.0);
+        assert_eq!(rest.indices, bounce.indices);
+        assert_eq!(rest.back_indices, bounce.back_indices);
+        assert_ne!(rest.positions, bounce.positions);
+        let rest_top = rest.positions.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+        let bounce_top = bounce
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::MIN, f32::max);
+        assert!(bounce_top > rest_top + 0.05);
+    }
+
+    #[test]
     fn raised_paw_reaches_the_strike_height() {
         let pose = PawPose {
             left: [-0.5, STRIKE_Y, 1.2],
             right: REST_RIGHT,
         };
-        let mesh = build(&pose, 0.0, 0.0, 0.0, 1.0);
+        let mesh = build(&pose, 0.0, 0.0, 0.0, 1.0, 0.0);
         let top = mesh.positions.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
         assert!(
             top > (STRIKE_Y + FOOT * 0.11) as f32,
