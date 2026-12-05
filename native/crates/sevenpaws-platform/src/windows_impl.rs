@@ -26,7 +26,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, EnumWindows, GWL_EXSTYLE, GetClientRect, GetCursorPos,
+    DestroyMenu, DestroyWindow, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IsIconic, IsWindowVisible, KillTimer,
     LWA_ALPHA, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage,
@@ -35,9 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
     WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, w};
 
@@ -323,10 +323,11 @@ fn settings_origin(pet: RECT, area: RECT, width: i32, height: i32, gap: i32) -> 
     )
 }
 
-fn settings_hwnd(child_pid: u32) -> Option<HWND> {
+fn settings_hwnd(child_pid: u32, visible_only: bool) -> Option<HWND> {
     struct Find {
         pid: u32,
         hwnd: HWND,
+        visible_only: bool,
     }
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
         let query = unsafe { &mut *(data.0 as *mut Find) };
@@ -334,7 +335,7 @@ fn settings_hwnd(child_pid: u32) -> Option<HWND> {
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
-        if pid != query.pid || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        if pid != query.pid || (query.visible_only && !unsafe { IsWindowVisible(hwnd).as_bool() }) {
             return true.into();
         }
         let mut text = [0u16; 80];
@@ -353,6 +354,7 @@ fn settings_hwnd(child_pid: u32) -> Option<HWND> {
     let mut query = Find {
         pid: child_pid,
         hwnd: HWND::default(),
+        visible_only,
     };
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM((&mut query as *mut Find) as isize));
@@ -360,15 +362,41 @@ fn settings_hwnd(child_pid: u32) -> Option<HWND> {
     (!query.hwnd.is_invalid()).then_some(query.hwnd)
 }
 
+pub fn configure_settings_popup(child_pid: u32) -> bool {
+    let Some(hwnd) = settings_hwnd(child_pid, false) else {
+        return false;
+    };
+    let mut client = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut client).is_err() {
+            return false;
+        }
+        // Win32 adds a caption frame to an overlapped window even without a titlebar.
+        let style = (GetWindowLongW(hwnd, GWL_STYLE) as u32 | WS_POPUP.0)
+            & !(WS_CAPTION.0 | WS_THICKFRAME.0);
+        SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            client.right - client.left,
+            client.bottom - client.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        .is_ok()
+    }
+}
+
 pub fn close_settings_window(child_pid: u32) -> bool {
-    let Some(hwnd) = settings_hwnd(child_pid) else {
+    let Some(hwnd) = settings_hwnd(child_pid, true) else {
         return false;
     };
     unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
 pub fn focus_settings_window(child_pid: u32) -> bool {
-    let Some(hwnd) = settings_hwnd(child_pid) else {
+    let Some(hwnd) = settings_hwnd(child_pid, true) else {
         return false;
     };
     unsafe {

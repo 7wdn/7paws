@@ -5745,6 +5745,7 @@ dependencies = [
  "image",
  "serde_json",
  "sevenpaws-config",
+ "sevenpaws-platform",
  "sevenpaws-ui-protocol",
  "ureq",
 ]

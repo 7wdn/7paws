@@ -11,7 +11,8 @@ mod updates;
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use gpui_kit::{
-    AppContext, Bounds, DisplayId, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    AppContext, Bounds, DisplayId, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
 };
 use panel::SettingsPanel;
 use sevenpaws_ui_protocol::{SETTINGS_SIZE, SettingsPlacement, StartupPolicy};
@@ -91,12 +92,17 @@ fn main() -> ExitCode {
             titlebar: None,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
             display_id,
             is_resizable: false,
             is_minimizable: false,
             ..Default::default()
         };
         if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
+            #[cfg(windows)]
+            window.on_next_frame(|_, _| {
+                sevenpaws_platform::configure_settings_popup(std::process::id());
+            });
             cx.new(|cx| SettingsPanel::new(path, action_pipe, startup_policy, window, cx))
         }) {
             eprintln!("Could not open settings: {err}");
