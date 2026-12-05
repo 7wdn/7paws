@@ -3,6 +3,8 @@
 //! Phase 0 spike: Win32 layered overlay window plus an `UpdateLayeredWindow`
 //! presenter. macOS is deferred (ADR-N10) and keeps a compiling stub.
 
+pub mod head_pick;
+
 /// Native caption identifying the settings helper's top-level window.
 /// The localized settings captions are also recognized on Windows.
 pub const SETTINGS_WINDOW_TITLE: &str = "7paws Settings";

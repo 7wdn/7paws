@@ -6,7 +6,10 @@
 //! there is nothing wgpu's abstraction buys us here. The HLSL mirrors the WGSL
 //! in `scene.wgsl`; keep the two in sync.
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
+use sevenpaws_platform::head_pick::{HeadGeometry, HeadHitTest};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
     ID3D11RenderTargetView, ID3D11Texture2D,
@@ -167,6 +170,7 @@ pub struct SceneRenderer {
     face_index_capacity: u32,
     dyn_front_count: u32,
     dyn_back_count: u32,
+    dynamic_head: Arc<HeadGeometry>,
     width: u32,
     height: u32,
 }
@@ -328,6 +332,7 @@ struct Geometry {
     front_count: u32,
     back_count: u32,
     hit_regions: Vec<[f32; 4]>,
+    head: Arc<HeadGeometry>,
 }
 
 impl Geometry {
@@ -342,6 +347,12 @@ impl Geometry {
         };
 
         let hit_regions = scene.hit_regions(scene::view_proj(width, height));
+        let head = crate::head_pick::geometry(
+            &scene.positions,
+            &scene.groups,
+            &scene.indices,
+            &scene.back_indices,
+        );
         let vertices: Vec<Vertex> = scene
             .positions
             .into_iter()
@@ -366,6 +377,7 @@ impl Geometry {
                 front_count,
                 back_count,
                 hit_regions,
+                head,
             })
         }
     }
@@ -654,6 +666,7 @@ impl SceneRenderer {
                 face_index_capacity: 0,
                 dyn_front_count: 0,
                 dyn_back_count: 0,
+                dynamic_head: Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
                 width,
                 height,
             })
@@ -663,6 +676,18 @@ impl SceneRenderer {
     /// Window-normalized hit rectangles, head first.
     pub fn hit_regions(&self) -> &[[f32; 4]] {
         &self.geometry.hit_regions
+    }
+
+    pub fn head_hit_test(&self, anim: Anim) -> HeadHitTest {
+        crate::head_pick::hit_test(
+            self.width,
+            self.height,
+            anim,
+            [
+                Arc::clone(&self.geometry.head),
+                Arc::clone(&self.dynamic_head),
+            ],
+        )
     }
 
     /// Rebuilds the selected scene even if only the layout or coat changed.
@@ -1008,6 +1033,12 @@ impl SceneRenderer {
             self.dyn_front_count = front_count;
             self.dyn_back_count = indices.len() as u32 - front_count;
         }
+        self.dynamic_head = crate::head_pick::geometry(
+            &dynamic.positions,
+            &dynamic.groups,
+            &dynamic.indices,
+            &dynamic.back_indices,
+        );
         true
     }
 }
@@ -1215,6 +1246,67 @@ fn create_swap_target(
 mod tests {
     use super::*;
     use crate::scene_render::{Frame, KeyChip};
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn head_picking_matches_presented_geometry_and_reuses_uniform_only_meshes() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = Frame {
+            anim: Anim::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            chips: &[],
+            chip_dpi: 1.0,
+            rebuild: true,
+        };
+        renderer.render(&frame);
+        let initial = renderer.head_hit_test(frame.anim);
+        assert!(!initial.meshes[1].indices.is_empty());
+        frame.anim.shear_x = -0.4;
+        frame.anim.turn = -0.55;
+        frame.anim.nod = -0.12;
+        frame.anim.tilt = 0.14;
+        frame.rebuild = false;
+        let pixels = renderer.render(&frame);
+        let moved = renderer.head_hit_test(frame.anim);
+        assert!(Arc::ptr_eq(&initial.meshes[0], &moved.meshes[0]));
+        assert!(Arc::ptr_eq(&initial.meshes[1], &moved.meshes[1]));
+        assert_ne!(initial.bounds, moved.bounds);
+        let mut hits = 0;
+        for y in (0..288_usize).step_by(7) {
+            for x in (0..396_usize).step_by(7) {
+                if moved
+                    .side_at(((x as f32 + 0.5) / 396.0, (y as f32 + 0.5) / 288.0))
+                    .is_some()
+                {
+                    assert!(
+                        pixels[(y * 396 + x) * 4 + 3] > 0,
+                        "head hit transparent pixel at {x},{y}"
+                    );
+                    hits += 1;
+                }
+            }
+        }
+        assert!(hits > 40, "{hits}");
+        frame.face.lid = 1.0;
+        frame.ears.flick = 0.28;
+        frame.rebuild = true;
+        renderer.render(&frame);
+        let shut = renderer.head_hit_test(frame.anim);
+        assert!(Arc::ptr_eq(&moved.meshes[0], &shut.meshes[0]));
+        assert!(!Arc::ptr_eq(&moved.meshes[1], &shut.meshes[1]));
+        assert_ne!(moved.meshes[1].positions, shut.meshes[1].positions);
+        renderer.reconfigure(650, 520).unwrap();
+        frame.rebuild = false;
+        renderer.render(&frame);
+        let resized = renderer.head_hit_test(frame.anim);
+        assert!(!Arc::ptr_eq(&shut.meshes[0], &resized.meshes[0]));
+        assert!(!Arc::ptr_eq(&shut.meshes[1], &resized.meshes[1]));
+    }
 
     #[test]
     #[ignore = "requires a Windows hardware adapter"]

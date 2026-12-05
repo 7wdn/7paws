@@ -10,6 +10,8 @@ pub mod ears;
 pub mod face;
 mod geometry;
 #[cfg(windows)]
+mod head_pick;
+#[cfg(windows)]
 mod key_chip_atlas;
 #[cfg(windows)]
 mod key_chip_draw;

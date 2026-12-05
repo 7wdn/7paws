@@ -51,7 +51,8 @@ const HTTRANSPARENT: isize = -1;
 pub enum OverlayEvent {
     /// The head was pressed (start) or released (end): petting.
     Pet {
-        pressed: bool,
+        side: i8,
+        at: Instant,
     },
     /// A drag finished at this window position (physical pixels).
     DragEnd {
@@ -102,7 +103,7 @@ struct TrayState {
 struct Drag {
     cursor: (i32, i32),
     origin: (i32, i32),
-    petting: bool,
+    pet_side: i8,
 }
 
 const POINTER_TIMER: usize = 1;
@@ -118,13 +119,31 @@ thread_local! {
     static ALWAYS_ON_TOP: Cell<bool> = const { Cell::new(true) };
     static LAST_TOPMOST: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
 }
-static HIT_REGIONS: Mutex<Vec<[f32; 4]>> = Mutex::new(Vec::new());
+struct HitRegions {
+    rects: Vec<[f32; 4]>,
+    head: Option<crate::head_pick::HeadHitTest>,
+}
+
+static HIT_REGIONS: Mutex<HitRegions> = Mutex::new(HitRegions {
+    rects: Vec::new(),
+    head: None,
+});
 static SINK: Mutex<Option<mpsc::Sender<OverlayEvent>>> = Mutex::new(None);
 
 /// Replaces the hit rectangles; an empty set makes the whole window
 /// click-through.
 pub fn set_hit_regions(regions: &[[f32; 4]]) {
-    regions.clone_into(&mut HIT_REGIONS.lock().unwrap());
+    let mut state = HIT_REGIONS.lock().unwrap();
+    regions.clone_into(&mut state.rects);
+    state.head = None;
+}
+
+pub fn set_head_hit_test(head: crate::head_pick::HeadHitTest) {
+    let mut state = HIT_REGIONS.lock().unwrap();
+    if let Some(rect) = state.rects.first_mut() {
+        *rect = head.bounds;
+    }
+    state.head = Some(head);
 }
 
 pub fn set_event_sink(sender: mpsc::Sender<OverlayEvent>) {
@@ -413,21 +432,23 @@ pub fn settings_placement(window: OverlayWindow) -> Option<SettingsPlacement> {
     let monitor = unsafe { MonitorFromRect(&pet, MONITOR_DEFAULTTONEAREST) };
     let area = work_area(monitor)?;
     let regions = HIT_REGIONS.lock().unwrap();
-    let visible = if regions.is_empty() {
+    let visible = if regions.rects.is_empty() {
         pet
     } else {
         let w = (pet.right - pet.left) as f32;
         let h = (pet.bottom - pet.top) as f32;
-        let edges = regions
-            .iter()
-            .fold([1.0_f32, 1.0, 0.0, 0.0], |edges, &[x, y, rw, rh]| {
-                [
-                    edges[0].min(x),
-                    edges[1].min(y),
-                    edges[2].max(x + rw),
-                    edges[3].max(y + rh),
-                ]
-            });
+        let edges =
+            regions
+                .rects
+                .iter()
+                .fold([1.0_f32, 1.0, 0.0, 0.0], |edges, &[x, y, rw, rh]| {
+                    [
+                        edges[0].min(x),
+                        edges[1].min(y),
+                        edges[2].max(x + rw),
+                        edges[3].max(y + rh),
+                    ]
+                });
         RECT {
             left: pet.left + (edges[0] * w) as i32,
             top: pet.top + (edges[1] * h) as i32,
@@ -932,6 +953,152 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Windows; uses its own hidden test desktop"]
+    fn head_press_keeps_its_side_until_release_or_capture_loss() {
+        use crate::head_pick::{HeadGeometry, HeadHitTest};
+        use std::sync::Arc;
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, GetThreadDesktop, SetThreadDesktop,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        use windows::core::PCWSTR;
+
+        unsafe {
+            let original = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+            let name: Vec<u16> = format!("SevenPawsHeadTest-{}", GetCurrentProcessId())
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let desktop = CreateDesktopW(
+                PCWSTR(name.as_ptr()),
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                0x1c3,
+                None,
+            )
+            .unwrap();
+            SetThreadDesktop(desktop).unwrap();
+            let window = create_overlay(396, 288, Some((340, 390))).unwrap();
+            let hwnd = window.hwnd();
+            let origin = window_position(window).unwrap();
+            let (sink, events) = mpsc::channel();
+            let send =
+                |message, wparam, lparam| SendMessageW(hwnd, message, Some(wparam), Some(lparam));
+            set_event_sink(sink);
+            set_hit_regions(&[[0.25, 0.25, 0.5, 0.5], [0.0, 0.8, 1.0, 0.2]]);
+            set_head_hit_test(HeadHitTest {
+                unproject: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                center_x: 0.5,
+                bounds: [0.25, 0.25, 0.5, 0.5],
+                meshes: [
+                    Arc::new(HeadGeometry::new(
+                        vec![[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.5, 0.5]],
+                        vec![0, 1, 2],
+                    )),
+                    Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
+                ],
+            });
+            let point = |x: i32, y: i32| LPARAM((x as u16 as isize) | ((y as u16 as isize) << 16));
+            send(WM_LBUTTONDOWN, WPARAM(1), point(158, 173));
+            assert!(matches!(events.try_recv(), Ok(OverlayEvent::CloseSettings)));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(OverlayEvent::Pet { side: 1, .. })
+            ));
+            assert_eq!(GetCapture(), hwnd);
+            send(WM_MOUSEMOVE, WPARAM(1), point(380, 270));
+            assert_eq!(DRAG.get().unwrap().pet_side, 1);
+            assert_eq!(window_position(window), Some(origin));
+            assert!(events.try_recv().is_err());
+            send(WM_LBUTTONUP, WPARAM(0), point(-20, 40));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(OverlayEvent::Pet { side: 0, .. })
+            ));
+            assert!(DRAG.get().is_none());
+            assert!(GetCapture().is_invalid());
+            assert!(events.try_recv().is_err());
+
+            send(WM_LBUTTONDOWN, WPARAM(1), point(238, 173));
+            assert!(matches!(events.try_recv(), Ok(OverlayEvent::CloseSettings)));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(OverlayEvent::Pet { side: -1, .. })
+            ));
+            ReleaseCapture().unwrap();
+            assert!(matches!(
+                events.try_recv(),
+                Ok(OverlayEvent::Pet { side: 0, .. })
+            ));
+            send(WM_LBUTTONUP, WPARAM(0), point(238, 173));
+            assert!(events.try_recv().is_err());
+
+            for (x, y) in [(119, 86), (40, 260)] {
+                send(WM_LBUTTONDOWN, WPARAM(1), point(x, y));
+                assert!(matches!(events.try_recv(), Ok(OverlayEvent::CloseSettings)));
+                assert_eq!(DRAG.get().unwrap().pet_side, 0);
+                assert!(events.try_recv().is_err());
+                send(WM_LBUTTONUP, WPARAM(0), point(x, y));
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(OverlayEvent::DragEnd { .. })
+                ));
+            }
+            send(WM_LBUTTONDOWN, WPARAM(1), point(3, 3));
+            assert!(DRAG.get().is_none());
+            assert!(events.try_recv().is_err());
+            *SINK.lock().unwrap() = None;
+            set_hit_regions(&[]);
+            send(WM_CLOSE, WPARAM(0), LPARAM(0));
+            SetThreadDesktop(original).unwrap();
+            CloseDesktop(desktop).unwrap();
+        }
+    }
+
+    #[test]
+    fn pointer_target_uses_head_triangles_and_replaces_stale_bounds() {
+        use crate::head_pick::{HeadGeometry, HeadHitTest};
+        use std::sync::Arc;
+
+        set_hit_regions(&[[0.1, 0.1, 0.1, 0.1], [0.0, 0.8, 1.0, 0.2]]);
+        set_head_hit_test(HeadHitTest {
+            unproject: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            center_x: 0.5,
+            bounds: [0.25, 0.25, 0.5, 0.5],
+            meshes: [
+                Arc::new(HeadGeometry::new(
+                    vec![[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.5, 0.5]],
+                    vec![0, 1, 2],
+                )),
+                Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
+            ],
+        });
+        assert_eq!(pointer_target(Some((0.4, 0.6))), Some(1));
+        assert_eq!(pointer_target(Some((0.6, 0.6))), Some(-1));
+        assert_eq!(pointer_target(Some((0.3, 0.3))), Some(0));
+        assert_eq!(pointer_target(Some((0.5, 0.9))), Some(0));
+        assert_eq!(pointer_target(Some((0.15, 0.15))), None);
+        assert!(hit(Some((0.3, 0.3))));
+        set_hit_regions(&[[0.25, 0.25, 0.5, 0.5]]);
+        assert_eq!(pointer_target(Some((0.4, 0.6))), Some(0));
+        set_hit_regions(&[]);
+        assert_eq!(pointer_target(Some((0.4, 0.6))), None);
+    }
+
+    #[test]
     fn hit_testing_keeps_the_sign_of_monitor_coordinates() {
         let point = unpack_point(LPARAM(
             ((-35_i32 as u16 as isize) << 16) | (-820_i32 as u16 as isize),
@@ -951,19 +1118,20 @@ fn hit(cursor: Option<(f32, f32)>) -> bool {
     HIT_REGIONS
         .lock()
         .unwrap()
+        .rects
         .iter()
         .any(|rect| region_contains(*rect, x, y))
 }
 
-fn head_hit(cursor: Option<(f32, f32)>) -> bool {
-    let Some((x, y)) = cursor else {
-        return false;
-    };
-    HIT_REGIONS
-        .lock()
-        .unwrap()
-        .first()
-        .is_some_and(|rect| region_contains(*rect, x, y))
+fn pointer_target(cursor: Option<(f32, f32)>) -> Option<i8> {
+    let (x, y) = cursor?;
+    let state = HIT_REGIONS.lock().unwrap();
+    if !state.rects.iter().any(|rect| region_contains(*rect, x, y)) {
+        return None;
+    }
+    let head = state.head.clone();
+    drop(state);
+    Some(head.and_then(|head| head.side_at((x, y))).unwrap_or(0))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1007,10 +1175,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let cursor = normalized_client(hwnd, unpack_point(lparam));
-            if !pointer_unlocked() || !hit(cursor) {
+            if !pointer_unlocked() {
                 return LRESULT(0);
             }
+            let cursor = normalized_client(hwnd, unpack_point(lparam));
+            let Some(pet_side) = pointer_target(cursor) else {
+                return LRESULT(0);
+            };
             emit(OverlayEvent::CloseSettings);
             let mut origin = unpack_point(lparam);
             // The press coordinates must not be replaced by a later cursor sample.
@@ -1021,14 +1192,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut rect = RECT::default();
             // Safety: reads the window rectangle of a live handle.
             let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
-            let petting = head_hit(cursor);
             DRAG.set(Some(Drag {
                 cursor: (origin.x, origin.y),
                 origin: (rect.left, rect.top),
-                petting,
+                pet_side,
             }));
-            if petting {
-                emit(OverlayEvent::Pet { pressed: true });
+            if pet_side != 0 {
+                emit(OverlayEvent::Pet {
+                    side: pet_side,
+                    at: Instant::now(),
+                });
             }
             LRESULT(0)
         }
@@ -1036,7 +1209,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(Drag {
                 cursor: (start_x, start_y),
                 origin: (ox, oy),
-                petting: false,
+                pet_side: 0,
             }) = DRAG.get()
             {
                 let mut cursor = POINT::default();
@@ -1065,8 +1238,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = ReleaseCapture();
             }
             if let Some(drag) = drag {
-                if drag.petting {
-                    emit(OverlayEvent::Pet { pressed: false });
+                if drag.pet_side != 0 {
+                    emit(OverlayEvent::Pet {
+                        side: 0,
+                        at: Instant::now(),
+                    });
                 } else if let Some((x, y)) = position_of(hwnd) {
                     emit(OverlayEvent::DragEnd { x, y });
                 }
@@ -1077,9 +1253,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CAPTURECHANGED => {
             let drag = DRAG.take();
             if let Some(drag) = drag
-                && drag.petting
+                && drag.pet_side != 0
             {
-                emit(OverlayEvent::Pet { pressed: false });
+                emit(OverlayEvent::Pet {
+                    side: 0,
+                    at: Instant::now(),
+                });
             }
             LRESULT(0)
         }

@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::SystemTime;
 
 #[derive(Clone)]
@@ -334,7 +334,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let privacy = Arc::new(AtomicBool::new(settings.privacy_mode));
     let input = sevenpaws_input::start(Arc::clone(&privacy))?;
     let running = Arc::new(AtomicBool::new(true));
-    let petting = Arc::new(AtomicBool::new(false));
+    let petting = Arc::new(Mutex::new(super::petting::Petting::default()));
     let (tx, events) = mpsc::channel();
     platform::set_event_sink(tx);
     let (commands, tray) = mpsc::channel();
@@ -389,7 +389,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let result = platform::run_desktop_loop(window, |tick| {
         for event in events.try_iter() {
             match event {
-                OverlayEvent::Pet { pressed } => petting.store(pressed, Ordering::Relaxed),
+                OverlayEvent::Pet { side, at } => petting.lock().unwrap().event(side, at),
                 OverlayEvent::DragEnd { .. } => desktop.save_position(),
                 OverlayEvent::OpenSettings => desktop.command(TrayCommand::OpenSettings),
                 OverlayEvent::CloseSettings => {

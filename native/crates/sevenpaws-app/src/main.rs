@@ -6,6 +6,8 @@
 mod key_chips;
 #[cfg(windows)]
 mod mouse_motion;
+#[cfg(any(windows, test))]
+mod petting;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
@@ -64,7 +66,7 @@ fn render_loop(
     mut window: sevenpaws_platform::OverlayWindow,
     running: &std::sync::atomic::AtomicBool,
     input: std::sync::mpsc::Receiver<sevenpaws_input::InputSample>,
-    petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    petting: std::sync::Arc<std::sync::Mutex<petting::Petting>>,
     scene: settings::SceneSettings,
     changes: std::sync::mpsc::Receiver<settings::SceneSettings>,
 ) {
@@ -116,6 +118,7 @@ fn render_loop(
         f32,
     )> = None;
     let mut last_mouse_drawn: Option<sevenpaws_render::mouse::MousePose> = None;
+    let mut last_ears_drawn: Option<sevenpaws_render::ears::EarPose> = None;
     let simulate = std::env::var_os("SEVENPAWS_TYPING_SIM").is_some();
     if simulate {
         pose.set_simulating(true);
@@ -142,6 +145,7 @@ fn render_loop(
                 (window.width, window.height) = (w, h);
                 sevenpaws_platform::set_hit_regions(renderer.hit_regions());
                 last_mouse_drawn = None;
+                last_ears_drawn = None;
                 last_presented = None;
             }
             if settings.opacity != next.opacity {
@@ -182,11 +186,7 @@ fn render_loop(
         }
         let got_input = pose.advance(window, &input, &mut anim, frame_start);
         if frame_start >= next_purr {
-            let intensity = purr_intensity(
-                &settings,
-                pose.petting.load(Ordering::Relaxed),
-                pose.is_asleep(),
-            );
+            let intensity = purr_intensity(&settings, pose.happy(frame_start), pose.is_asleep());
             purr.set_intensity(
                 if intensity > 0.0 && sevenpaws_platform::is_visible(window) {
                     intensity
@@ -198,6 +198,7 @@ fn render_loop(
         }
         let face = pose.face(frame_start);
         let paws = pose.paws();
+        let ears = pose.ears();
         let mouse = pose.mouse.pose(frame_start, pose.asleep);
         let busy = pose.busy(frame_start);
         let chips_changed = pose.chips.update(frame_start);
@@ -234,6 +235,9 @@ fn render_loop(
         });
         let tail_changed = last_presented
             .is_none_or(|(_, _, _, prev_tail)| (prev_tail - pose.tail_down).abs() > 0.004);
+        let ears_changed = last_ears_drawn.is_none_or(|prev| {
+            (prev.flick - ears.flick).abs() > 0.001 || (prev.relax - ears.relax).abs() > 0.001
+        });
         let mouse_moved = last_mouse_drawn.is_none_or(|prev| {
             (prev.wig_x - mouse.wig_x).abs() > 0.001
                 || (prev.wig_z - mouse.wig_z).abs() > 0.001
@@ -245,12 +249,14 @@ fn render_loop(
             || uniforms_moved
             || paws_changed
             || tail_changed
+            || ears_changed
             || mouse_moved
             || chips_changed;
         if meshes_moved {
             let rebuild = face_changed
                 || paws_changed
                 || tail_changed
+                || ears_changed
                 || mouse_moved
                 || got_input
                 || pose.keys_animating()
@@ -262,7 +268,7 @@ fn render_loop(
                 paws,
                 tail: pose.tail(),
                 mouse,
-                ears: pose.ears(),
+                ears,
                 chips: &pose.chips.frame,
                 chip_dpi: if pose.chips.frame.is_empty() {
                     1.0
@@ -272,8 +278,12 @@ fn render_loop(
                 rebuild,
             };
             let _ = renderer.render(&frame);
+            sevenpaws_platform::set_head_hit_test(renderer.head_hit_test(anim));
             last_presented = Some((anim, face, paws, pose.tail_down));
             last_mouse_drawn = Some(mouse);
+            if rebuild {
+                last_ears_drawn = Some(ears);
+            }
             frames += 1;
             if frames == 1 {
                 log_rss("after first frame");
@@ -307,10 +317,10 @@ fn render_loop(
 }
 
 #[cfg(windows)]
-fn purr_intensity(settings: &sevenpaws_config::AppSettings, petting: bool, sleeping: bool) -> f32 {
+fn purr_intensity(settings: &sevenpaws_config::AppSettings, happy: bool, sleeping: bool) -> f32 {
     if sleeping {
         if settings.purr_sleep { 0.4 } else { 0.0 }
-    } else if petting && settings.purr_pet {
+    } else if happy && settings.purr_pet {
         0.85
     } else {
         0.0
@@ -576,19 +586,19 @@ struct Pose {
     phase: f32,
     started: std::time::Instant,
     last_frame: std::time::Instant,
+    last_face: std::time::Instant,
     last_input: std::time::Instant,
     asleep: bool,
     tail_down: f32,
     sleep_after: f32,
     pending: Vec<sevenpaws_input::InputSample>,
     simulating: bool,
-    petting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    petting: std::sync::Arc<std::sync::Mutex<petting::Petting>>,
+    pet: petting::Petting,
     key_down: Vec<bool>,
     key_glow: Vec<f32>,
     mouse: mouse_motion::MouseMotion,
     last_key: std::time::Instant,
-    joy: f32,
-    joy_target: f32,
     lid: f32,
     blink_until: std::time::Instant,
     blink_at: std::time::Instant,
@@ -598,7 +608,6 @@ struct Pose {
     nod_max: f32,
     tail_sway: f32,
     ear_flick: f32,
-    ear_relax: f32,
     loaf: f32,
     curl: f32,
     low: f32,
@@ -610,10 +619,12 @@ struct Pose {
 
 #[cfg(windows)]
 impl Pose {
-    fn new(petting: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+    fn new(petting: std::sync::Arc<std::sync::Mutex<petting::Petting>>) -> Self {
+        let now = std::time::Instant::now();
         Self {
             privacy: false,
             petting,
+            pet: petting::Petting::default(),
             held: std::collections::HashMap::new(),
             chips: key_chips::KeyChips::default(),
             left: Paw::new(sevenpaws_render::scene_render::PawPose::default().left),
@@ -629,9 +640,10 @@ impl Pose {
             gaze_y: 0.0,
             look_offset: 0.0,
             phase: 0.0,
-            started: std::time::Instant::now(),
-            last_frame: std::time::Instant::now() - Duration::from_millis(16),
-            last_input: std::time::Instant::now(),
+            started: now,
+            last_frame: now - Duration::from_millis(16),
+            last_face: now,
+            last_input: now,
             asleep: false,
             tail_down: 0.0,
             pending: Vec::new(),
@@ -640,19 +652,16 @@ impl Pose {
             key_down: vec![false; sevenpaws_render::key_count()],
             key_glow: vec![0.0; sevenpaws_render::key_count()],
             mouse: mouse_motion::MouseMotion::default(),
-            last_key: std::time::Instant::now() - std::time::Duration::from_secs(10),
-            joy: 0.0,
-            joy_target: 0.0,
+            last_key: now - Duration::from_secs(10),
             lid: 0.0,
-            blink_until: std::time::Instant::now(),
-            blink_at: std::time::Instant::now() + std::time::Duration::from_millis(2500),
+            blink_until: now,
+            blink_at: now + Duration::from_millis(2500),
             act: None,
-            act_until: std::time::Instant::now(),
-            next_act: std::time::Instant::now() + std::time::Duration::from_millis(7000),
+            act_until: now,
+            next_act: now + Duration::from_millis(7000),
             nod_max: 0.5,
             tail_sway: 0.0,
             ear_flick: 0.0,
-            ear_relax: 0.0,
             loaf: 0.0,
             curl: 0.0,
             low: 0.0,
@@ -663,9 +672,6 @@ impl Pose {
         }
     }
 
-    /// Blocks for at most `max` waiting for the next input event, which the
-    /// following `advance` call will consume.
-    /// Eyelids, gaze and cheeks for the current moment.
     fn face(&mut self, now: std::time::Instant) -> sevenpaws_render::scene_render::FacePose {
         use std::time::Duration;
         if now > self.blink_at {
@@ -674,24 +680,22 @@ impl Pose {
             let jitter = (now.elapsed().as_millis() % 3000) as f32 / 1000.0;
             self.blink_at = now + Duration::from_millis(2600 + (jitter * 1000.0) as u64);
         }
-        let target = if self.asleep || self.lid_act || now < self.blink_until {
+        let target = if self.asleep || self.lid_act || self.happy(now) || now < self.blink_until {
             1.0
         } else {
             0.0
         };
-        self.lid += (target - self.lid) * if target > self.lid { 0.55 } else { 0.30 };
-
-        self.joy_target = if self.petting.load(std::sync::atomic::Ordering::Relaxed) {
-            1.0
-        } else {
-            0.0
-        };
-        self.joy += (self.joy_target - self.joy) * 0.12;
+        let real_dt = now
+            .duration_since(std::mem::replace(&mut self.last_face, now))
+            .as_secs_f32()
+            .min(1.0);
+        let speed = if target > self.lid { 34.0 } else { 16.0 };
+        self.lid += (target - self.lid) * (1.0 - (-real_dt * speed).exp());
         sevenpaws_render::scene_render::FacePose {
             lid: self.lid,
             gaze_x: self.gaze_x,
             gaze_y: self.gaze_y,
-            joy: self.joy,
+            joy: 0.0,
             mouth: self.yawn,
             tongue: self.tongue,
         }
@@ -828,8 +832,11 @@ impl Pose {
         self.simulating
             || self.mouse.busy(now)
             || now.duration_since(self.last_key) < Duration::from_secs(3)
-            || self.petting.load(std::sync::atomic::Ordering::Relaxed)
-            || self.joy > 0.05
+            || self.happy(now)
+    }
+
+    fn happy(&self, now: std::time::Instant) -> bool {
+        self.pet.happy(now)
     }
 
     fn tail(&self) -> sevenpaws_render::tail::TailPose {
@@ -843,7 +850,7 @@ impl Pose {
     fn ears(&self) -> sevenpaws_render::ears::EarPose {
         sevenpaws_render::ears::EarPose {
             flick: self.ear_flick,
-            relax: self.ear_relax,
+            relax: 0.0,
         }
     }
 
@@ -914,8 +921,9 @@ impl Pose {
                 }
             }
         }
+        let pet_generation = self.pet.generation;
         self.step(anim, (window.width, window.height), now);
-        got_input
+        got_input || self.pet.generation != pet_generation
     }
 
     fn step(
@@ -924,6 +932,25 @@ impl Pose {
         view: (u32, u32),
         now: std::time::Instant,
     ) {
+        // One snapshot also preserves presses released between render frames.
+        let pet = *self.petting.lock().unwrap();
+        if pet.generation != self.pet.generation
+            && let Some(at) = pet.pressed_at
+        {
+            // Keyboard/mouse events may already have a newer timestamp.
+            self.last_input = self.last_input.max(at);
+            if self.asleep {
+                self.asleep = false;
+                self.blink_until = at + Duration::from_millis(320);
+                self.blink_at = at + Duration::from_millis(620);
+            }
+            self.act = None;
+            let gap = 6000 + (at.duration_since(self.started).as_millis() % 5000) as u64;
+            self.next_act = at + Duration::from_millis(gap);
+        }
+        self.pet = pet;
+        let happy = self.happy(now);
+
         while let Some(code) = self.held.iter().find_map(|(&code, &(_, at))| {
             (now.duration_since(at) >= key_chips::HOLD_LIMIT).then_some(code)
         }) {
@@ -951,7 +978,7 @@ impl Pose {
         let calm = self.idle_enabled
             && !typing
             && !asleep
-            && self.joy < 0.05
+            && !happy
             && !mousing
             && since(self.last_input) > std::time::Duration::from_millis(3500);
         if calm && now > self.next_act {
@@ -996,7 +1023,7 @@ impl Pose {
         } else {
             0.0
         };
-        let excited = typing || mousing || self.joy > 0.5;
+        let excited = typing || mousing || self.pet.held;
         let loaf_ease = ease(if excited { 8.0 } else { 4.0 }) as f32;
         let curl_ease = ease(if excited { 8.0 } else { 3.5 }) as f32;
         self.loaf += ((loafing as u8 as f32) - self.loaf) * loaf_ease;
@@ -1158,6 +1185,8 @@ impl Pose {
             self.nod_max
         } else if yawning {
             -0.3 * yawn
+        } else if happy {
+            -0.12
         } else if grooming {
             (0.3 + (t_ms / 150.0).sin() * 0.08) as f32
         } else if curling {
@@ -1189,8 +1218,8 @@ impl Pose {
             -0.12
         } else if act == Some("tilt") {
             0.2
-        } else if self.joy > 0.05 {
-            (self.joy * 0.1).clamp(-0.2, 0.2)
+        } else if happy {
+            self.pet.side as f32 * 0.1 + (t_ms / 330.0).sin() as f32 * 0.06
         } else {
             0.0
         };
@@ -1238,13 +1267,11 @@ impl Pose {
         };
         self.tail_sway = (sway_idle + sway_typing + sway_flick) as f32;
 
-        // Ears: flick during the idle ear action, relax outward when petted.
         self.ear_flick = if act == Some("ear") {
             ((act_left / 0.42 * std::f64::consts::TAU).sin() * 0.28) as f32
         } else {
             0.0
         };
-        self.ear_relax = if self.joy > 0.5 { 0.2 } else { 0.0 };
 
         // Face extras: the yawn opens the mouth, the tongue shows while
         // licking and grooming.
@@ -1300,6 +1327,318 @@ mod motion_tests {
     }
     use sevenpaws_input::MouseButton;
     use sevenpaws_render::{layout, scene_render::Anim};
+
+    const VIEW: (u32, u32) = (396, 288);
+
+    fn petting_pose() -> Pose {
+        let mut pose = Pose::new(Default::default());
+        pose.last_frame = pose.started;
+        pose.blink_at = pose.started + Duration::from_secs(3600);
+        pose
+    }
+
+    fn pet_event(pose: &Pose, side: i8, at: std::time::Instant) {
+        pose.petting.lock().unwrap().event(side, at);
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn happy_tilt_uses_the_initial_side_and_elapsed_phase_with_happy_nod() {
+        for side in [1, -1] {
+            let mut pose = petting_pose();
+            let mut anim = Anim::default();
+            let start = pose.started;
+            let at = |ms| start + Duration::from_millis(ms);
+            pet_event(&pose, side, start);
+            pose.step(&mut anim, VIEW, at(50));
+            let tilt_target = side as f32 * 0.1 + (50.0_f64 / 330.0).sin() as f32 * 0.06;
+            let tilt_ease = 1.0 - (-0.05_f32 * 5.0).exp();
+            assert_close(anim.tilt, tilt_target * tilt_ease);
+            assert_close(anim.nod, -0.12 * (1.0 - (-0.05_f32 * 6.0).exp()));
+            assert!(anim.tilt * side as f32 > 0.0);
+
+            let previous = anim.tilt;
+            pet_event(&pose, -side, at(60));
+            pose.step(&mut anim, VIEW, at(100));
+            let tilt_target = side as f32 * 0.1 + (100.0_f64 / 330.0).sin() as f32 * 0.06;
+            assert_close(anim.tilt, previous + (tilt_target - previous) * tilt_ease);
+            assert_eq!(pose.pet.side, side);
+            assert_eq!(pose.last_input, start);
+        }
+    }
+
+    #[test]
+    fn happy_closes_current_lids_without_blush_or_outward_ear_relaxation() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let now = start + Duration::from_millis(100);
+        pet_event(&pose, 1, start);
+        pose.step(&mut anim, VIEW, now);
+        let face = pose.face(now);
+        assert_close(face.lid, 1.0 - (-0.1_f32 * 34.0).exp());
+        assert_eq!(face.joy, 0.0);
+        assert_eq!(pose.ears().relax, 0.0);
+        assert_eq!(pose.ears().flick, 0.0);
+        assert!(pose.happy(now) && pose.busy(now));
+    }
+
+    #[test]
+    fn fast_taps_wake_and_cancel_idle_actions_once_per_press_generation() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pose.last_input = start - Duration::from_secs(600);
+        pose.asleep = true;
+        pose.act = Some("groom");
+        pose.act_until = at(5000);
+        pet_event(&pose, -1, at(40));
+        pet_event(&pose, 0, at(41));
+        pose.step(&mut anim, VIEW, at(64));
+        assert!(!pose.is_asleep() && pose.happy(at(64)));
+        assert!(!pose.pet.held);
+        assert_eq!(pose.last_input, at(40));
+        assert_eq!(pose.blink_until, at(360));
+        assert_eq!(pose.blink_at, at(660));
+        assert_eq!(pose.act, None);
+        assert_eq!(pose.pet.generation, 1);
+        assert_eq!(pose.next_act, at(6080));
+        pose.step(&mut anim, VIEW, at(80));
+        assert_eq!(pose.last_input, at(40));
+        assert_eq!(pose.blink_until, at(360));
+        assert_eq!(pose.next_act, at(6080));
+
+        pose.asleep = true;
+        pose.act = Some("ear");
+        pet_event(&pose, 1, at(100));
+        pet_event(&pose, 0, at(101));
+        pose.step(&mut anim, VIEW, at(112));
+        assert!(!pose.is_asleep());
+        assert_eq!(pose.last_input, at(100));
+        assert_eq!(pose.blink_until, at(420));
+        assert_eq!(pose.blink_at, at(720));
+        assert_eq!(pose.act, None);
+        assert_eq!(pose.pet.generation, 2);
+        pet_event(&pose, 0, at(600));
+        pose.step(&mut anim, VIEW, at(700));
+        assert_eq!(pose.last_input, at(100));
+        assert!(pose.happy(at(1000)));
+        assert!(!pose.happy(at(1001)));
+    }
+
+    #[test]
+    fn release_happiness_and_busy_end_at_900ms_and_lids_reopen() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pet_event(&pose, 1, start);
+        pose.step(&mut anim, VIEW, start);
+        pose.face(start);
+        pose.step(&mut anim, VIEW, at(100));
+        pose.face(at(100));
+        pet_event(&pose, 0, at(100));
+        pose.step(&mut anim, VIEW, at(999));
+        assert!(pose.happy(at(999)) && pose.busy(at(999)));
+        assert!(!pose.pet.held);
+        let closed = pose.face(at(999)).lid;
+        assert!(closed > 0.999);
+        pose.step(&mut anim, VIEW, at(1000));
+        assert!(!pose.happy(at(1000)) && !pose.busy(at(1000)));
+        assert_close(pose.face(at(1000)).lid, closed * (-0.001_f32 * 16.0).exp());
+        assert_eq!(pose.last_input, start);
+        assert_eq!(pose.ears().relax, 0.0);
+    }
+
+    #[test]
+    fn holding_does_not_refresh_idle_time_and_sleep_has_pose_priority() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pose.sleep_after = 0.1;
+        pet_event(&pose, 1, start);
+        pose.step(&mut anim, VIEW, start);
+        pose.step(&mut anim, VIEW, at(50));
+        let (nod, tilt) = (anim.nod, anim.tilt);
+        pose.step(&mut anim, VIEW, at(101));
+        assert!(pose.is_asleep() && pose.happy(at(101)));
+        assert_close(
+            anim.nod,
+            nod + (0.5 - nod) * (1.0 - (-0.05_f32 * 6.0).exp()),
+        );
+        assert_close(
+            anim.tilt,
+            tilt + (0.16 - tilt) * (1.0 - (-0.05_f32 * 5.0).exp()),
+        );
+        assert!(pose.face(at(101)).lid > 0.96);
+        pose.step(&mut anim, VIEW, at(2000));
+        assert!(pose.is_asleep() && pose.pet.held && pose.happy(at(2000)));
+        assert!(
+            !pose.busy(at(2000)),
+            "deep sleep keeps its existing frame priority"
+        );
+        assert_eq!(pose.last_input, start);
+    }
+
+    #[test]
+    fn held_not_release_happiness_accelerates_loaf_and_curl_recovery() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pose.loaf = 1.0;
+        pose.curl = 1.0;
+        pose.act = Some("loaf");
+        pet_event(&pose, -1, start);
+        pose.step(&mut anim, VIEW, at(50));
+        let held_recovery = (-0.05_f32 * 8.0).exp();
+        assert_close(pose.loaf, held_recovery);
+        assert_close(pose.curl, held_recovery);
+        pet_event(&pose, 0, at(50));
+        pose.step(&mut anim, VIEW, at(100));
+        assert!(pose.happy(at(100)) && !pose.pet.held);
+        assert_close(pose.loaf, held_recovery * (-0.05_f32 * 4.0).exp());
+        assert_close(pose.curl, held_recovery * (-0.05_f32 * 3.5).exp());
+    }
+
+    #[test]
+    fn happy_excludes_calm_until_the_release_deadline() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pose.sleep_after = f32::INFINITY;
+        pose.next_act = start;
+        pet_event(&pose, 1, start);
+        pose.step(&mut anim, VIEW, at(8000));
+        assert_eq!(pose.act, None);
+        assert!(pose.busy(at(8000)));
+        pet_event(&pose, 0, at(8000));
+        pose.step(&mut anim, VIEW, at(8899));
+        assert_eq!(pose.act, None);
+        pose.step(&mut anim, VIEW, at(8900));
+        assert!(!pose.happy(at(8900)));
+        assert!(pose.act.is_some());
+        assert_eq!(pose.last_input, start);
+    }
+
+    #[test]
+    fn happy_keeps_mouse_typing_turn_gaze_and_paws_active() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pet_event(&pose, 1, start);
+        pose.mouse
+            .moved((1.2, 0.85), (396.0, 288.0), layout::LayoutId::K65, at(16));
+        pose.step(&mut anim, VIEW, at(32));
+        assert!(pose.face(at(32)).gaze_x.abs() > 0.001);
+        assert!(
+            paw_moved(pose.left.pos, pose.left.rest) || paw_moved(pose.right.pos, pose.right.rest)
+        );
+        pose.mouse.button(MouseButton::Left, true, at(40));
+        assert!(pose.key_input("KeyA", true, at(48)));
+        pose.step(&mut anim, VIEW, at(128));
+        assert!(pose.key_down[layout::active().key_index("KeyA").unwrap()]);
+        assert!(pose.right.held);
+        assert!(pose.mouse.pose(at(128), false).pressed);
+        assert!(anim.turn.abs() > 0.001 && anim.nod < 0.0);
+        assert!(pose.face(at(128)).gaze_y > 0.0);
+        assert!(pose.happy(at(128)));
+        assert_eq!(pose.pet.side, 1);
+    }
+
+    #[test]
+    fn eyelid_closing_and_reopening_rates_match_at_30_60_and_120hz() {
+        for hz in [30, 60, 120] {
+            let mut pose = petting_pose();
+            let start = pose.started;
+            pose.lid_act = true;
+            for frame in 1..=hz / 10 {
+                pose.face(start + Duration::from_secs_f64(f64::from(frame) / f64::from(hz)));
+            }
+            let closed = pose.lid;
+            assert_close(closed, 1.0 - (-0.1_f32 * 34.0).exp());
+            pose.lid_act = false;
+            for frame in 1..=hz / 10 {
+                pose.face(
+                    start
+                        + Duration::from_millis(100)
+                        + Duration::from_secs_f64(f64::from(frame) / f64::from(hz)),
+                );
+            }
+            assert_close(pose.lid, closed * (-0.1_f32 * 16.0).exp());
+        }
+    }
+
+    #[test]
+    fn eyelids_use_real_elapsed_time_capped_at_one_second() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        pose.lid = 1.0;
+        pose.step(&mut anim, VIEW, at(500));
+        assert_close(pose.face(at(500)).lid, (-0.5_f32 * 16.0).exp());
+        pose.lid = 1.0;
+        let capped = pose.face(at(2500)).lid;
+        assert!(capped > 5e-8 && capped < 2e-7);
+        assert_eq!(
+            pose.face(at(2500)).lid,
+            capped,
+            "zero elapsed time does not advance lids"
+        );
+    }
+
+    #[test]
+    fn happy_purr_includes_release_tail_respects_switches_and_prioritizes_sleep() {
+        let mut pose = petting_pose();
+        let mut anim = Anim::default();
+        let start = pose.started;
+        let at = |ms| start + Duration::from_millis(ms);
+        let check = |pose: &Pose, now, sleeping| {
+            for purr_pet in [false, true] {
+                for purr_sleep in [false, true] {
+                    let settings = sevenpaws_config::AppSettings {
+                        purr_pet,
+                        purr_sleep,
+                        ..Default::default()
+                    };
+                    let expected = if sleeping {
+                        if purr_sleep { 0.4 } else { 0.0 }
+                    } else if pose.happy(now) && purr_pet {
+                        0.85
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(
+                        purr_intensity(&settings, pose.happy(now), pose.is_asleep()),
+                        expected
+                    );
+                }
+            }
+        };
+        pet_event(&pose, -1, start);
+        pose.step(&mut anim, VIEW, start);
+        check(&pose, start, false);
+        pet_event(&pose, 0, at(20));
+        pose.step(&mut anim, VIEW, at(919));
+        assert!(pose.happy(at(919)) && !pose.pet.held);
+        check(&pose, at(919), false);
+        pose.sleep_after = 0.1;
+        pose.step(&mut anim, VIEW, at(919));
+        assert!(pose.is_asleep() && pose.happy(at(919)));
+        check(&pose, at(919), true);
+        pose.sleep_after = f32::INFINITY;
+        pose.step(&mut anim, VIEW, at(920));
+        assert!(!pose.happy(at(920)));
+        check(&pose, at(920), false);
+    }
 
     #[test]
     fn key_chips_follow_contacts_releases_and_privacy() {
