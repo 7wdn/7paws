@@ -80,6 +80,7 @@ pub struct AppSettings {
     pub sleep_minutes: u32,
     pub idle_actions: bool,
     pub show_key_labels: bool,
+    pub white_outline: bool,
     pub keyboard_layout: String,
     pub language: String,
     pub theme: String,
@@ -112,6 +113,7 @@ impl Default for AppSettings {
             sleep_minutes: 5,
             idle_actions: true,
             show_key_labels: true,
+            white_outline: false,
             keyboard_layout: "65".to_string(),
             language: "auto".to_string(),
             theme: "auto".to_string(),
@@ -398,6 +400,26 @@ mod tests {
     }
 
     #[test]
+    fn outline_edits_persist_without_changing_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"coat":"my-cat","opacity":0.6,"future":{"v":7}}"#).unwrap();
+        for enabled in [true, false, true] {
+            update(&path, |settings| settings.white_outline = enabled).unwrap();
+            update(&path, |settings| settings.language = "zh-CN".into()).unwrap();
+            save_window_position(&path, WindowPosition { x: -400, y: 220 }).unwrap();
+            let saved = try_load(&path).unwrap();
+            assert_eq!(saved.white_outline, enabled);
+            assert_eq!(saved.coat, "my-cat");
+            assert_eq!(saved.opacity, 0.6);
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(json["whiteOutline"], enabled);
+            assert_eq!(json["future"]["v"], 7);
+        }
+    }
+
+    #[test]
     fn concurrent_writers_apply_to_the_latest_document() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -457,6 +479,7 @@ mod tests {
         assert_eq!(d.coat, "tuxedo");
         assert_eq!(d.sleep_minutes, 5);
         assert!(!d.click_through_locked);
+        assert!(!d.white_outline);
     }
 
     #[test]
@@ -494,5 +517,23 @@ mod tests {
         assert!(json.contains("\"keyboardLayout\""));
         assert!(json.contains("\"clickThroughLocked\""));
         assert!(json.contains("\"sleepMinutes\""));
+        assert!(json.contains("\"whiteOutline\""));
+    }
+
+    #[test]
+    fn outline_defaults_off_for_existing_settings_and_round_trips_both_values() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"coat":"black","scale":0.8}"#).unwrap();
+        assert!(!legacy.white_outline);
+        for white_outline in [false, true] {
+            let settings = AppSettings {
+                white_outline,
+                ..legacy.clone()
+            };
+            let json = serde_json::to_string(&settings).unwrap();
+            assert_eq!(
+                serde_json::from_str::<AppSettings>(&json).unwrap(),
+                settings
+            );
+        }
     }
 }

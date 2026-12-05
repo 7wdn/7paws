@@ -30,6 +30,7 @@ use crate::readback;
 use crate::scene::{self, Scene};
 use crate::tail;
 use crate::texture::{CoatTexture, UNTEXTURED};
+use crate::white_outline::{OutlineSource, WhiteOutline};
 
 const SHADER: &str = r#"
 Texture2DArray<float4> coat_maps : register(t0);
@@ -157,6 +158,7 @@ pub struct SceneRenderer {
     coat_id: &'static str,
     coat_revision: u64,
     chip_draw: Option<Result<KeyChipDraw, String>>,
+    white_outline: Option<WhiteOutline>,
     uniform_buffer: windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
     target: RenderTarget,
     samples: u32,
@@ -656,6 +658,7 @@ impl SceneRenderer {
                 coat_id: coat.id,
                 coat_revision: crate::coat::revision(),
                 chip_draw: None,
+                white_outline: None,
                 uniform_buffer,
                 target,
                 samples,
@@ -711,6 +714,11 @@ impl SceneRenderer {
                 .then(|| ColorTarget::new(&self.device, width, height, self.samples))
                 .transpose()?;
             let depth_view = create_depth_view(&self.device, width, height, self.samples)?;
+            let outline_source = self
+                .white_outline
+                .as_ref()
+                .map(|_| OutlineSource::new(&self.device, width, height))
+                .transpose()?;
             match &mut self.target {
                 RenderTarget::Window(swap) => {
                     swap.resize(&self.context, width, height)?;
@@ -722,6 +730,9 @@ impl SceneRenderer {
             }
             self.multisampled = multisampled;
             self.depth_view = depth_view;
+            if let (Some(outline), Some(source)) = (&mut self.white_outline, outline_source) {
+                outline.source = source;
+            }
             self.width = width;
             self.height = height;
         }
@@ -746,6 +757,19 @@ impl SceneRenderer {
         Ok(())
     }
 
+    pub fn set_white_outline(&mut self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            if self.white_outline.is_none() {
+                self.white_outline =
+                    Some(WhiteOutline::new(&self.device, self.width, self.height)?);
+            }
+        } else if self.white_outline.is_some() {
+            WhiteOutline::unbind(&self.context);
+            self.white_outline = None;
+        }
+        Ok(())
+    }
+
     pub fn set_capture_background(&mut self, color: Option<u32>) {
         self.backdrop = color.map(crate::coat::rgb);
     }
@@ -762,6 +786,11 @@ impl SceneRenderer {
             Some([r, g, b]) => (1.0, [r, g, b, 1.0]),
             None => (self.opacity, [0.0; 4]),
         };
+        let (scene_opacity, clear) = if self.white_outline.is_some() {
+            (1.0, [0.0; 4])
+        } else {
+            (opacity, clear)
+        };
         // Safety: every handle was created by this renderer on the same device.
         unsafe {
             let uniforms = Uniforms::new(
@@ -769,7 +798,7 @@ impl SceneRenderer {
                 self.height,
                 frame.anim,
                 frame.tail.sway,
-                opacity,
+                scene_opacity,
             );
             let uniform = bytemuck::bytes_of(&uniforms);
             self.context.UpdateSubresource(
@@ -783,6 +812,8 @@ impl SceneRenderer {
 
             let draw_view = if let Some(source) = &self.multisampled {
                 &source.view
+            } else if let Some(outline) = &self.white_outline {
+                &outline.source.view
             } else if let Ok(target) = self.target.color(&self.device) {
                 &target.view
             } else {
@@ -867,18 +898,37 @@ impl SceneRenderer {
                 }
             }
 
+            if self.multisampled.is_some() || self.white_outline.is_some() {
+                self.context.OMSetRenderTargets(None, None);
+            }
             if let Some(source) = &self.multisampled {
-                let Ok(target) = self.target.color(&self.device) else {
+                let destination = if let Some(outline) = &self.white_outline {
+                    &outline.source.texture
+                } else if let Ok(target) = self.target.color(&self.device) {
+                    &target.texture
+                } else {
                     return Vec::new();
                 };
                 // Average coverage and premultiplied color into the single-sample output.
-                self.context.OMSetRenderTargets(None, None);
                 self.context.ResolveSubresource(
-                    &target.texture,
+                    destination,
                     0,
                     &source.texture,
                     0,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
+                );
+            }
+            if let Some(outline) = &self.white_outline {
+                let Ok(target) = self.target.color(&self.device) else {
+                    return Vec::new();
+                };
+                outline.draw(
+                    &self.context,
+                    &target.view,
+                    (self.width, self.height),
+                    frame.chip_dpi,
+                    opacity,
+                    self.backdrop,
                 );
             }
 
@@ -1277,6 +1327,650 @@ mod tests {
             sleep_z: None,
             rebuild: true,
         }
+    }
+
+    fn outline_source_pixels(renderer: &SceneRenderer) -> Vec<u8> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE};
+        let RenderTarget::Offscreen(target) = &renderer.target else {
+            panic!("offscreen renderer required");
+        };
+        let source = &renderer.white_outline.as_ref().unwrap().source.texture;
+        unsafe {
+            renderer.context.CopyResource(&target.staging, source);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            renderer
+                .context
+                .Map(&target.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let pixels = readback::tight_rows(
+                std::slice::from_raw_parts(
+                    mapped.pData.cast(),
+                    mapped.RowPitch as usize * renderer.height as usize,
+                ),
+                renderer.width,
+                renderer.height,
+                mapped.RowPitch,
+            );
+            renderer.context.Unmap(&target.staging, 0);
+            pixels
+        }
+    }
+
+    fn sample_alpha(pixels: &[[u8; 4]], size: (u32, u32), x: f32, y: f32) -> f32 {
+        let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+        let (fx, fy) = (x - ix as f32, y - iy as f32);
+        let at = |x: i32, y: i32| {
+            if x < 0 || y < 0 || x >= size.0 as i32 || y >= size.1 as i32 {
+                0.0
+            } else {
+                f32::from(pixels[(y as u32 * size.0 + x as u32) as usize][3]) / 255.0
+            }
+        };
+        let top = at(ix, iy) * (1.0 - fx) + at(ix + 1, iy) * fx;
+        let bottom = at(ix, iy + 1) * (1.0 - fx) + at(ix + 1, iy + 1) * fx;
+        top * (1.0 - fy) + bottom * fy
+    }
+
+    fn assert_outline_matches(
+        source: &[u8],
+        actual: &[u8],
+        size: (u32, u32),
+        dpi: f32,
+        opacity: f32,
+        backdrop: Option<[f32; 3]>,
+    ) {
+        assert_eq!(source.len(), (size.0 * size.1 * 4) as usize);
+        assert_eq!(actual.len(), source.len());
+        let source = source.as_chunks::<4>().0;
+        let background =
+            backdrop.map_or([0.0; 4], |[r, g, b]| [b * 255.0, g * 255.0, r * 255.0, 1.0]);
+        for (index, (before, pixel)) in source.iter().zip(actual.as_chunks::<4>().0).enumerate() {
+            let x = (index % size.0 as usize) as f32;
+            let y = (index / size.0 as usize) as f32;
+            let source_alpha = f32::from(before[3]) / 255.0;
+            let alpha = if before[3] == 255 {
+                1.0
+            } else {
+                let neighbors = std::array::from_fn(|dy| {
+                    std::array::from_fn(|dx| {
+                        sample_alpha(
+                            source,
+                            size,
+                            x + (dx as f32 - 1.0) * dpi,
+                            y + (dy as f32 - 1.0) * dpi,
+                        )
+                    })
+                });
+                crate::white_outline::alpha_after_shadows(neighbors)
+            };
+            let group_alpha = alpha * opacity;
+            let mut expected = [0.0; 4];
+            for channel in 0..3 {
+                expected[channel] = (f32::from(before[channel])
+                    + [226.0, 238.0, 241.0][channel] * (alpha - source_alpha))
+                    * opacity
+                    + background[channel] * (1.0 - group_alpha);
+            }
+            expected[3] = (group_alpha + background[3] * (1.0 - group_alpha)) * 255.0;
+            for (channel, (&actual, expected)) in pixel.iter().zip(expected).enumerate() {
+                assert!(
+                    (f32::from(actual) - expected).abs() <= 2.0,
+                    "outline at {x},{y}, DPI {dpi}, opacity {opacity}, channel {channel}: {pixel:?} != {expected} (source {before:?})"
+                );
+            }
+            if before[3] == 255 && opacity == 1.0 {
+                assert_eq!(pixel, before, "opaque interior changed at {x},{y}");
+            }
+            if alpha == 0.0 && backdrop.is_none() {
+                assert_eq!(*pixel, [0; 4], "halo outside the contour at {x},{y}");
+            }
+        }
+    }
+
+    fn assert_outline_unbound(renderer: &SceneRenderer) {
+        use windows::Win32::Graphics::Direct3D11::{ID3D11SamplerState, ID3D11ShaderResourceView};
+        let mut input: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        let mut sampler: [Option<ID3D11SamplerState>; 1] = [None];
+        let mut constants: [Option<ID3D11Buffer>; 1] = [None];
+        unsafe {
+            renderer.context.PSGetShaderResources(2, Some(&mut input));
+            renderer.context.PSGetSamplers(2, Some(&mut sampler));
+            renderer
+                .context
+                .PSGetConstantBuffers(2, Some(&mut constants));
+        }
+        assert!(input[0].is_none());
+        assert!(sampler[0].is_none());
+        assert!(constants[0].is_none());
+    }
+
+    fn offscreen_pixels(renderer: &SceneRenderer) -> Vec<u8> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        let RenderTarget::Offscreen(target) = &renderer.target else {
+            panic!("test requires an offscreen target");
+        };
+        unsafe {
+            renderer
+                .context
+                .CopyResource(&target.staging, &target.color.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            renderer
+                .context
+                .Map(&target.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let pixels = readback::tight_rows(
+                std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>(),
+                    mapped.RowPitch as usize * renderer.height as usize,
+                ),
+                renderer.width,
+                renderer.height,
+                mapped.RowPitch,
+            );
+            renderer.context.Unmap(&target.staging, 0);
+            pixels
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn white_outline_shader_preserves_overlap_color_and_transparent_texture_borders() {
+        let (width, height) = (9, 9);
+        let mut renderer = SceneRenderer::new(width, height).unwrap();
+        let outline = WhiteOutline::new(&renderer.device, width, height).unwrap();
+        let mut source = vec![0_u8; (width * height * 4) as usize];
+        for (x, y, pixel) in [
+            (0, 0, [40, 70, 90, 128]),
+            (4, 4, [15, 25, 35, 255]),
+            (7, 7, [30, 15, 20, 64]),
+        ] {
+            let index = ((y * width + x) * 4) as usize;
+            source[index..index + 4].copy_from_slice(&pixel);
+        }
+        unsafe {
+            renderer.context.UpdateSubresource(
+                &outline.source.texture,
+                0,
+                None,
+                source.as_ptr().cast(),
+                width * 4,
+                0,
+            );
+        }
+        let target = renderer
+            .target
+            .color(&renderer.device)
+            .unwrap()
+            .view
+            .clone();
+        for dpi in [0.8, 1.0, 1.25, 2.0] {
+            outline.draw(&renderer.context, &target, (width, height), dpi, 1.0, None);
+            let pixels = offscreen_pixels(&renderer);
+            assert_outline_matches(&source, &pixels, (width, height), dpi, 1.0, None);
+            assert_outline_unbound(&renderer);
+            if dpi == 1.0 {
+                let pixels = pixels.as_chunks::<4>().0;
+                assert_eq!(pixels[4 * width as usize + 4], [15, 25, 35, 255]);
+                assert_eq!(pixels[4 * width as usize + 3], [226, 238, 241, 255]);
+                assert_eq!(pixels[3 * width as usize + 3], [226, 238, 241, 255]);
+                assert_eq!(pixels[4 * width as usize + 2], [0; 4]);
+                assert_eq!(pixels[2 * width as usize], [0; 4]);
+                assert_eq!(pixels[0][3], 239);
+                assert_eq!(pixels[1][3], 192);
+                assert_eq!(pixels[width as usize + 1][3], 128);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn white_outline_is_opt_in_cached_and_disables_without_scene_reconfiguration() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = frame();
+        assert!(renderer.white_outline.is_none());
+        let baseline = renderer.render(&frame);
+        assert!(renderer.white_outline.is_none());
+        assert!(renderer.chip_draw.is_none());
+        frame.rebuild = false;
+        let geometry = renderer.geometry.vertices.clone();
+        let vertices = renderer.face_vertex_buffer.clone().unwrap();
+        let head = renderer.head_hit_test(frame.anim);
+        let regions = renderer.hit_regions().to_vec();
+        renderer.set_white_outline(false).unwrap();
+        assert_eq!(renderer.render(&frame), baseline);
+        renderer.set_white_outline(true).unwrap();
+        let resources = renderer.white_outline.as_ref().unwrap().cache_snapshot();
+        let outlined = renderer.render(&frame);
+        if let Some(directory) = std::env::var_os("SEVENPAWS_OUTLINE_FRAMES") {
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::write(directory.join("outline-off.bgra"), &baseline).unwrap();
+            std::fs::write(directory.join("outline-on.bgra"), &outlined).unwrap();
+        }
+        assert_ne!(outlined, baseline);
+        assert_outline_matches(&baseline, &outlined, (396, 288), 1.0, 1.0, None);
+        assert_outline_unbound(&renderer);
+        let border = baseline
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(outlined.as_chunks::<4>().0)
+            .filter(|(before, after)| before[3] == 0 && **after == [226, 238, 241, 255])
+            .count();
+        assert!(border > 20, "no thin near-white border: {border}");
+        assert_eq!(renderer.geometry.vertices, geometry);
+        assert_eq!(renderer.face_vertex_buffer.as_ref().unwrap(), &vertices);
+        let outlined_head = renderer.head_hit_test(frame.anim);
+        assert!(Arc::ptr_eq(&head.meshes[0], &outlined_head.meshes[0]));
+        assert!(Arc::ptr_eq(&head.meshes[1], &outlined_head.meshes[1]));
+        assert_eq!(head.bounds, outlined_head.bounds);
+        assert_eq!(renderer.hit_regions(), regions);
+        renderer.set_white_outline(true).unwrap();
+        assert_eq!(
+            renderer.white_outline.as_ref().unwrap().cache_snapshot(),
+            resources
+        );
+        assert_eq!(renderer.render(&frame), outlined);
+        assert_eq!(
+            renderer.white_outline.as_ref().unwrap().cache_snapshot(),
+            resources
+        );
+        renderer.set_white_outline(false).unwrap();
+        assert!(renderer.white_outline.is_none());
+        assert_outline_unbound(&renderer);
+        assert_eq!(renderer.render(&frame), baseline);
+        renderer.set_white_outline(false).unwrap();
+        assert_eq!(renderer.render(&frame), baseline);
+        renderer.set_white_outline(true).unwrap();
+        assert_eq!(renderer.render(&frame), outlined);
+        renderer.set_white_outline(false).unwrap();
+        assert_eq!(renderer.render(&frame), baseline);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn white_outline_single_sample_path_preserves_source_and_restores_original_pixels() {
+        let mut renderer = SceneRenderer::new(198, 144).unwrap();
+        renderer.samples = 1;
+        renderer.multisampled = None;
+        renderer.depth_view = create_depth_view(&renderer.device, 198, 144, 1).unwrap();
+        let mut frame = frame();
+        let baseline = renderer.render(&frame);
+        frame.rebuild = false;
+        renderer.set_white_outline(true).unwrap();
+        for dpi in [1.0, 1.25, 2.0] {
+            frame.chip_dpi = dpi;
+            let pixels = renderer.render(&frame);
+            assert_outline_matches(&baseline, &pixels, (198, 144), dpi, 1.0, None);
+            assert_eq!(renderer.render(&frame), pixels);
+            assert_outline_unbound(&renderer);
+        }
+        renderer.set_white_outline(false).unwrap();
+        assert_eq!(renderer.render(&frame), baseline);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn white_outline_resize_layouts_and_fractional_dpi_reuse_the_pipeline() {
+        use crate::layout::{self, LayoutId};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        };
+        struct Restore(LayoutId, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                layout::set_active(self.0);
+                layout::set_left_mouse(self.1);
+            }
+        }
+        let _restore = Restore(layout::active(), layout::left_mouse());
+        layout::set_active(LayoutId::K65);
+        layout::set_left_mouse(false);
+        let mut renderer = SceneRenderer::new(660, 480).unwrap();
+        let mut reference = SceneRenderer::new(660, 480).unwrap();
+        renderer.set_white_outline(true).unwrap();
+        let pipeline = renderer.white_outline.as_ref().unwrap().cache_snapshot();
+        let mut previous = pipeline;
+        let mut previous_size = (660, 480);
+        let mut frame = frame();
+        for (layout_id, width, height) in [
+            (LayoutId::K65, 660, 480),
+            (LayoutId::K98, 650, 520),
+            (LayoutId::K104, 740, 520),
+            (LayoutId::K65, 660, 480),
+        ] {
+            layout::set_active(layout_id);
+            for left_mouse in [false, true] {
+                layout::set_left_mouse(left_mouse);
+                renderer.reconfigure(width, height).unwrap();
+                reference.reconfigure(width, height).unwrap();
+                let resources = renderer.white_outline.as_ref().unwrap().cache_snapshot();
+                assert_eq!(&resources[3..], &pipeline[3..]);
+                if previous_size == (width, height) {
+                    assert_eq!(resources, previous);
+                } else {
+                    assert_ne!(&resources[..3], &previous[..3]);
+                }
+                let mut desc =
+                    windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+                unsafe {
+                    renderer
+                        .white_outline
+                        .as_ref()
+                        .unwrap()
+                        .source
+                        .texture
+                        .GetDesc(&mut desc);
+                }
+                assert_eq!(
+                    (desc.Width, desc.Height, desc.SampleDesc.Count),
+                    (width, height, 1)
+                );
+                assert_ne!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32, 0);
+                assert_ne!(desc.BindFlags & D3D11_BIND_RENDER_TARGET.0 as u32, 0);
+                frame.rebuild = true;
+                let baseline = reference.render(&frame);
+                for dpi in [0.8, 1.0, 1.25, 2.0] {
+                    frame.chip_dpi = dpi;
+                    let pixels = renderer.render(&frame);
+                    assert_outline_matches(&baseline, &pixels, (width, height), dpi, 1.0, None);
+                    assert_eq!(
+                        renderer.white_outline.as_ref().unwrap().cache_snapshot(),
+                        resources
+                    );
+                    frame.rebuild = false;
+                }
+                assert_outline_unbound(&renderer);
+                assert!(renderer.reconfigure(0, height).is_err());
+                assert_eq!(
+                    renderer.white_outline.as_ref().unwrap().cache_snapshot(),
+                    resources
+                );
+                previous = resources;
+                previous_size = (width, height);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn white_outline_group_opacity_is_premultiplied_without_alpha_inflation() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = frame();
+        frame.chip_dpi = 1.25;
+        let baseline = renderer.render(&frame);
+        frame.rebuild = false;
+        renderer.set_white_outline(true).unwrap();
+        let full = renderer.render(&frame);
+        for opacity in [0.0, 0.1, 0.4, 1.0] {
+            renderer.set_opacity(opacity).unwrap();
+            let faded = renderer.render(&frame);
+            assert_outline_matches(&baseline, &faded, (396, 288), 1.25, opacity, None);
+            for (opaque, pixel) in full.as_chunks::<4>().0.iter().zip(faded.as_chunks::<4>().0) {
+                assert!(pixel[3] <= (255.0 * opacity).ceil() as u8);
+                assert!(pixel[..3].iter().all(|&channel| channel <= pixel[3]));
+                for (&a, &b) in opaque.iter().zip(pixel) {
+                    assert!((f32::from(a) * opacity - f32::from(b)).abs() <= 1.5);
+                }
+            }
+            if opacity == 0.0 {
+                assert!(faded.iter().all(|&byte| byte == 0));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn white_outline_capture_backdrops_stay_opaque_and_keep_the_contour() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = frame();
+        let baseline = renderer.render(&frame);
+        frame.rebuild = false;
+        let colors = [0x00ff00, 0x0000ff, 0xff00ff];
+        let unoutlined: Vec<_> = colors
+            .into_iter()
+            .map(|color| {
+                renderer.set_capture_background(Some(color));
+                renderer.render(&frame)
+            })
+            .collect();
+        renderer.set_capture_background(None);
+        renderer.set_white_outline(true).unwrap();
+        let foreground = renderer.render(&frame);
+        for (color, original) in colors.into_iter().zip(&unoutlined) {
+            renderer.set_capture_background(Some(color));
+            renderer.set_opacity(0.1).unwrap();
+            let capture = renderer.render(&frame);
+            assert_outline_matches(
+                &baseline,
+                &capture,
+                (396, 288),
+                1.0,
+                1.0,
+                Some(crate::coat::rgb(color)),
+            );
+            assert!(
+                capture
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 255)
+            );
+            assert_ne!(capture, *original);
+            let contour = baseline
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(foreground.as_chunks::<4>().0)
+                .zip(capture.as_chunks::<4>().0)
+                .filter(|((before, with_outline), _)| {
+                    before[3] == 0 && **with_outline == [226, 238, 241, 255]
+                })
+                .count();
+            assert!(contour > 20);
+            for ((before, with_outline), pixel) in baseline
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(foreground.as_chunks::<4>().0)
+                .zip(capture.as_chunks::<4>().0)
+            {
+                if before[3] == 0 && *with_outline == [226, 238, 241, 255] {
+                    assert_eq!(*pixel, [226, 238, 241, 255]);
+                }
+            }
+            for opacity in [0.0, 0.4, 1.0] {
+                renderer.set_opacity(opacity).unwrap();
+                assert_eq!(renderer.render(&frame), capture);
+            }
+        }
+        renderer.set_white_outline(false).unwrap();
+        assert!(renderer.white_outline.is_none());
+        for (color, original) in colors.into_iter().zip(unoutlined) {
+            renderer.set_capture_background(Some(color));
+            assert_eq!(renderer.render(&frame), original);
+        }
+        renderer.set_capture_background(None);
+        renderer.set_opacity(1.0).unwrap();
+        assert_eq!(renderer.render(&frame), baseline);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn white_outline_never_filters_key_chips_or_sleep_z() {
+        let mut renderer = SceneRenderer::new(660, 480).unwrap();
+        let mut reference = SceneRenderer::new(660, 480).unwrap();
+        let mut frame = frame();
+        frame.chip_dpi = 1.5;
+        let baseline = reference.render(&frame);
+        renderer.set_white_outline(true).unwrap();
+        let outlined = renderer.render(&frame);
+        assert_outline_matches(&baseline, &outlined, (660, 480), 1.5, 1.0, None);
+        frame.rebuild = false;
+        let (x, z) = crate::key_index("KeyA")
+            .and_then(crate::key_position)
+            .unwrap();
+        let chips = [KeyChip {
+            label: "A",
+            anchor: [x as f32, z as f32],
+            rise: 80.0,
+            scale: 1.0,
+            opacity: 1.0,
+        }];
+        for (key, sleep) in [(true, false), (false, true), (true, true)] {
+            frame.chips = if key { &chips } else { &[] };
+            frame.sleep_z = sleep.then_some(SleepZ { elapsed: 1.2 });
+            let original_text = reference.render(&frame);
+            let outlined_text = renderer.render(&frame);
+            let mut text_pixels = 0;
+            for (((before, with_outline), original), actual) in baseline
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(outlined.as_chunks::<4>().0)
+                .zip(original_text.as_chunks::<4>().0)
+                .zip(outlined_text.as_chunks::<4>().0)
+            {
+                if before[3] == 0 && with_outline[3] == 0 {
+                    assert_eq!(
+                        actual, original,
+                        "text or its transparent neighbors acquired an outline"
+                    );
+                    if original[3] > 0 {
+                        text_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                text_pixels > 30,
+                "no isolated text pixels: {text_pixels}, key {key}, sleep {sleep}"
+            );
+            if key {
+                assert!(
+                    outlined_text
+                        .as_chunks::<4>()
+                        .0
+                        .contains(&[246, 253, 255, 255])
+                );
+            }
+            assert_outline_unbound(&renderer);
+        }
+        frame.chips = &[];
+        frame.sleep_z = None;
+        assert_eq!(renderer.render(&frame), outlined);
+        renderer.set_white_outline(false).unwrap();
+        assert_eq!(renderer.render(&frame), baseline);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware adapter"]
+    fn white_outline_tracks_animated_silhouettes_without_changing_head_hits_or_tail_buffers() {
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut reference = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = frame();
+        let baseline = renderer.render(&frame);
+        let head = renderer.head_hit_test(frame.anim);
+        let regions = renderer.hit_regions().to_vec();
+        reference.render(&frame);
+        renderer.set_white_outline(true).unwrap();
+        frame.rebuild = false;
+        let vertices = renderer.face_vertex_buffer.clone().unwrap();
+        let indices = renderer.face_index_buffer.clone().unwrap();
+        let vertex_bytes = buffer_bytes(&renderer, &vertices);
+        let index_bytes = buffer_bytes(&renderer, &indices);
+        for anim in [
+            Anim::default(),
+            Anim {
+                shear_x: -0.4,
+                turn: -0.55,
+                nod: -0.12,
+                tilt: 0.14,
+                ..Default::default()
+            },
+            Anim {
+                shear_x: 0.3,
+                turn: 0.4,
+                nod: 0.2,
+                tilt: -0.12,
+                breath: 1.0,
+                ..Default::default()
+            },
+        ] {
+            frame.anim = anim;
+            for sway in [-0.4, 0.35] {
+                frame.tail.sway = sway;
+                let original = reference.render(&frame);
+                let pixels = renderer.render(&frame);
+                let source = outline_source_pixels(&renderer);
+                // Independent MSAA resolves can differ by one byte at color boundaries.
+                assert!(
+                    original
+                        .iter()
+                        .zip(&source)
+                        .all(|(&a, &b)| a.abs_diff(b) <= 1)
+                );
+                assert_outline_matches(&source, &pixels, (396, 288), 1.0, 1.0, None);
+                assert_ne!(pixels, baseline);
+                assert_eq!(renderer.face_vertex_buffer.as_ref().unwrap(), &vertices);
+                assert_eq!(renderer.face_index_buffer.as_ref().unwrap(), &indices);
+                assert_eq!(buffer_bytes(&renderer, &vertices), vertex_bytes);
+                assert_eq!(buffer_bytes(&renderer, &indices), index_bytes);
+                let moved_head = renderer.head_hit_test(anim);
+                let original_head = reference.head_hit_test(anim);
+                assert!(Arc::ptr_eq(&head.meshes[0], &moved_head.meshes[0]));
+                assert!(Arc::ptr_eq(&head.meshes[1], &moved_head.meshes[1]));
+                assert_eq!(moved_head.bounds, original_head.bounds);
+                assert_eq!(renderer.hit_regions(), regions);
+                let mut hits = 0;
+                for y in (0..288_usize).step_by(7) {
+                    for x in (0..396_usize).step_by(7) {
+                        let point = ((x as f32 + 0.5) / 396.0, (y as f32 + 0.5) / 288.0);
+                        let side = moved_head.side_at(point);
+                        assert_eq!(side, original_head.side_at(point));
+                        if side.is_some() {
+                            assert!(original[(y * 396 + x) * 4 + 3] > 0);
+                            assert!(pixels[(y * 396 + x) * 4 + 3] > 0);
+                            hits += 1;
+                        }
+                    }
+                }
+                assert!(
+                    hits > 40,
+                    "head no longer follows the presented pose: {hits}"
+                );
+            }
+        }
+        frame.anim = Anim {
+            fwd: 0.2,
+            squat: 0.55,
+            loaf: 1.0,
+            head_drop: -0.3,
+            ..Default::default()
+        };
+        frame.face.lid = 1.0;
+        frame.ears.flick = 0.28;
+        frame.tail.down = 1.0;
+        frame.rebuild = true;
+        let original = reference.render(&frame);
+        let pixels = renderer.render(&frame);
+        assert_outline_matches(&original, &pixels, (396, 288), 1.0, 1.0, None);
+        let sleeping_head = renderer.head_hit_test(frame.anim);
+        assert!(!Arc::ptr_eq(&head.meshes[1], &sleeping_head.meshes[1]));
+        assert_eq!(
+            sleeping_head.bounds,
+            reference.head_hit_test(frame.anim).bounds
+        );
+        frame.rebuild = false;
+        frame.tail.sway = -0.3;
+        let original = reference.render(&frame);
+        let pixels = renderer.render(&frame);
+        assert_outline_matches(&original, &pixels, (396, 288), 1.0, 1.0, None);
+        assert!(Arc::ptr_eq(
+            &sleeping_head.meshes[1],
+            &renderer.head_hit_test(frame.anim).meshes[1]
+        ));
+        renderer.set_white_outline(false).unwrap();
+        assert_eq!(renderer.render(&frame), original);
+        assert!(renderer.white_outline.is_none());
     }
 
     #[test]

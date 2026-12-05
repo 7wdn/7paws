@@ -27,6 +27,8 @@ pub mod scene_render;
 mod sleep_z;
 pub mod tail;
 pub mod texture;
+#[cfg(any(windows, test))]
+mod white_outline;
 
 pub use scene::{key_count, key_index, key_position};
 

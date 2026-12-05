@@ -107,6 +107,9 @@ fn render_loop(
     pose.chips
         .enable(settings.show_key_labels && !settings.privacy_mode);
     renderer.set_capture_background(capture_color(&settings));
+    if let Err(err) = renderer.set_white_outline(settings.white_outline) {
+        eprintln!("[7paws] cannot set initial outline: {err}");
+    }
     if let Err(err) = renderer.set_opacity(settings.opacity) {
         eprintln!("[7paws] cannot set initial opacity: {err}");
     }
@@ -141,6 +144,12 @@ fn render_loop(
                 sevenpaws_platform::set_hit_regions(renderer.hit_regions());
                 last_mouse_drawn = None;
                 last_ears_drawn = None;
+                last_presented = None;
+            }
+            if settings.white_outline != next.white_outline {
+                if let Err(err) = renderer.set_white_outline(next.white_outline) {
+                    eprintln!("[7paws] cannot update outline: {err}");
+                }
                 last_presented = None;
             }
             if settings.opacity != next.opacity {
@@ -230,7 +239,7 @@ fn render_loop(
         if meshes_moved {
             frame.rebuild =
                 pose_rebuild || ears_changed || mouse_moved || got_input || pose.keys_animating();
-            if !pose.chips.frame.is_empty() || frame.sleep_z.is_some() {
+            if settings.white_outline || !pose.chips.frame.is_empty() || frame.sleep_z.is_some() {
                 frame.chip_dpi = sevenpaws_platform::window_scale(window);
             }
             let _ = renderer.render(&frame);
@@ -2442,6 +2451,12 @@ fn run_shot(path: String) {
             std::process::exit(1);
         }
     };
+    if let Err(err) = renderer.set_white_outline(
+        settings.white_outline || shot_args.iter().any(|arg| arg == "--white-outline"),
+    ) {
+        eprintln!("[7paws] cannot initialize outline: {err}");
+        std::process::exit(1);
+    }
     log_rss("after renderer init (shot)");
     let anim = sevenpaws_render::scene_render::Anim {
         shear_x: parse_float("--shear").unwrap_or(0.0),

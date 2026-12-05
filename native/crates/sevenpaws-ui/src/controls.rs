@@ -175,6 +175,7 @@ pub enum Toggle {
     Tray,
     LeftMouse,
     KeyLabels,
+    WhiteOutline,
     StreamBackdrop,
     PurrPet,
     PurrSleep,
@@ -186,7 +187,7 @@ pub enum Toggle {
 }
 
 impl Toggle {
-    pub const GENERAL: [Self; 10] = [
+    pub const GENERAL: [Self; 11] = [
         Self::LeftMouse,
         Self::OnTop,
         Self::ClickThrough,
@@ -197,6 +198,7 @@ impl Toggle {
         Self::PurrSleep,
         Self::Idle,
         Self::KeyLabels,
+        Self::WhiteOutline,
     ];
 
     pub fn set(self, s: &mut AppSettings, value: bool) {
@@ -208,6 +210,7 @@ impl Toggle {
             Self::Tray => s.show_tray_icon = value,
             Self::LeftMouse => s.left_mouse = value,
             Self::KeyLabels => s.show_key_labels = value,
+            Self::WhiteOutline => s.white_outline = value,
             Self::StreamBackdrop => s.stream_green_screen = value,
             Self::PurrPet => s.purr_pet = value,
             Self::PurrSleep => s.purr_sleep = value,
@@ -232,6 +235,7 @@ impl Toggle {
             Self::Tray => ["Show tray icon", "显示托盘图标", "顯示托盤圖示"],
             Self::LeftMouse => ["Mouse on left side", "鼠标在左手边", "滑鼠在左手邊"],
             Self::KeyLabels => ["Show key letters", "显示按键字母", "顯示按鍵字母"],
+            Self::WhiteOutline => ["White outline", "白色描边", "白色描邊"],
             Self::StreamBackdrop => ["Green screen", "直播绿幕", "直播綠幕"],
             Self::PurrPet => ["Purr when petted", "按住呼噜声", "按住呼嚕聲"],
             Self::PurrSleep => ["Purr in sleep", "自动睡眠呼噜声", "自動睡眠呼嚕聲"],
@@ -260,6 +264,7 @@ impl Toggle {
             Self::Tray => s.show_tray_icon,
             Self::LeftMouse => s.left_mouse,
             Self::KeyLabels => s.show_key_labels,
+            Self::WhiteOutline => s.white_outline,
             Self::StreamBackdrop => s.stream_green_screen,
             Self::PurrPet => s.purr_pet,
             Self::PurrSleep => s.purr_sleep,
@@ -305,6 +310,59 @@ impl Slider {
         match self {
             Self::Scale => s.scale = value,
             Self::Opacity => s.opacity = value,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn white_outline_toggle_changes_only_its_setting() {
+        let original = AppSettings {
+            coat: "black".into(),
+            opacity: 0.6,
+            show_key_labels: false,
+            ..Default::default()
+        };
+        let mut settings = original.clone();
+        assert!(!Toggle::WhiteOutline.value(&settings));
+        assert_eq!(
+            Toggle::GENERAL
+                .iter()
+                .filter(|&&toggle| toggle == Toggle::WhiteOutline)
+                .count(),
+            1
+        );
+        for enabled in [true, false] {
+            Toggle::WhiteOutline.set(&mut settings, enabled);
+            assert_eq!(Toggle::WhiteOutline.value(&settings), enabled);
+            assert_eq!(
+                settings,
+                AppSettings {
+                    white_outline: enabled,
+                    ..original.clone()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn white_outline_has_all_three_labels() {
+        for (language, expected) in [
+            ("en", "White outline"),
+            ("zh-CN", "白色描边"),
+            ("zh-TW", "白色描邊"),
+        ] {
+            let settings = AppSettings {
+                language: language.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                Toggle::WhiteOutline.label(Lang::for_settings(&settings)),
+                expected
+            );
         }
     }
 }
