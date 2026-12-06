@@ -307,8 +307,17 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     if policy == StartupPolicy::Standard && settings.run_as_admin {
         match platform::startup::request_admin(args) {
             Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(err) => eprintln!("[7paws] could not request administrator startup: {err}"),
+            Ok(false) => platform::startup::show_admin_restart_feedback(
+                config::ui_language(&settings.language),
+                None,
+            ),
+            Err(err) => {
+                eprintln!("[7paws] could not restart as administrator: {err}");
+                platform::startup::show_admin_restart_feedback(
+                    config::ui_language(&settings.language),
+                    Some(&err),
+                );
+            }
         }
     }
     if policy != StartupPolicy::Isolated && settings.autostart {
@@ -409,10 +418,13 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             desktop.restarting = false;
             match result {
                 Ok(true) => platform::close(window),
-                Ok(false) => {}
-                Err(err) => platform::startup::show_error(
+                Ok(false) => platform::startup::show_admin_restart_feedback(
                     config::ui_language(&desktop.current.language),
-                    &err,
+                    None,
+                ),
+                Err(err) => platform::startup::show_admin_restart_feedback(
+                    config::ui_language(&desktop.current.language),
+                    Some(&err),
                 ),
             }
         }

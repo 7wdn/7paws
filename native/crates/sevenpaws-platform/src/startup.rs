@@ -22,7 +22,9 @@ use windows::{
             Shell::{
                 SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
             },
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL},
+            WindowsAndMessaging::{
+                MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_SHOWNORMAL,
+            },
         },
     },
     core::{HRESULT, PCWSTR, w},
@@ -226,6 +228,42 @@ pub fn show_error(language: &str, detail: &str) {
             w!("7paws"),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+fn admin_restart_message(language: &str, error: Option<&str>) -> String {
+    let (canceled, failed, limitation) = match language {
+        "zh-CN" => (
+            "已取消以管理员身份重启。",
+            "未能以管理员身份重启。",
+            "小猫会继续以普通权限运行。在任务管理器等管理员窗口内，键盘和鼠标动作仍可能无法同步。可在设置中再次选择“以管理员身份重启”。",
+        ),
+        "zh-TW" => (
+            "已取消以系統管理員身分重新啟動。",
+            "未能以系統管理員身分重新啟動。",
+            "小貓會繼續以一般權限執行。在工作管理員等系統管理員視窗內，鍵盤和滑鼠動作仍可能無法同步。可在設定中再次選擇「以系統管理員身分重新啟動」。",
+        ),
+        _ => (
+            "The administrator restart was canceled.",
+            "Could not restart as administrator.",
+            "7paws will continue with standard permissions. Keyboard and mouse actions in Task Manager and other administrator windows may still not sync. You can choose \"Restart as administrator\" again in Settings.",
+        ),
+    };
+    match error {
+        Some(detail) => format!("{failed}\n{detail}\n\n{limitation}"),
+        None => format!("{canceled}\n\n{limitation}"),
+    }
+}
+
+pub fn show_admin_restart_feedback(language: &str, error: Option<&str>) {
+    let message = wide(OsStr::new(&admin_restart_message(language, error)));
+    let icon = if error.is_some() {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
+    unsafe {
+        let _ = MessageBoxW(None, PCWSTR(message.as_ptr()), w!("7paws"), MB_OK | icon);
     }
 }
 

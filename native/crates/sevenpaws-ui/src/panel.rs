@@ -1191,21 +1191,46 @@ impl SettingsPanel {
         }
     }
 
-    fn game_controls(&self, t: Theme, cx: &Context<Self>) -> Div {
+    fn input_permissions(&self, t: Theme, cx: &Context<Self>) -> Div {
         let restart = self.lang.text([
             "Restart as administrator",
             "以管理员身份重启",
             "以系統管理員身分重新啟動",
         ]);
         let enabled = self.startup_policy == StartupPolicy::Standard && self.action_pipe;
+        let status = self.lang.text(match self.startup_policy {
+            StartupPolicy::Standard => [
+                "Currently running with standard permissions",
+                "当前以普通权限运行",
+                "目前以一般權限執行",
+            ],
+            StartupPolicy::Elevated => [
+                "Currently running as administrator",
+                "当前以管理员身份运行",
+                "目前以系統管理員身分執行",
+            ],
+            StartupPolicy::Isolated => [
+                "Standalone preview: pet permissions cannot be verified",
+                "独立预览：无法确认小猫的运行权限",
+                "獨立預覽：無法確認小貓的執行權限",
+            ],
+        });
         section(t)
             .border_b_0()
             .child(
                 div().pb(px(8.)).child(caption(
                     self.lang
-                        .text(["Fullscreen games", "全屏游戏", "全螢幕遊戲"]),
+                        .text(["Input permissions", "输入权限", "輸入權限"]),
                     t,
                 )),
+            )
+            .child(
+                div()
+                    .pb(px(8.))
+                    .text_size(px(10.))
+                    .line_height(px(14.))
+                    .text_color(t.muted)
+                    .child(status),
             )
             .child(self.toggle(Toggle::RunAsAdmin, t, cx))
             .when(self.startup_policy != StartupPolicy::Elevated, |el| {
@@ -1220,19 +1245,19 @@ impl SettingsPanel {
                         }))
                         .a11y_disabled(!enabled),
                 )
-                .child(
-                    div()
-                        .pt(px(8.))
-                        .text_size(px(10.))
-                        .line_height(px(14.))
-                        .text_color(t.muted)
-                        .child(self.lang.text([
-                            "Only for games that run as administrator",
-                            "仅用于以管理员身份运行的游戏",
-                            "僅用於以系統管理員身分執行的遊戲",
-                        ])),
-                )
             })
+            .child(
+                div()
+                    .pt(px(8.))
+                    .text_size(px(10.))
+                    .line_height(px(14.))
+                    .text_color(t.muted)
+                    .child(self.lang.text([
+                        "To sync keys, clicks, and scrolling in Task Manager or other administrator windows, the pet needs matching administrator permissions.",
+                        "同步任务管理器等管理员窗口内的键盘、点击和滚轮动作，需要让小猫以同等的管理员权限运行。",
+                        "同步工作管理員等系統管理員視窗內的鍵盤、點擊與滾輪動作，需要讓小貓以相同的系統管理員權限執行。",
+                    ])),
+            )
     }
 
     fn mcp_controls(&self, t: Theme, cx: &Context<Self>) -> Div {
@@ -2047,7 +2072,7 @@ impl Render for SettingsPanel {
                     .child(self.toggle(Toggle::ReminderBubble, t, cx))
                     .child(self.reminder_fields(t)),
             )
-            .child(self.game_controls(t, cx));
+            .child(self.input_permissions(t, cx));
         div()
             .id("settings")
             .relative()

@@ -1,8 +1,4 @@
-//! Global keyboard and mouse hooks for the native pet.
-//!
-//! Phase 0 spike: WH_KEYBOARD_LL / WH_MOUSE_LL on Windows. The callback only
-//! enqueues; repeat detection, privacy taps and mouse throttling run on a
-//! consumer thread. Raw key codes never leave the process.
+//! Native keyboard and mouse input with Windows Raw Input, cursor fallback, and filtering.
 
 pub mod keymap;
 
