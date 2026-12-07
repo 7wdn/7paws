@@ -280,12 +280,25 @@ Launch at login on macOS registers `~/Library/LaunchAgents/com.qoder.7paws.plist
 
 ## Tech stack
 
-- **Desktop shell** — Tauri 2 + Rust; global input hooks, windows, tray, click-through and settings persistence.
-- **Frontend** — TypeScript + Vite without a UI framework; three.js + WebGL renders the 3D pet.
+- **Native Windows build (this branch)** — The `native/` Rust workspace uses Win32 + D3D11 for the pet, GPUI for settings, and Media Foundation + WASAPI for local audio, without WebView.
+- **Legacy desktop shell** — Tauri 2 + Rust; global input hooks, windows, tray, click-through and settings persistence.
+- **Legacy frontend** — TypeScript + Vite without a UI framework; three.js + WebGL renders the 3D pet.
 - **Input** — Windows low-level keyboard/mouse hooks; macOS CGEventTap (Accessibility + Input Monitoring).
-- **Audio** — WebAudio plays the bundled purr recording; no network audio assets; no network requests, accounts or telemetry.
+- **Legacy audio** — WebAudio plays the bundled purr recording; no network audio assets; no network requests, accounts or telemetry.
 
 ## Build from source
+
+Build this branch's native Windows version inside `native/` with its specified Rust toolchain:
+
+```powershell
+cd native
+cargo build --release --locked -p sevenpaws-app -p sevenpaws-ui
+.\target\release\7paws.exe
+```
+
+The native pet is `native/target/release/7paws.exe`; its GPUI settings helper is `7paws-settings.exe` in the same directory. Neither uses WebView.
+
+Legacy Tauri build:
 
 ```bash
 pnpm install
@@ -325,9 +338,10 @@ cargo check
 ```text
 .
 ├─ .github/workflows/   CI, manual builds and tag releases
+├─ native/              Native Windows Rust workspace (Win32 / D3D11 / GPUI / WASAPI)
 ├─ src/                 Frontend entry, adapter, coats, audio and styles
 ├─ public/vendor/       three.js and the 3D renderer
-├─ public/audio/        Bundled purr recording
+├─ public/audio/        Bundled purr and handoff audio (embedded in native builds)
 ├─ src-tauri/           Tauri windows, global input, settings, tray and platform config
 ├─ assets/              App icon source, alternate icons and README logo
 ├─ index.html           Pet window skeleton and startup error overlay

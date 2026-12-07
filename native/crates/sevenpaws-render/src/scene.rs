@@ -52,7 +52,7 @@ pub const GROUP_CAT: u32 = 3;
 pub const GROUP_HEAD: u32 = 4;
 pub const GROUP_TAIL: u32 = 5;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Scene {
     pub positions: Vec<[f32; 3]>,
     pub colors: Vec<[f32; 3]>,
@@ -63,7 +63,7 @@ pub struct Scene {
     pub back_indices: Vec<u32>,
     /// World-space AABB per interactive part, in `Part` order.
     pub parts: Vec<(Part, [f32; 6])>,
-    group: u32,
+    pub(crate) group: u32,
 }
 
 impl Scene {
@@ -218,8 +218,8 @@ pub fn key_index(code: &str) -> Option<usize> {
     crate::layout::active().key_index(code)
 }
 
-const BODY_SLICES: usize = 56;
-const BODY_STACKS: usize = 44;
+pub(crate) const BODY_SLICES: usize = 56;
+pub(crate) const BODY_STACKS: usize = 44;
 const HEAD_SLICES: usize = 40;
 const HEAD_STACKS: usize = 28;
 

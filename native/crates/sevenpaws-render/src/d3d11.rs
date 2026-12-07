@@ -97,14 +97,14 @@ VSOut vs_main(VSIn input) {
     output.clip = mul(view_proj, float4(p, 1.0));
     output.color = input.color;
     output.coat_uv = input.coat_uv;
-    output.layer = input.coat_uv.y < 0.0 ? 2u : input.group == 4u ? 1u : 0u;
+    output.layer = input.coat_uv.y < 0.0 ? 4u : input.group == 9u ? 3u : input.group == 8u ? 2u : (input.group == 4u || input.group == 7u) ? 1u : 0u;
     return output;
 }
 
 float4 ps_main(VSOut input) : SV_TARGET {
     float2 dx = ddx(input.coat_uv), dy = ddy(input.coat_uv);
     float3 color = input.color;
-    if (input.layer < 2u) {
+    if (input.layer < 4u) {
         color = coat_maps.SampleGrad(coat_sampler, float3(input.coat_uv, input.layer), dx, dy).rgb;
     }
     return float4(color * opacity, opacity);
@@ -182,6 +182,11 @@ pub struct SceneRenderer {
     dyn_front_count: u32,
     dyn_back_count: u32,
     dynamic_head: Arc<HeadGeometry>,
+    handoff_old: Option<crate::handoff::Snapshot>,
+    handoff_new: Option<crate::handoff::Snapshot>,
+    handoff_pose: Option<super::HandoffPose>,
+    handoff_desk: Option<Geometry>,
+    handoff_regions: Vec<[f32; 4]>,
     width: u32,
     height: u32,
 }
@@ -679,6 +684,11 @@ impl SceneRenderer {
                 dyn_front_count: 0,
                 dyn_back_count: 0,
                 dynamic_head: Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
+                handoff_old: None,
+                handoff_new: None,
+                handoff_pose: None,
+                handoff_desk: None,
+                handoff_regions: Vec::new(),
                 width,
                 height,
             })
@@ -687,10 +697,24 @@ impl SceneRenderer {
 
     /// Window-normalized hit rectangles, head first.
     pub fn hit_regions(&self) -> &[[f32; 4]] {
+        if self.handoff_pose.is_some() && !self.handoff_regions.is_empty() {
+            return &self.handoff_regions;
+        }
         &self.geometry.hit_regions
     }
 
     pub fn head_hit_test(&self, anim: Anim) -> HeadHitTest {
+        if self.handoff_pose.is_some() {
+            return crate::head_pick::hit_test(
+                self.width,
+                self.height,
+                Anim::default(),
+                [
+                    Arc::clone(&self.dynamic_head),
+                    Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
+                ],
+            );
+        }
         crate::head_pick::hit_test(
             self.width,
             self.height,
@@ -742,10 +766,42 @@ impl SceneRenderer {
             self.coat_revision = crate::coat::revision();
         }
         self.geometry = geometry;
+        if self.handoff_old.is_some() {
+            self.handoff_new = Some(crate::handoff::Snapshot::capture());
+            self.handoff_desk = Some(Geometry::upload(
+                &self.device,
+                crate::handoff::desk(),
+                width,
+                height,
+            )?);
+            if let (Some(old), Some(new)) = (&self.handoff_old, &self.handoff_new) {
+                bind_handoff_coats(&self.device, &self.context, &new.maps, &old.maps)?;
+            }
+        }
         // Reuse dynamic buffer capacity, but force an upload on the next frame.
         self.dyn_front_count = 0;
         self.dyn_back_count = 0;
         Ok(())
+    }
+
+    pub fn prepare_handoff(&mut self) {
+        self.handoff_old = Some(crate::handoff::Snapshot::capture());
+    }
+
+    pub fn set_handoff(&mut self, pose: Option<super::HandoffPose>) {
+        let was_active = self.handoff_pose.is_some();
+        self.handoff_pose = pose;
+        if pose.is_none() && (was_active || self.handoff_old.is_some()) {
+            self.handoff_old = None;
+            self.handoff_new = None;
+            self.handoff_desk = None;
+            self.handoff_regions.clear();
+            self.dyn_front_count = 0;
+            self.dyn_back_count = 0;
+            if let Err(err) = bind_coat(&self.device, &self.context, &crate::coat::active()) {
+                eprintln!("[7paws] cannot restore coat: {err}");
+            }
+        }
     }
 
     /// Sets the opacity of the whole scene for the next frame.
@@ -845,7 +901,12 @@ impl SceneRenderer {
             let constants = [Some(self.uniform_buffer.clone())];
             self.context.VSSetConstantBuffers(0, Some(&constants));
             self.context.PSSetConstantBuffers(0, Some(&constants));
-            let vertex_buffers = [Some(self.geometry.vertices.clone())];
+            let geometry = self
+                .handoff_desk
+                .as_ref()
+                .filter(|_| self.handoff_pose.is_some())
+                .unwrap_or(&self.geometry);
+            let vertex_buffers = [Some(geometry.vertices.clone())];
             let strides = [std::mem::size_of::<Vertex>() as u32];
             let offsets = [0u32];
             self.context.IASetVertexBuffers(
@@ -856,21 +917,22 @@ impl SceneRenderer {
                 Some(offsets.as_ptr()),
             );
             self.context.IASetIndexBuffer(
-                &self.geometry.indices,
+                &geometry.indices,
                 windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                 0,
             );
 
             self.context.RSSetState(&self.raster_any);
-            self.context.DrawIndexed(self.geometry.front_count, 0, 0);
-            if self.geometry.back_count > 0 {
+            self.context.DrawIndexed(geometry.front_count, 0, 0);
+            if geometry.back_count > 0 {
                 self.context.RSSetState(&self.raster_back);
                 self.context
-                    .DrawIndexed(self.geometry.back_count, self.geometry.front_count, 0);
+                    .DrawIndexed(geometry.back_count, geometry.front_count, 0);
             }
 
             let has_dynamic = self.dyn_front_count > 0 || self.dyn_back_count > 0;
-            let uploaded = (!has_dynamic || frame.rebuild) && self.upload_dynamic(frame);
+            let uploaded = (!has_dynamic || frame.rebuild || self.handoff_pose.is_some())
+                && self.upload_dynamic(frame);
             if (uploaded || has_dynamic)
                 && let (Some(vb), Some(ib)) = (&self.face_vertex_buffer, &self.face_index_buffer)
             {
@@ -990,32 +1052,64 @@ impl SceneRenderer {
     /// nothing to draw.
     unsafe fn upload_dynamic(&mut self, frame: &crate::scene_render::Frame) -> bool {
         use windows::Win32::Graphics::Direct3D11::*;
-        let mut dynamic = face::build(&frame.face, face::head_matrix());
+        let active = self.handoff_pose.is_some();
+        let mut dynamic = if active {
+            crate::DynamicMesh::default()
+        } else {
+            face::build(&frame.face, face::head_matrix())
+        };
         dynamic.extend(&keys::build(scene::keys(), &frame.keys));
-        dynamic.extend(&limbs::build(
-            &frame.paws,
-            frame.anim.shear_x,
-            frame.anim.fwd,
-            frame.anim.breath,
-            frame.anim.squat,
-            frame.anim.bounce,
-        ));
-        dynamic.extend(&tail::build(frame.tail));
+        if !active {
+            dynamic.extend(&limbs::build(
+                &frame.paws,
+                frame.anim.shear_x,
+                frame.anim.fwd,
+                frame.anim.breath,
+                frame.anim.squat,
+                frame.anim.bounce,
+            ));
+            dynamic.extend(&tail::build(frame.tail));
+            dynamic.extend(&ears::build(frame.ears));
+        }
         dynamic.extend(&mouse::build(frame.mouse));
-        dynamic.extend(&ears::build(frame.ears));
         if dynamic.is_empty() {
             return false;
         }
+        let dynamic = if let (Some(pose), Some(old), Some(new)) =
+            (self.handoff_pose, &self.handoff_old, &self.handoff_new)
+        {
+            let mut posed = crate::handoff::build(old, new, pose);
+            self.handoff_regions = posed.hit_regions(scene::view_proj(self.width, self.height));
+            crate::handoff::append_dynamic(
+                &mut posed,
+                &dynamic,
+                glam::Mat4::IDENTITY,
+                scene::GROUP_STATIC,
+            );
+            posed
+        } else {
+            let count = dynamic.positions.len();
+            Scene {
+                positions: dynamic.positions,
+                colors: dynamic.colors,
+                groups: dynamic.groups,
+                indices: dynamic.indices,
+                back_indices: dynamic.back_indices,
+                coat_uvs: vec![UNTEXTURED; count],
+                ..Default::default()
+            }
+        };
         let vertices: Vec<Vertex> = dynamic
             .positions
             .iter()
             .zip(&dynamic.colors)
             .zip(&dynamic.groups)
-            .map(|((position, color), group)| Vertex {
+            .zip(&dynamic.coat_uvs)
+            .map(|(((position, color), group), uv)| Vertex {
                 position: *position,
                 color: *color,
                 group: *group,
-                coat_uv: UNTEXTURED,
+                coat_uv: *uv,
             })
             .collect();
         let mut indices = dynamic.indices.clone();
@@ -1099,9 +1193,24 @@ impl SceneRenderer {
             self.dyn_front_count = front_count;
             self.dyn_back_count = indices.len() as u32 - front_count;
         }
+        let groups = if active {
+            dynamic
+                .groups
+                .iter()
+                .map(|g| {
+                    if *g == crate::handoff::NEW_HEAD || *g == crate::handoff::OLD_HEAD {
+                        scene::GROUP_HEAD
+                    } else {
+                        scene::GROUP_STATIC
+                    }
+                })
+                .collect()
+        } else {
+            dynamic.groups
+        };
         self.dynamic_head = crate::head_pick::geometry(
             &dynamic.positions,
-            &dynamic.groups,
+            &groups,
             &dynamic.indices,
             &dynamic.back_indices,
         );
@@ -1136,21 +1245,39 @@ fn bind_coat(
     context: &ID3D11DeviceContext,
     coat: &Coat,
 ) -> Result<(), String> {
+    let maps = CoatTexture::new(coat);
+    bind_coat_layers(device, context, maps.size, &maps.layers)
+}
+
+fn bind_handoff_coats(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    new: &CoatTexture,
+    old: &CoatTexture,
+) -> Result<(), String> {
+    let (size, layers) = crate::texture::handoff_layers(new, old);
+    bind_coat_layers(device, context, size, &layers)
+}
+
+fn bind_coat_layers(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    size: u32,
+    layers: &[Vec<Vec<u8>>],
+) -> Result<(), String> {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
-    let maps = CoatTexture::new(coat);
     let desc = D3D11_TEXTURE2D_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        MipLevels: maps.layers[0].len() as u32,
-        ArraySize: maps.layers.len() as u32,
+        MipLevels: layers[0].len() as u32,
+        ArraySize: layers.len() as u32,
         Usage: D3D11_USAGE_IMMUTABLE,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        ..texture_desc(maps.size, maps.size, 1)
+        ..texture_desc(size, size, 1)
     };
     // D3D11 expects all mip levels of one array slice before the next slice.
-    let data: Vec<_> = maps
-        .layers
+    let data: Vec<_> = layers
         .iter()
         .flat_map(|layer| {
             layer
@@ -1158,7 +1285,7 @@ fn bind_coat(
                 .enumerate()
                 .map(|(mip, bytes)| D3D11_SUBRESOURCE_DATA {
                     pSysMem: bytes.as_ptr().cast(),
-                    SysMemPitch: (maps.size >> mip) * 4,
+                    SysMemPitch: (size >> mip) * 4,
                     SysMemSlicePitch: 0,
                 })
         })
@@ -1327,6 +1454,37 @@ mod tests {
             sleep_z: None,
             rebuild: true,
         }
+    }
+
+    #[test]
+    fn handoff_draws_two_actors_and_restores_the_exact_normal_scene() {
+        let mut renderer = SceneRenderer::new(660, 480).unwrap();
+        let frame = frame();
+        let before = renderer.render(&frame);
+        renderer.prepare_handoff();
+        renderer.reconfigure(660, 480).unwrap();
+        renderer.set_handoff(Some(super::super::HandoffPose {
+            seconds: 2.2,
+            elapsed: 6.0,
+        }));
+        let during = renderer.render(&frame);
+        assert_ne!(during, before);
+        assert!(during.chunks_exact(4).any(|p| p[3] > 0));
+        assert_eq!(renderer.hit_regions().len(), 6);
+        let head = renderer.head_hit_test(Anim::default());
+        assert!(!head.meshes[0].positions.is_empty());
+        renderer.set_handoff(None);
+        let after = renderer.render(&frame);
+        assert_eq!(
+            after, before,
+            "normal geometry, face and materials must be restored"
+        );
+        assert_eq!(renderer.hit_regions().len(), 5);
+        assert!(
+            renderer.handoff_old.is_none()
+                && renderer.handoff_new.is_none()
+                && renderer.handoff_desk.is_none()
+        );
     }
 
     fn outline_source_pixels(renderer: &SceneRenderer) -> Vec<u8> {

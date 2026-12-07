@@ -248,6 +248,69 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
     mesh
 }
 
+/// The same ellipsoid eyes, clipped along an inward sloping upper lid.
+pub(crate) fn handoff_face(
+    coat: &crate::coat::Coat,
+    head: Mat4,
+    threat: f64,
+    timid: f64,
+    facing: f64,
+    seconds: f64,
+) -> DynamicMesh {
+    let mut mesh = DynamicMesh::default();
+    let ex = 0.37 * EYE_SPREAD;
+    let er = 0.205 * EYE_SIZE;
+    let height = er * mix(0.74, 0.82, threat);
+    for side in [-1.0, 1.0] {
+        let cx = side * ex;
+        let clipped = |x, y, rx, ry, lift, pad| {
+            let mut patch = fill_patch(x, y, rx, ry, side * EYE_TILT * (1.0 - threat), lift);
+            for point in &mut patch.points {
+                let top = EYE_Y + height * (0.18 + 0.7 * side * (point[0] as f64 - cx) / er) + pad;
+                let y = mix(point[1] as f64, (point[1] as f64).min(top), threat);
+                *point = on_head(point[0] as f64, y, point[2] as f64, lift);
+            }
+            patch
+        };
+        if threat > 0.04 {
+            push_patch(
+                &mut mesh,
+                clipped(cx, EYE_Y, er + 0.025, height + 0.02, 0.008, 0.02),
+                crate::coat::rgb(0x171714),
+                head,
+            );
+        }
+        push_patch(
+            &mut mesh,
+            clipped(cx, EYE_Y, er, height, 0.018, 0.0),
+            if side < 0.0 { coat.eye } else { coat.eye2 },
+            head,
+        );
+        push_patch(
+            &mut mesh,
+            clipped(
+                cx + facing * threat * er * 0.24,
+                EYE_Y - threat * er * 0.2,
+                er * mix(if timid > 0.0 { 0.48 } else { 0.3 }, 0.4, threat),
+                er * mix(0.62, 0.4, threat),
+                0.026,
+                0.0,
+            ),
+            PUPIL,
+            head,
+        );
+    }
+    if threat > 0.8 && ((seconds > 1.1 && seconds < 1.45) || (seconds > 1.8 && seconds < 2.15)) {
+        push_patch(
+            &mut mesh,
+            fill_patch(0.0, -0.29, 0.115, 0.035, 0.0, 0.02),
+            PUPIL,
+            head,
+        );
+    }
+    mesh
+}
+
 pub(crate) fn forehead(coat: &crate::coat::Coat, head: Mat4) -> DynamicMesh {
     let mut mesh = DynamicMesh::default();
     if coat.pattern != crate::coat::Pattern::Solid || coat.stripe != coat.fur {

@@ -280,12 +280,25 @@ macOS 的開機自動啟動透過 `~/Library/LaunchAgents/com.qoder.7paws.plist`
 
 ## 技術棧
 
-- **桌面外殼** — Tauri 2 + Rust；全域鍵鼠鉤子、視窗、托盤、點擊穿透和設定持久化。
-- **前端** — TypeScript + Vite，無 UI 框架；three.js + WebGL 渲染 3D 小貓。
+- **Windows 原生版（本分支）** — `native/` Rust 工作區；Win32 + D3D11 繪製桌寵，GPUI 設定視窗，Media Foundation + WASAPI 播放本機音訊，無 WebView。
+- **舊版桌面外殼** — Tauri 2 + Rust；全域鍵鼠鉤子、視窗、托盤、點擊穿透和設定持久化。
+- **舊版前端** — TypeScript + Vite，無 UI 框架；three.js + WebGL 渲染 3D 小貓。
 - **輸入** — Windows 低階鍵鼠鉤子；macOS CGEventTap（輔助使用 + 輸入監控）。
-- **音訊** — WebAudio 播放內建呼嚕錄音，無網路音訊資源；沒有網路請求、帳號或遙測。
+- **舊版音訊** — WebAudio 播放內建呼嚕錄音，無網路音訊資源；沒有網路請求、帳號或遙測。
 
 ## 從原始碼建置
+
+本分支的 Windows 原生版，在 `native/` 中使用其指定的 Rust 工具鏈建置：
+
+```powershell
+cd native
+cargo build --release --locked -p sevenpaws-app -p sevenpaws-ui
+.\target\release\7paws.exe
+```
+
+原生桌寵與 GPUI 設定程式分別為 `native/target/release/7paws.exe` 和同目錄的 `7paws-settings.exe`；兩者都不使用 WebView。
+
+舊版 Tauri 建置：
 
 ```bash
 pnpm install
@@ -325,9 +338,10 @@ cargo check
 ```text
 .
 ├─ .github/workflows/   CI、手動建置與 tag 發佈
+├─ native/              Windows 原生 Rust 工作區（Win32 / D3D11 / GPUI / WASAPI）
 ├─ src/                 前端入口、轉接層、毛色、音訊與樣式
 ├─ public/vendor/       three.js 與 3D 渲染器
-├─ public/audio/        內建呼嚕錄音
+├─ public/audio/        內建呼嚕與換班音訊（原生版於編譯時嵌入）
 ├─ src-tauri/           Tauri 視窗、全域輸入、設定、托盤與平台設定
 ├─ assets/              應用程式圖示源、備選圖示與 README logo
 ├─ index.html           小貓視窗骨架與啟動錯誤提示

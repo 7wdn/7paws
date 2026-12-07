@@ -7,6 +7,7 @@ use crate::coat::{Coat, Pattern};
 const SIZE: u32 = 256;
 pub(crate) const UNTEXTURED: [f32; 2] = [0.0, -1.0];
 
+#[derive(Clone)]
 pub(crate) struct CoatTexture {
     pub size: u32,
     pub layers: [Vec<Vec<u8>>; 2],
@@ -57,6 +58,34 @@ impl CoatTexture {
             layers: [mips(body.take()), mips(head.take())],
         }
     }
+}
+
+/// Two actors keep independent maps, including custom spots captured before a coat change.
+pub(crate) fn handoff_layers(new: &CoatTexture, old: &CoatTexture) -> (u32, Vec<Vec<Vec<u8>>>) {
+    let size = new.size.max(old.size);
+    let expand = |maps: &CoatTexture| {
+        if maps.size == size {
+            return maps.layers.to_vec();
+        }
+        maps.layers
+            .iter()
+            .map(|layer| {
+                let mut mips = Vec::new();
+                let mut dim = size;
+                loop {
+                    mips.push(layer[0][..4].repeat((dim * dim) as usize));
+                    if dim == 1 {
+                        break;
+                    }
+                    dim /= 2;
+                }
+                mips
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut layers = expand(new);
+    layers.extend(expand(old));
+    (size, layers)
 }
 
 fn draw_spot(map: &mut Pixmap, spot: &sevenpaws_config::cats::CatSpot) {

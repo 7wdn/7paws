@@ -85,7 +85,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
     out.clip = u.view_proj * vec4<f32>(p, 1.0);
     out.color = in.color;
     out.coat_uv = in.coat_uv;
-    out.layer = select(select(0u, 1u, in.group == 4u), 2u, in.coat_uv.y < 0.0);
+    out.layer = select(select(select(select(0u, 1u, in.group == 4u || in.group == 7u), 2u, in.group == 8u), 3u, in.group == 9u), 4u, in.coat_uv.y < 0.0);
     return out;
 }
 
@@ -93,7 +93,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dx = dpdx(in.coat_uv);
     let dy = dpdy(in.coat_uv);
-    if (in.layer < 2u) {
+    if (in.layer < 4u) {
         return textureSampleGrad(coat_maps, coat_sampler, in.coat_uv, i32(in.layer), dx, dy);
     }
     return vec4<f32>(in.color, 1.0);

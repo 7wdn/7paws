@@ -2,6 +2,8 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod handoff;
 #[cfg(windows)]
 mod key_chips;
 #[cfg(windows)]
@@ -74,8 +76,11 @@ fn render_loop(
     use std::time::{Duration, Instant};
 
     let mut settings = scene.settings;
-    let mut custom = scene.cat;
-    select_scene(&settings, custom.as_ref());
+    let mut displayed = Appearance {
+        id: settings.coat.clone(),
+        custom: scene.cat,
+    };
+    select_scene(&settings, displayed.custom.as_ref());
     let mut renderer = match sevenpaws_render::scene_render::SceneRenderer::new_for_window(
         window.hwnd_raw(),
         window.width,
@@ -123,19 +128,42 @@ fn render_loop(
     }
     let mut sim_tick: u64 = 0;
     let mut purr = sevenpaws_audio::Purr::default();
+    let mut handoff_sound = sevenpaws_audio::HandoffSound::default();
+    let mut handoff = handoff::Handoff::<Appearance>::default();
     let mut next_purr = Instant::now();
 
     while running.load(Ordering::Acquire) {
+        let mut force_redraw = false;
         if let Some(scene) = changes.try_iter().last() {
             let next = scene.settings;
-            let cat_changed = settings.coat != next.coat || custom != scene.cat;
-            custom = scene.cat;
+            let target = Appearance {
+                id: next.coat.clone(),
+                custom: scene.cat,
+            };
+            let mut cat_changed = false;
+            match handoff.request(&displayed.id, &next.coat, target) {
+                handoff::Request::Update(target) => {
+                    cat_changed = displayed != target;
+                    displayed = target;
+                }
+                handoff::Request::Begin(target) => {
+                    if sevenpaws_platform::is_visible(window) {
+                        renderer.prepare_handoff();
+                        let now = Instant::now();
+                        handoff.begin(now);
+                        pose.reset_handoff(now);
+                        purr.set_intensity(0.0);
+                    }
+                    displayed = target;
+                    cat_changed = true;
+                }
+                handoff::Request::Queued => {}
+            }
             let layout_changed = settings.keyboard_layout != next.keyboard_layout;
             let desk_changed = layout_changed || settings.left_mouse != next.left_mouse;
             let (w, h) = settings::dimensions(&next);
             if desk_changed || cat_changed || (window.width, window.height) != (w, h) {
-                select_scene(&next, custom.as_ref());
-                if let Err(err) = renderer.reconfigure(w, h) {
+                if let Err(err) = rebuild_appearance(&mut renderer, &next, &displayed, w, h) {
                     eprintln!("[7paws] scene reconfiguration failed: {err}");
                     sevenpaws_platform::close(window);
                     return;
@@ -179,6 +207,70 @@ fn render_loop(
             settings = next;
         }
         let frame_start = Instant::now();
+        let mut handoff_pose = None;
+        if !sevenpaws_platform::is_visible(window) && handoff.active() {
+            handoff_sound.stop();
+            renderer.set_handoff(None);
+            if let Some(target) = handoff.finish() {
+                displayed = target;
+                if let Err(err) = rebuild_appearance(
+                    &mut renderer,
+                    &settings,
+                    &displayed,
+                    window.width,
+                    window.height,
+                ) {
+                    eprintln!("[7paws] hidden scene update failed: {err}");
+                    sevenpaws_platform::close(window);
+                    return;
+                }
+            }
+            pose.reset_handoff(frame_start);
+            force_redraw = true;
+        } else if handoff.active() {
+            if handoff.sound_due(frame_start) {
+                handoff_sound.play();
+            }
+            if let Some(progress) = handoff.progress(frame_start, handoff_sound.is_active()) {
+                if progress.finished() {
+                    renderer.set_handoff(None);
+                    handoff_sound.stop();
+                    let pending = handoff.finish();
+                    pose.reset_handoff(frame_start);
+                    force_redraw = true;
+                    if let Some(target) = pending {
+                        renderer.prepare_handoff();
+                        displayed = target;
+                        if let Err(err) = rebuild_appearance(
+                            &mut renderer,
+                            &settings,
+                            &displayed,
+                            window.width,
+                            window.height,
+                        ) {
+                            eprintln!("[7paws] queued scene update failed: {err}");
+                            sevenpaws_platform::close(window);
+                            return;
+                        }
+                        handoff.begin(frame_start);
+                        handoff_pose = Some(sevenpaws_render::scene_render::HandoffPose {
+                            seconds: 0.0,
+                            elapsed: 0.0,
+                        });
+                    }
+                } else {
+                    handoff_pose = Some(sevenpaws_render::scene_render::HandoffPose {
+                        seconds: progress.seconds,
+                        elapsed: progress.elapsed,
+                    });
+                }
+            }
+        }
+        renderer.set_handoff(handoff_pose);
+        let handing_off = handoff.active();
+        if handing_off {
+            pose.hold_handoff(frame_start);
+        }
         if simulate {
             // ~6 keys/s alternating hands: the reference's steady typing load.
             sim_tick += 1;
@@ -189,10 +281,13 @@ fn render_loop(
             }
         }
         let got_input = pose.advance(window, &input, &mut anim, frame_start);
+        if handing_off {
+            pose.chips.clear();
+        }
         if frame_start >= next_purr {
             let intensity = purr_intensity(&settings, pose.happy(frame_start), pose.is_asleep());
             purr.set_intensity(
-                if intensity > 0.0 && sevenpaws_platform::is_visible(window) {
+                if intensity > 0.0 && !handing_off && sevenpaws_platform::is_visible(window) {
                     intensity
                 } else {
                     0.0
@@ -204,7 +299,7 @@ fn render_loop(
         let paws = pose.paws();
         let ears = pose.ears();
         let mouse = pose.mouse.pose(frame_start, pose.asleep);
-        let busy = pose.busy(frame_start);
+        let busy = handing_off || pose.busy(frame_start);
         let chips_changed = pose.chips.update(frame_start);
 
         let mut frame = sevenpaws_render::scene_render::Frame {
@@ -230,20 +325,30 @@ fn render_loop(
                 || prev.pressed != mouse.pressed
                 || (prev.wheel - mouse.wheel).abs() > 0.002
         });
-        let meshes_moved = got_input
+        let meshes_moved = handing_off
+            || force_redraw
+            || got_input
             || pose.keys_animating()
             || pose_moved
             || ears_changed
             || mouse_moved
             || chips_changed;
         if meshes_moved {
-            frame.rebuild =
-                pose_rebuild || ears_changed || mouse_moved || got_input || pose.keys_animating();
+            frame.rebuild = handing_off
+                || force_redraw
+                || pose_rebuild
+                || ears_changed
+                || mouse_moved
+                || got_input
+                || pose.keys_animating();
             if settings.white_outline || !pose.chips.frame.is_empty() || frame.sleep_z.is_some() {
                 frame.chip_dpi = sevenpaws_platform::window_scale(window);
             }
             let _ = renderer.render(&frame);
             sevenpaws_platform::set_head_hit_test(renderer.head_hit_test(anim));
+            if handing_off || force_redraw {
+                sevenpaws_platform::set_hit_regions(renderer.hit_regions());
+            }
             last_presented = Some(drawn_pose(last_presented, &frame));
             last_mouse_drawn = Some(mouse);
             if frame.rebuild {
@@ -277,8 +382,32 @@ fn render_loop(
         }
         stats.maybe_report();
     }
+    handoff_sound.stop();
     stats.finish();
     println!("[7paws] render loop stopped after {frames} frames");
+}
+
+#[cfg(windows)]
+#[derive(Clone, PartialEq)]
+struct Appearance {
+    id: String,
+    custom: Option<sevenpaws_config::cats::CustomCat>,
+}
+
+#[cfg(windows)]
+fn rebuild_appearance(
+    renderer: &mut sevenpaws_render::scene_render::SceneRenderer,
+    settings: &sevenpaws_config::AppSettings,
+    appearance: &Appearance,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let mut displayed = settings.clone();
+    displayed.coat = appearance.id.clone();
+    select_scene(&displayed, appearance.custom.as_ref());
+    renderer
+        .reconfigure(width, height)
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(windows)]
@@ -820,6 +949,38 @@ impl Pose {
             paw.held = false;
             paw.pending_key = None;
         }
+    }
+
+    fn hold_handoff(&mut self, now: std::time::Instant) {
+        self.wake(now);
+        self.sleep_at = None;
+        self.asleep = false;
+        self.pet = petting::Petting::default();
+        *self.petting.lock().unwrap() = self.pet;
+    }
+
+    fn reset_handoff(&mut self, now: std::time::Instant) {
+        self.hold_handoff(now);
+        self.reset_keys();
+        let rest = sevenpaws_render::scene_render::PawPose::default();
+        self.left = Paw::new(rest.left);
+        self.right = Paw::new(rest.right);
+        self.shear = 0.0;
+        self.fwd = 0.0;
+        self.fwd_goal = 0.0;
+        self.mouse_lean = 0.0;
+        self.turn = 0.0;
+        self.nod = 0.0;
+        self.tilt = 0.0;
+        self.loaf = 0.0;
+        self.curl = 0.0;
+        self.low = 0.0;
+        self.yawn = 0.0;
+        self.tongue = 0.0;
+        self.lid_act = false;
+        self.tail_down = 0.0;
+        self.woke_at = None;
+        self.last_key = now - Duration::from_secs(10);
     }
 
     fn land_key(&mut self, index: usize, now: std::time::Instant) {
@@ -1430,6 +1591,55 @@ mod motion_tests {
         pose.sleep_at = Some(pose.started - Duration::from_secs(1));
         pose.asleep = true;
         pose
+    }
+
+    #[test]
+    fn handoff_wakes_without_changing_privacy_and_keeps_long_audio_awake() {
+        let mut pose = sleeping_pose();
+        pose.privacy = true;
+        pose.sleep_after = 0.001;
+        let start = pose.started + Duration::from_secs(600);
+        pose.reset_handoff(start);
+        let mut anim = Anim::default();
+        for tick in 0..750 {
+            let now = start + Duration::from_millis(tick * 16);
+            pose.hold_handoff(now);
+            pose.step(&mut anim, VIEW, now);
+            assert!(!pose.is_asleep());
+            assert!(pose.sleep_z(now).is_none());
+            assert!(pose.act.is_none());
+            assert!(pose.privacy);
+        }
+    }
+
+    #[test]
+    fn handoff_exit_releases_old_paws_keys_and_pet_gestures() {
+        let mut pose = petting_pose();
+        let now = pose.started + Duration::from_secs(1);
+        pose.held.insert("KeyQ", (true, now));
+        pose.key_down.fill(true);
+        pose.key_glow.fill(1.0);
+        pose.left.held = true;
+        pose.left.pos = [10.0; 3];
+        pose.right.pos = [-10.0; 3];
+        pet_event(&pose, -1, now);
+        pose.loaf = 1.0;
+        pose.curl = 1.0;
+        pose.reset_handoff(now);
+        assert!(pose.held.is_empty());
+        assert!(pose.key_down.iter().all(|down| !down));
+        assert!(pose.key_glow.iter().all(|glow| *glow == 0.0));
+        assert_eq!(
+            pose.paws().left,
+            sevenpaws_render::scene_render::PawPose::default().left
+        );
+        assert_eq!(
+            pose.paws().right,
+            sevenpaws_render::scene_render::PawPose::default().right
+        );
+        assert!(!pose.happy(now));
+        assert!(!pose.petting.lock().unwrap().held);
+        assert_eq!((pose.loaf, pose.curl), (0.0, 0.0));
     }
 
     fn frame_fixture() -> sevenpaws_render::scene_render::Frame<'static> {
@@ -2436,7 +2646,15 @@ fn run_shot(path: String) {
         settings.coat = id;
     }
     let custom = custom_cats.iter().find(|cat| cat.id == settings.coat);
-    select_scene(&settings, custom);
+    let handoff_from = parse_value(&shot_args, "--handoff-from");
+    if let Some(ref id) = handoff_from {
+        let mut outgoing = settings.clone();
+        outgoing.coat = id.clone();
+        let old_custom = custom_cats.iter().find(|cat| cat.id == *id);
+        select_scene(&outgoing, old_custom);
+    } else {
+        select_scene(&settings, custom);
+    }
     let (width, height) = parse_value(&shot_args, "--size")
         .and_then(|value| {
             let (w, h) = value.split_once('x')?;
@@ -2451,6 +2669,19 @@ fn run_shot(path: String) {
             std::process::exit(1);
         }
     };
+    if handoff_from.is_some() {
+        renderer.prepare_handoff();
+        select_scene(&settings, custom);
+        if let Err(err) = renderer.reconfigure(width, height) {
+            eprintln!("[7paws] cannot configure handoff shot: {err}");
+            std::process::exit(1);
+        }
+        let seconds = parse_float("--handoff-seconds").unwrap_or(2.2);
+        renderer.set_handoff(Some(sevenpaws_render::scene_render::HandoffPose {
+            seconds,
+            elapsed: parse_float("--handoff-elapsed").unwrap_or(seconds),
+        }));
+    }
     if let Err(err) = renderer.set_white_outline(
         settings.white_outline || shot_args.iter().any(|arg| arg == "--white-outline"),
     ) {

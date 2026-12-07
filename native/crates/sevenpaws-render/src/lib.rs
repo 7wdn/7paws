@@ -9,6 +9,7 @@ pub mod coat;
 pub mod ears;
 pub mod face;
 mod geometry;
+mod handoff;
 #[cfg(windows)]
 mod head_pick;
 #[cfg(windows)]

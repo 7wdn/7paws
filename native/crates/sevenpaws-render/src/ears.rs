@@ -24,10 +24,22 @@ pub struct EarPose {
 
 /// Builds both ears for the current pose, in world space at the resting head.
 pub fn build(pose: EarPose) -> DynamicMesh {
+    build_for_coat(
+        pose,
+        &crate::coat::active(),
+        scene::head_matrix(0.0, 0.0),
+        0.0,
+    )
+}
+
+pub(crate) fn build_for_coat(
+    pose: EarPose,
+    coat: &crate::coat::Coat,
+    head: Mat4,
+    pitch: f32,
+) -> DynamicMesh {
     static SURFACES: OnceLock<(geometry::Mesh, geometry::Mesh)> = OnceLock::new();
     let (ear, inner) = SURFACES.get_or_init(surfaces);
-    let coat = crate::coat::active();
-    let head = scene::head_matrix(0.0, 0.0);
     let mut mesh = DynamicMesh::default();
     for (index, side) in [-1.0f32, 1.0].into_iter().enumerate() {
         let s = side as f64;
@@ -41,6 +53,7 @@ pub fn build(pose: EarPose) -> DynamicMesh {
         let ear_at = head
             * Mat4::from_translation(Vec3::new((s * 0.46 * EAR_SPREAD) as f32, 0.3, -0.04))
             * Mat4::from_rotation_z(rotation as f32)
+            * Mat4::from_rotation_x(pitch)
             * Mat4::from_scale(Vec3::splat(EAR_SIZE as f32));
         let flatten = Mat4::from_scale(Vec3::new(1.0, 1.0, EAR_T as f32));
         mesh.push(ear, ear_at * flatten, coat.ear, GROUP_HEAD);

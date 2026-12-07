@@ -123,10 +123,10 @@ fn run(rx: Receiver<f32>, mut intensity: f32) -> Result<()> {
     Ok(())
 }
 
-struct Com;
+pub(super) struct Com;
 
 impl Com {
-    fn initialize() -> Result<Self> {
+    pub(super) fn initialize() -> Result<Self> {
         // SAFETY: This thread owns the COM apartment and pairs each success with uninitialize.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
         Ok(Self)
@@ -158,9 +158,9 @@ impl Drop for MediaFoundation {
 }
 
 #[derive(PartialEq, Eq)]
-struct Format {
-    sample_rate: u32,
-    channels: u16,
+pub(super) struct Format {
+    pub(super) sample_rate: u32,
+    pub(super) channels: u16,
 }
 
 impl Format {
@@ -184,12 +184,21 @@ impl Format {
     }
 }
 
-struct Pcm {
-    format: Format,
-    samples: Vec<i16>,
+pub(super) struct Pcm {
+    pub(super) format: Format,
+    pub(super) samples: Vec<i16>,
 }
 
-fn decode_purr(mut active: impl FnMut() -> bool) -> Result<Option<Pcm>> {
+fn decode_purr(active: impl FnMut() -> bool) -> Result<Option<Pcm>> {
+    decode_mp3(MP3, w!("purring-cat.mp3"), true, active)
+}
+
+pub(super) fn decode_mp3(
+    mp3: &[u8],
+    name: PCWSTR,
+    looping: bool,
+    mut active: impl FnMut() -> bool,
+) -> Result<Option<Pcm>> {
     if !active() {
         return Ok(None);
     }
@@ -197,11 +206,11 @@ fn decode_purr(mut active: impl FnMut() -> bool) -> Result<Option<Pcm>> {
     let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
     // The embedded buffer and reader live until all returned samples have been copied.
     unsafe {
-        let stream = SHCreateMemStream(Some(MP3)).ok_or(E_OUTOFMEMORY)?;
+        let stream = SHCreateMemStream(Some(mp3)).ok_or(E_OUTOFMEMORY)?;
         let bytes = MFCreateMFByteStreamOnStream(&stream)?;
         let attributes = bytes.cast::<IMFAttributes>()?;
         attributes.SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("audio/mpeg"))?;
-        attributes.SetString(&MF_BYTESTREAM_ORIGIN_NAME, w!("purring-cat.mp3"))?;
+        attributes.SetString(&MF_BYTESTREAM_ORIGIN_NAME, name)?;
         let reader = MFCreateSourceReaderFromByteStream(&bytes, None)?;
         let requested = MFCreateMediaType()?;
         requested.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -251,11 +260,13 @@ fn decode_purr(mut active: impl FnMut() -> bool) -> Result<Option<Pcm>> {
                 if samples.is_empty() {
                     return Err(E_FAIL.into());
                 }
-                smooth_loop(
-                    &mut samples,
-                    usize::from(format.channels),
-                    (format.sample_rate / 20) as usize,
-                );
+                if looping {
+                    smooth_loop(
+                        &mut samples,
+                        usize::from(format.channels),
+                        (format.sample_rate / 20) as usize,
+                    );
+                }
                 return Ok(Some(Pcm { format, samples }));
             }
         }

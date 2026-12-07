@@ -1,10 +1,14 @@
-//! Native purr playback.
+//! Native purr and handoff sound playback.
 
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows_purr;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_handoff;
 
 /// Lazy purr playback controller. Dropping it signals the worker without waiting.
 #[derive(Default)]
@@ -25,5 +29,34 @@ impl Purr {
         });
         #[cfg(not(windows))]
         let _ = intensity;
+    }
+}
+
+/// One complete handoff recording. Playback and decoding stay off the render thread.
+#[derive(Default)]
+pub struct HandoffSound {
+    #[cfg(windows)]
+    backend: windows_handoff::Backend,
+}
+
+impl HandoffSound {
+    /// Start once; an already playing recording is allowed to finish uninterrupted.
+    pub fn play(&mut self) {
+        #[cfg(windows)]
+        self.backend.play();
+    }
+
+    /// Includes initialization, decoding, and the final queued output frames.
+    pub fn is_active(&self) -> bool {
+        #[cfg(windows)]
+        return self.backend.is_active();
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Cancel without waiting for the worker or blocking a render/UI thread.
+    pub fn stop(&mut self) {
+        #[cfg(windows)]
+        self.backend.stop();
     }
 }

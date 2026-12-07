@@ -53,6 +53,12 @@ pub struct SceneRenderer {
     back_index_count: u32,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
+    coat_sampler: wgpu::Sampler,
+    normal_scene: Scene,
+    handoff_old: Option<crate::handoff::Snapshot>,
+    handoff_new: Option<crate::handoff::Snapshot>,
+    handoff_pose: Option<super::HandoffPose>,
     color_texture: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
@@ -330,6 +336,12 @@ impl SceneRenderer {
             back_index_count: scene.back_indices.len() as u32,
             uniform_buffer,
             bind_group,
+            bind_group_layout,
+            coat_sampler,
+            normal_scene: scene,
+            handoff_old: None,
+            handoff_new: None,
+            handoff_pose: None,
             color_texture,
             color_view,
             depth_view,
@@ -346,11 +358,133 @@ impl SceneRenderer {
         &self.hit_regions
     }
 
+    pub fn prepare_handoff(&mut self) {
+        self.handoff_old = Some(crate::handoff::Snapshot::capture());
+    }
+
+    pub fn set_handoff(&mut self, pose: Option<super::HandoffPose>) {
+        let restore = self.handoff_pose.is_some() && pose.is_none();
+        self.handoff_pose = pose;
+        if restore {
+            self.handoff_old = None;
+            self.handoff_new = None;
+            self.upload_scene(&self.normal_scene.clone());
+            let maps = CoatTexture::new(&crate::coat::active());
+            self.bind_maps(maps.size, &maps.layers);
+        }
+    }
+
+    pub fn reconfigure(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if (width, height) != (self.width, self.height) {
+            let old = self.handoff_old.take();
+            let pose = self.handoff_pose;
+            *self = Self::new(width, height)?;
+            self.handoff_old = old;
+            self.handoff_pose = pose;
+        }
+        self.normal_scene = Scene::build(&crate::coat::active());
+        self.upload_scene(&self.normal_scene.clone());
+        if let Some(old) = &self.handoff_old {
+            let new = crate::handoff::Snapshot::capture();
+            let (size, layers) = crate::texture::handoff_layers(&new.maps, &old.maps);
+            self.handoff_new = Some(new);
+            self.bind_maps(size, &layers);
+        } else {
+            let maps = CoatTexture::new(&crate::coat::active());
+            self.bind_maps(maps.size, &maps.layers);
+        }
+        Ok(())
+    }
+
+    fn bind_maps(&mut self, size: u32, layers: &[Vec<Vec<u8>>]) {
+        let view = upload_coat_layers(&self.device, &self.queue, size, layers);
+        self.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene-bind-group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.coat_sampler),
+                },
+            ],
+        });
+    }
+
+    fn upload_scene(&mut self, scene: &Scene) {
+        let vertices: Vec<Vertex> = scene
+            .positions
+            .iter()
+            .zip(&scene.colors)
+            .zip(&scene.groups)
+            .zip(&scene.coat_uvs)
+            .map(|(((position, color), group), uv)| Vertex {
+                position: *position,
+                color: *color,
+                group: *group,
+                coat_uv: *uv,
+            })
+            .collect();
+        self.vertex_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("scene-vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            },
+        );
+        let mut indices = scene.indices.clone();
+        self.index_count = indices.len() as u32;
+        self.back_index_offset = self.index_count;
+        self.back_index_count = scene.back_indices.len() as u32;
+        indices.extend_from_slice(&scene.back_indices);
+        self.index_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("scene-indices"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            },
+        );
+        self.hit_regions = scene.hit_regions(scene::view_proj(self.width, self.height));
+    }
+
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
     ///
     /// The dynamic parts are Windows-only; the wgpu path draws the static
     /// scene until the macOS pass lands.
     pub fn render(&mut self, frame: &crate::scene_render::Frame) -> Vec<u8> {
+        if let (Some(pose), Some(old), Some(new)) =
+            (self.handoff_pose, &self.handoff_old, &self.handoff_new)
+        {
+            let mut posed = crate::handoff::build(old, new, pose);
+            let desk = crate::handoff::desk();
+            let base = posed.positions.len() as u32;
+            posed.positions.extend(desk.positions);
+            posed.colors.extend(desk.colors);
+            posed.groups.extend(desk.groups);
+            posed.coat_uvs.extend(desk.coat_uvs);
+            posed.indices.extend(desk.indices.iter().map(|i| base + *i));
+            posed
+                .back_indices
+                .extend(desk.back_indices.iter().map(|i| base + *i));
+            let mut dynamic = crate::keys::build(scene::keys(), &frame.keys);
+            dynamic.extend(&crate::mouse::build(frame.mouse));
+            crate::handoff::append_dynamic(
+                &mut posed,
+                &dynamic,
+                glam::Mat4::IDENTITY,
+                scene::GROUP_STATIC,
+            );
+            self.upload_scene(&posed);
+        }
         // Recompute the projection in case the window size changed.
         self.queue.write_buffer(
             &self.uniform_buffer,
@@ -465,23 +599,32 @@ fn upload_coat(
     queue: &wgpu::Queue,
     maps: &CoatTexture,
 ) -> wgpu::TextureView {
+    upload_coat_layers(device, queue, maps.size, &maps.layers)
+}
+
+fn upload_coat_layers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: u32,
+    layers: &[Vec<Vec<u8>>],
+) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("coat-maps"),
         size: wgpu::Extent3d {
-            width: maps.size,
-            height: maps.size,
-            depth_or_array_layers: 2,
+            width: size,
+            height: size,
+            depth_or_array_layers: layers.len() as u32,
         },
-        mip_level_count: maps.layers[0].len() as u32,
+        mip_level_count: layers[0].len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    for (z, layer) in maps.layers.iter().enumerate() {
+    for (z, layer) in layers.iter().enumerate() {
         for (level, bytes) in layer.iter().enumerate() {
-            let size = maps.size >> level;
+            let size = size >> level;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,

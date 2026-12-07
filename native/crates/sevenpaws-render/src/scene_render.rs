@@ -25,6 +25,13 @@ pub use crate::tail::TailPose;
 
 pub const MAX_KEY_CHIPS: usize = 128;
 
+/// Phase time may pause at the standoff while real time keeps small movements alive.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HandoffPose {
+    pub seconds: f32,
+    pub elapsed: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KeyChip {
     pub label: &'static str,
