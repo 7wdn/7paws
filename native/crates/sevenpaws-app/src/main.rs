@@ -141,7 +141,16 @@ fn render_loop(
                 custom: scene.cat,
             };
             let mut cat_changed = false;
-            match handoff.request(&displayed.id, &next.coat, target) {
+            let was_handing_off = handoff.active();
+            let request =
+                handoff.request(next.cat_handoff_enabled, &displayed.id, &next.coat, target);
+            if was_handing_off && !handoff.active() {
+                handoff_sound.stop();
+                renderer.set_handoff(None);
+                pose.reset_handoff(Instant::now());
+                force_redraw = true;
+            }
+            match request {
                 handoff::Request::Update(target) => {
                     cat_changed = displayed != target;
                     displayed = target;

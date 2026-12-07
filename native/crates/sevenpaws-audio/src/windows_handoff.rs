@@ -282,7 +282,13 @@ mod tests {
         assert_eq!(mixer.frame, 8000);
         assert_eq!(output[8000], 10400);
         assert_eq!(*output.last().unwrap(), 0);
-        assert!(output.chunks_exact(2).all(|frame| frame[0] == -frame[1]));
+        assert!(
+            output
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == -frame[1])
+        );
         let mut tail = [100_i16; 20];
         mixer.fill(&pcm, &mut tail);
         assert_eq!(tail, [0; 20]);

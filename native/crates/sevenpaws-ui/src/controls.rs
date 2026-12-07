@@ -172,6 +172,7 @@ pub enum Toggle {
     ClickThrough,
     Privacy,
     Idle,
+    CatHandoff,
     Tray,
     LeftMouse,
     KeyLabels,
@@ -187,7 +188,7 @@ pub enum Toggle {
 }
 
 impl Toggle {
-    pub const GENERAL: [Self; 11] = [
+    pub const GENERAL: [Self; 12] = [
         Self::LeftMouse,
         Self::OnTop,
         Self::ClickThrough,
@@ -197,6 +198,7 @@ impl Toggle {
         Self::PurrPet,
         Self::PurrSleep,
         Self::Idle,
+        Self::CatHandoff,
         Self::KeyLabels,
         Self::WhiteOutline,
     ];
@@ -207,6 +209,7 @@ impl Toggle {
             Self::ClickThrough => s.click_through_locked = value,
             Self::Privacy => s.privacy_mode = value,
             Self::Idle => s.idle_actions = value,
+            Self::CatHandoff => s.cat_handoff_enabled = value,
             Self::Tray => s.show_tray_icon = value,
             Self::LeftMouse => s.left_mouse = value,
             Self::KeyLabels => s.show_key_labels = value,
@@ -232,6 +235,7 @@ impl Toggle {
             ],
             Self::Privacy => ["Privacy mode", "隐私模式", "隱私模式"],
             Self::Idle => ["Idle actions", "闲置自由动作", "閒置自由動作"],
+            Self::CatHandoff => ["Cat switch standoff", "切换小猫时对峙", "切換小貓時對峙"],
             Self::Tray => ["Show tray icon", "显示托盘图标", "顯示托盤圖示"],
             Self::LeftMouse => ["Mouse on left side", "鼠标在左手边", "滑鼠在左手邊"],
             Self::KeyLabels => ["Show key letters", "显示按键字母", "顯示按鍵字母"],
@@ -261,6 +265,7 @@ impl Toggle {
             Self::ClickThrough => s.click_through_locked,
             Self::Privacy => s.privacy_mode,
             Self::Idle => s.idle_actions,
+            Self::CatHandoff => s.cat_handoff_enabled,
             Self::Tray => s.show_tray_icon,
             Self::LeftMouse => s.left_mouse,
             Self::KeyLabels => s.show_key_labels,

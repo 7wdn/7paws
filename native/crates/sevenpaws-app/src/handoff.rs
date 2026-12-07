@@ -46,8 +46,17 @@ impl<T> Default for Handoff<T> {
 }
 
 impl<T> Handoff<T> {
-    pub fn request(&mut self, displayed_id: &str, requested_id: &str, target: T) -> Request<T> {
-        if displayed_id == requested_id {
+    pub fn request(
+        &mut self,
+        enabled: bool,
+        displayed_id: &str,
+        requested_id: &str,
+        target: T,
+    ) -> Request<T> {
+        if !enabled {
+            let _ = self.finish();
+            Request::Update(target)
+        } else if displayed_id == requested_id {
             self.pending = None;
             Request::Update(target)
         } else if self.active() {
@@ -165,26 +174,26 @@ mod tests {
         let now = Instant::now();
         let mut handoff = Handoff::default();
         assert!(matches!(
-            handoff.request("orange", "black", 1),
+            handoff.request(true, "orange", "black", 1),
             Request::Begin(1)
         ));
         handoff.begin(now);
         assert!(matches!(
-            handoff.request("black", "white", 2),
+            handoff.request(true, "black", "white", 2),
             Request::Queued
         ));
         assert!(matches!(
-            handoff.request("black", "tuxedo", 3),
+            handoff.request(true, "black", "tuxedo", 3),
             Request::Queued
         ));
         assert_eq!(handoff.finish(), Some(3));
         handoff.begin(now);
         assert!(matches!(
-            handoff.request("tuxedo", "orange", 4),
+            handoff.request(true, "tuxedo", "orange", 4),
             Request::Queued
         ));
         assert!(matches!(
-            handoff.request("tuxedo", "tuxedo", 5),
+            handoff.request(true, "tuxedo", "tuxedo", 5),
             Request::Update(5)
         ));
         assert_eq!(handoff.finish(), None);
@@ -196,7 +205,7 @@ mod tests {
         let mut handoff = Handoff::default();
         handoff.begin(now);
         handoff.sound_due(now + SOUND_AT);
-        handoff.request("black", "white", 1);
+        handoff.request(true, "black", "white", 1);
         assert_eq!(handoff.finish(), Some(1));
         assert!(!handoff.active());
         assert!(
@@ -207,5 +216,54 @@ mod tests {
         handoff.begin(now + Duration::from_secs(100));
         assert!(!handoff.sound_due(now + Duration::from_secs(100)));
         assert!(handoff.sound_due(now + Duration::from_secs(100) + SOUND_AT));
+    }
+
+    #[test]
+    fn disabled_switches_apply_immediately_and_reenabling_waits_for_a_new_cat() {
+        let now = Instant::now();
+        let mut handoff = Handoff::default();
+        for (old, new, target) in [("black", "white", 1), ("white", "orange", 2)] {
+            assert!(matches!(
+                handoff.request(false, old, new, target),
+                Request::Update(value) if value == target
+            ));
+            assert!(!handoff.active());
+            assert!(!handoff.sound_due(now + SOUND_AT));
+        }
+        assert!(matches!(
+            handoff.request(true, "orange", "orange", 3),
+            Request::Update(3)
+        ));
+        assert!(matches!(
+            handoff.request(true, "orange", "tuxedo", 4),
+            Request::Begin(4)
+        ));
+    }
+
+    #[test]
+    fn disabling_during_entry_sound_or_exit_clears_the_queue_and_clock() {
+        let now = Instant::now();
+        for (elapsed, audio_active) in [(500, false), (5000, true), (4000, false)] {
+            let mut handoff = Handoff::default();
+            handoff.begin(now);
+            let at = now + Duration::from_millis(elapsed);
+            if at >= now + SOUND_AT {
+                assert!(handoff.sound_due(now + SOUND_AT));
+                handoff.progress(now + SOUND_AT, audio_active);
+            }
+            handoff.progress(at, audio_active);
+            assert!(matches!(
+                handoff.request(true, "black", "white", 1),
+                Request::Queued
+            ));
+            assert!(matches!(
+                handoff.request(false, "black", "orange", 2),
+                Request::Update(2)
+            ));
+            assert!(!handoff.active());
+            assert!(!handoff.sound_due(at + SOUND_AT));
+            assert!(handoff.progress(at, true).is_none());
+            assert_eq!(handoff.finish(), None);
+        }
     }
 }

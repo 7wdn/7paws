@@ -38,7 +38,9 @@ pub(crate) fn desk() -> Scene {
     let groups = &scene.groups;
     scene.indices = scene
         .indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|tri| {
             tri.iter()
                 .all(|&i| groups[i as usize] == scene::GROUP_STATIC)
@@ -48,7 +50,9 @@ pub(crate) fn desk() -> Scene {
         .collect();
     scene.back_indices = scene
         .back_indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|tri| {
             tri.iter()
                 .all(|&i| groups[i as usize] == scene::GROUP_STATIC)
@@ -265,7 +269,9 @@ fn append_actor(output: &mut Scene, cat: &Snapshot, actor: Actor, old: bool) {
     output.indices.extend(
         cat.scene
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|tri| tri.iter().all(retain))
             .flatten()
             .map(|i| remap[*i as usize]),
@@ -273,7 +279,9 @@ fn append_actor(output: &mut Scene, cat: &Snapshot, actor: Actor, old: bool) {
     output.back_indices.extend(
         cat.scene
             .back_indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|tri| tri.iter().all(retain))
             .flatten()
             .map(|i| remap[*i as usize]),
@@ -393,7 +401,7 @@ fn leg(
         );
         mesh.push_back(&rim, Mat4::IDENTITY, coat.line, scene::GROUP_STATIC);
         mesh.push(
-            &ball,
+            ball,
             Mat4::from_translation(Vec3::from_array(shoulder.map(|x| x as f32)))
                 * Mat4::from_scale(Vec3::splat((radius(0.0) * 1.02) as f32)),
             coat.fur,
@@ -403,14 +411,14 @@ fn leg(
     let at = Mat4::from_translation(Vec3::from_array(paw.map(|x| x as f32)))
         * Mat4::from_scale(Vec3::splat(0.89));
     mesh.push_back(
-        &ball,
+        ball,
         at * Mat4::from_translation(Vec3::new(0.0, -0.012, 0.022))
             * Mat4::from_scale(Vec3::new(0.216, 0.118, 0.325)),
         coat.line,
         scene::GROUP_STATIC,
     );
     mesh.push(
-        &ball,
+        ball,
         at * Mat4::from_scale(Vec3::new(0.2, 0.11, 0.31)),
         coat.paw,
         scene::GROUP_STATIC,

@@ -1469,7 +1469,7 @@ mod tests {
         }));
         let during = renderer.render(&frame);
         assert_ne!(during, before);
-        assert!(during.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(during.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         assert_eq!(renderer.hit_regions().len(), 6);
         let head = renderer.head_hit_test(Anim::default());
         assert!(!head.meshes[0].positions.is_empty());

@@ -79,6 +79,7 @@ pub struct AppSettings {
     pub coat: String,
     pub sleep_minutes: u32,
     pub idle_actions: bool,
+    pub cat_handoff_enabled: bool,
     pub show_key_labels: bool,
     pub white_outline: bool,
     pub keyboard_layout: String,
@@ -112,6 +113,7 @@ impl Default for AppSettings {
             coat: "tuxedo".to_string(),
             sleep_minutes: 5,
             idle_actions: true,
+            cat_handoff_enabled: true,
             show_key_labels: true,
             white_outline: false,
             keyboard_layout: "65".to_string(),
@@ -417,6 +419,24 @@ mod tests {
             assert_eq!(json["whiteOutline"], enabled);
             assert_eq!(json["future"]["v"], 7);
         }
+    }
+
+    #[test]
+    fn handoff_defaults_on_for_existing_settings_and_preserves_disabled_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"coat":"orange","opacity":0.6,"future":{"v":7}}"#).unwrap();
+        assert!(try_load(&path).unwrap().cat_handoff_enabled);
+        update(&path, |settings| settings.cat_handoff_enabled = false).unwrap();
+        update(&path, |settings| settings.language = "zh-CN".into()).unwrap();
+        save_window_position(&path, WindowPosition { x: -400, y: 220 }).unwrap();
+        let saved = try_load(&path).unwrap();
+        assert!(!saved.cat_handoff_enabled);
+        assert_eq!(saved.coat, "orange");
+        assert_eq!(saved.opacity, 0.6);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["catHandoffEnabled"], false);
+        assert_eq!(json["future"]["v"], 7);
     }
 
     #[test]
