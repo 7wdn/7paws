@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, CatInput, CustomCat, PawSide } from "../types";
 import { catAudio } from "../audio";
 import { buildCoatPalette, type CoatPalette } from "./catPalette";
+import { COATS } from "./coats";
 
 type Region = [number, number, number, number];
 
@@ -10,6 +11,7 @@ interface RefCatApi {
   tap(side: "Left" | "Right"): void;
   setOptions(options: Record<string, unknown>): void;
   setCustomCoat(coat: CoatPalette): void;
+  switchCoat(id: string, palette?: CoatPalette): void;
   mouseMoved(): void;
   mouseWheel(delta: number): void;
   clear(): void;
@@ -41,6 +43,7 @@ export class SevenPawsPet {
   private readonly onRegions: ((regions: Region[]) => void) | undefined;
   private settings: AppSettings;
   private cats: CustomCat[];
+  private appliedCoat: string | undefined;
   private layout: "65" | "104" | "98";
   private keys = new Set<string>();
   private buttons = new Set<string>();
@@ -285,9 +288,21 @@ export class SevenPawsPet {
       idleActions: settings.idleActions,
       showKeyLabels: settings.showKeyLabels,
     };
-    const activeCat = this.cats.find((c) => c.id === settings.coat);
-    if (!activeCat) options.coat = settings.coat;
     this.api.setOptions(options);
-    if (activeCat) this.api.setCustomCoat(buildCoatPalette(activeCat));
+
+    const activeCat = this.cats.find((c) => c.id === settings.coat);
+    // A newly created cat's settings event can arrive before its palette.
+    if (!activeCat && !COATS.some((c) => c.id === settings.coat)) return;
+    const palette = activeCat ? buildCoatPalette(activeCat) : undefined;
+    if (this.appliedCoat === undefined) {
+      if (palette) this.api.setCustomCoat(palette);
+      else this.api.setOptions({ coat: settings.coat });
+    } else if (this.appliedCoat !== settings.coat) {
+      this.api.switchCoat(settings.coat, palette);
+      this.refreshHitRegions();
+    } else if (palette) {
+      this.api.setCustomCoat(palette);
+    }
+    this.appliedCoat = settings.coat;
   }
 }

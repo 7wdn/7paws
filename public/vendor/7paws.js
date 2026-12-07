@@ -403,7 +403,7 @@ function makePatch(mat, order) {
 }
 const onHead = (x, y, z, lift, out, n) => { const k = 1 / Math.sqrt((x / HEAD_R[0]) ** 2 + (y / HEAD_R[1]) ** 2 + (z / HEAD_R[2]) ** 2); x *= k; y *= k; z *= k;
   const nx = x / HEAD_R[0] ** 2, ny = y / HEAD_R[1] ** 2, nz = z / HEAD_R[2] ** 2, nl = Math.hypot(nx, ny, nz); out.setXYZ(n, x + nx / nl * lift, y + ny / nl * lift, z + nz / nl * lift); };
-function fillPatch(mesh, cx, cy, rx, ry, turn, lift) {
+function fillPatch(mesh, cx, cy, rx, ry, turn, lift, clip = null) {
   cx = clamp(cx, -0.78, 0.78); cy = clamp(cy, -0.58, 0.58);
   const pos = mesh.geometry.attributes.position, inside = Math.max(0.03, 1 - (cx / HEAD_R[0]) ** 2 - (cy / HEAD_R[1]) ** 2), cz = HEAD_R[2] * Math.sqrt(inside);
   // tangent directions at the centre: along x and along y on the ellipsoid
@@ -411,12 +411,15 @@ function fillPatch(mesh, cx, cy, rx, ry, turn, lift) {
   let by = 1, bz = -(cy / HEAD_R[1] ** 2) / (cz / HEAD_R[2] ** 2), bl = Math.hypot(by, bz); by /= bl; bz /= bl;
   const co = Math.cos(turn), si = Math.sin(turn);
   onHead(cx, cy, cz, lift, pos, 0);
-  for (let r = 1; r <= PR; r++) for (let k = 0; k < PS; k++) { const a = k / PS * Math.PI * 2, u = Math.cos(a) * rx * r / PR, v = Math.sin(a) * ry * r / PR, lx = u * co - v * si, ly = u * si + v * co;
+  for (let r = 1; r <= PR; r++) for (let k = 0; k < PS; k++) { const a = k / PS * Math.PI * 2, u = Math.cos(a) * rx * r / PR, v = Math.sin(a) * ry * r / PR, lx = u * co - v * si; let ly = u * si + v * co;
+    if (clip) { const top = clip.cy + clip.ry * (0.18 + 0.7 * clip.side * (cx + ax * lx - clip.cx) / clip.rx) + (clip.pad || 0); ly = mix(ly, Math.min(ly, (top - cy) / by), clip.amount); }
     onHead(cx + ax * lx, cy + by * ly, cz + az * lx + bz * ly, lift, pos, 1 + (r - 1) * PS + k); }
   pos.needsUpdate = true;
 }
 M.mouth = onFace('#d8667c', 2); const mouth = makePatch(M.mouth, 4); mouth.visible = false;
+M.eyeRim = onFace('#171714', 0.4);
 const eyes = [-1, 1].map(s => ({ s, iris: makePatch(s > 0 ? M.eye2 : M.eye, 3), pupil: makePatch(M.pupil, 4), lid: makePatch(M.lid, 5), blush: makePatch(M.blush, 2) }));   // [7paws] s > 0 is the viewer-right eye, using the optional eye2 colour
+const handoffFangs = [-1, 1].map(s => { const fang = add(head, new THREE.Mesh(new THREE.ConeGeometry(0.026, 0.075, 8), flat('#fffaf0')), s * 0.055, -0.29, 0.636); fang.rotation.z = Math.PI; fang.visible = false; return fang; });
 const stripes = [-0.2, 0, 0.2].map(x => ({ x, mesh: makePatch(M.stripe, 3) }));
 
 // Whiskers: three separate hairs per side, each rooted at its own spot on the cheek; light over the face, coat-dark beyond it.
@@ -439,7 +442,7 @@ function makeSausage(mat, order) {
   geo.setIndex(index); const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false; mesh.renderOrder = order; return mesh;
 }
 const sP = V(0, 0, 0), sT = V(0, 0, 0), sN = V(0, 0, 0), sB = V(0, 0, 0);
-function shapeSausage(mesh, path, radius, ref) {
+function shapeSausage(mesh, path, radius, ref, legCoat = LEG_COAT) {
   const pos = mesh.geometry.attributes.position; let n = 0, endR = 0;
   for (let r = 0; r < RINGS; r++) {
     let rad;
@@ -447,7 +450,7 @@ function shapeSausage(mesh, path, radius, ref) {
     else { const a = (r - SEG) / CAP * Math.PI / 2; path.getPoint(1, sP); path.getTangent(1, sT); sP.addScaledVector(sT, endR * Math.sin(a)); rad = endR * Math.cos(a); }
     sN.copy(ref).addScaledVector(sT, -ref.dot(sT)).normalize(); sB.crossVectors(sT, sN);
     for (let k = 0; k < SIDES; k++) { const a = k / SIDES * Math.PI * 2, c = Math.cos(a) * rad, d = Math.sin(a) * rad; pos.setXYZ(n, sP.x + sN.x * c + sB.x * d, sP.y + sN.y * c + sB.y * d, sP.z + sN.z * c + sB.z * d);
-      if (mesh.material.vertexColors) { const t = Math.min(1, r / SEG), f = smooth(LEG_COAT.fade[0], LEG_COAT.fade[1], t); LEG_COAT.tmp.copy(LEG_COAT.base).lerp(LEG_COAT.tip, f); const col = mesh.geometry.attributes.color; col.setXYZ(n, LEG_COAT.tmp.r, LEG_COAT.tmp.g, LEG_COAT.tmp.b); col.needsUpdate = true; }
+      if (mesh.material.vertexColors) { const t = Math.min(1, r / SEG), f = smooth(legCoat.fade[0], legCoat.fade[1], t); legCoat.tmp.copy(legCoat.base).lerp(legCoat.tip, f); const col = mesh.geometry.attributes.color; col.setXYZ(n, legCoat.tmp.r, legCoat.tmp.g, legCoat.tmp.b); col.needsUpdate = true; }
       n++; }
   }
   pos.needsUpdate = true;
@@ -480,7 +483,7 @@ for (const side of ['L', 'R']) {
 }
 const tmpC = V(0, 0, 0), curve = new THREE.QuadraticBezierCurve3(V(0, 0, 0), V(0, 0, 0), V(0, 0, 0));
 const legRadius = t => LEG_R * mix(1.6, 0.8, smooth(0, 0.8, t)), rimRadius = t => legRadius(t) + RIM_W * smooth(0.3, 0.6, t); let RIM_W = 0.03;
-function drawLimb(p, shoulder) {
+function drawLimb(p, shoulder, legCoat = LEG_COAT, bend = null, bendAmount = 1, thickness = 1) {
   // A leg hangs straight when the paw is on the desk below it, and bends at the elbow as the paw lifts or reaches.
   const s = p.side === 'L' ? -1 : 1, tip = tmpC.copy(p.pos); p.foot.position.copy(p.pos); tip.y += 0.05 * FOOT; tip.z -= 0.1 * FOOT;
   const dx = tip.x - shoulder.x, dz = tip.z - shoulder.z, drop = shoulder.y - tip.y, slack = clamp(1 - drop / 1.25, 0, 1), far = Math.hypot(dx, dz);
@@ -489,8 +492,193 @@ function drawLimb(p, shoulder) {
   // Standing on the desk, the leg bows forward just enough to sit in front of the chest so its outline shows; reaching out, the outline thins.
   const out = smooth(0.6, 1.0, far), lifted = smooth(0.25, 0.7, p.pos.y);   // a lifted paw keeps a full outline
   { const fr = p.foot.children[0]; fr.position.set(0, -0.012 - 0.024 * lifted, 0.022 * (1 - lifted)); fr.scale.set(0.216 - 0.01 * lifted, 0.118, 0.325 - 0.01 * lifted); } curve.v1.z = mix(Math.max(curve.v1.z, tip.z + 0.32), curve.v1.z, Math.max(out, lifted)); RIM_W = mix(0.03, 0.013, Math.max(out, lifted));
-  shapeSausage(p.core, curve, legRadius, AX); shapeSausage(p.rim, curve, rimRadius, AX);
-  p.root.position.copy(shoulder); p.root.scale.setScalar(legRadius(0) * 1.02);
+  if (bend) curve.v1.lerp(bend, bendAmount);
+  const coreRadius = thickness === 1 ? legRadius : t => legRadius(t) * thickness;
+  const outlineRadius = thickness === 1 ? rimRadius : t => coreRadius(t) + RIM_W * smooth(0.3, 0.6, t);
+  shapeSausage(p.core, curve, coreRadius, AX, legCoat); shapeSausage(p.rim, curve, outlineRadius, AX, legCoat);
+  p.root.position.copy(shoulder); p.root.scale.setScalar(coreRadius(0) * 1.02);
+}
+
+/* ---------- [7paws] cat handoff (hand-maintained; keep when regenerating) ---------- */
+// Both actors share the existing scene and frame loop. Only the departing cat owns a snapshot.
+const actorRoot = new THREE.Group(); scene.add(actorRoot); actorRoot.add(cat);
+for (const p of Object.values(paws)) actorRoot.add(p.rim, p.core, p.root, p.foot);
+// The seated model hides its rear legs; standing reuses the same limb and paw geometry.
+const hindLegs = Object.fromEntries(['L', 'R'].map((side, i) => {
+  const rim = makeSausage(M.line, 1), core = makeSausage(M.leg, 2), root = ball(1, M.fur);
+  for (const mesh of [rim, core, root]) { mesh.visible = false; cat.add(mesh); }
+  return [side, { side, rim, core, root, foot: hindFeet[i], pos: V(0, 0, 0) }];
+}));
+const liveRig = { root: actorRoot, cat, upper, torso, bodyMesh, headFix, head, ears, eyes, hindFeet, hindLegs, tail, mouth, tongue, fangs: handoffFangs, whiskers, paws, materials: M, legCoat: LEG_COAT };
+const HANDOFF_MS = 4400;
+const HANDOFF_STANCE = { rear: -1.3, front: 1.0, spine: 1.0, arch: 0.9, radius: 0.68, headY: 1.5, headZ: 1.15, jointY: 0.96 };
+let handoff = null, pendingHandoff = null;
+function rememberRig(rig) {
+  return [rig.upper, rig.torso, rig.headFix, rig.head, rig.tail, ...rig.ears, ...rig.hindFeet, ...rig.whiskers.map(w => w.pivot)].map(node => ({
+    node, position: node.position.clone(), quaternion: node.quaternion.clone(), scale: node.scale.clone(), matrix: node.matrix.clone(),
+  }));
+}
+function restoreRig(saved) {
+  for (const s of saved) { s.node.position.copy(s.position); s.node.quaternion.copy(s.quaternion); s.node.scale.copy(s.scale); s.node.matrix.copy(s.matrix); }
+}
+function snapshotRig() {
+  const nodes = new Map(), geometries = new Map(), materials = new Map(), textures = new Map();
+  const root = actorRoot.clone(true);
+  const mapNodes = (a, b) => { nodes.set(a, b); a.children.forEach((child, i) => mapNodes(child, b.children[i])); };
+  mapNodes(actorRoot, root);
+  const copyTexture = texture => {
+    if (!textures.has(texture)) {
+      const image = texture.image, canvas = document.createElement('canvas');
+      canvas.width = image.width; canvas.height = image.height; canvas.getContext('2d').drawImage(image, 0, 0);
+      const copy = texture.clone(); copy.image = canvas; copy.needsUpdate = true; textures.set(texture, copy);
+    }
+    return textures.get(texture);
+  };
+  const copyMaterial = material => {
+    if (!materials.has(material)) { const copy = material.clone(); if (material.map) copy.map = copyTexture(material.map); materials.set(material, copy); }
+    return materials.get(material);
+  };
+  root.traverse(node => {
+    if (node.geometry) { const source = node.geometry; if (!geometries.has(source)) geometries.set(source, source.clone()); node.geometry = geometries.get(source); }
+    if (node.material) node.material = Array.isArray(node.material) ? node.material.map(copyMaterial) : copyMaterial(node.material);
+  });
+  scene.add(root);
+  const rig = { root, materials: Object.fromEntries(Object.entries(M).map(([key, value]) => [key, copyMaterial(value)])),
+    legCoat: { base: LEG_COAT.base.clone(), tip: LEG_COAT.tip.clone(), tmp: new THREE.Color(), fade: [...LEG_COAT.fade] },
+    dispose() { scene.remove(root); geometries.forEach(g => g.dispose()); materials.forEach(m => m.dispose()); textures.forEach(t => t.dispose()); },
+  };
+  for (const key of ['cat', 'upper', 'torso', 'bodyMesh', 'headFix', 'head', 'tail', 'mouth', 'tongue']) rig[key] = nodes.get(liveRig[key]);
+  for (const key of ['ears', 'hindFeet', 'fangs']) rig[key] = liveRig[key].map(node => nodes.get(node));
+  rig.eyes = eyes.map(e => ({ s: e.s, iris: nodes.get(e.iris), pupil: nodes.get(e.pupil), lid: nodes.get(e.lid), blush: nodes.get(e.blush) }));
+  rig.whiskers = whiskers.map(w => ({ ...w, pivot: nodes.get(w.pivot) }));
+  for (const key of ['paws', 'hindLegs']) rig[key] = Object.fromEntries(Object.entries(liveRig[key]).map(([side, p]) => [side, { side, pos: p.pos.clone(), rim: nodes.get(p.rim), core: nodes.get(p.core), root: nodes.get(p.root), foot: nodes.get(p.foot) }]));
+  return rig;
+}
+function handoffBodyShape() {
+  const rest = bodyMesh.geometry.attributes.position.array.slice(), arch = rest.slice(), cower = rest.slice();
+  const uv = bodyMesh.geometry.attributes.uv.array;
+  for (let i = 0; i < rest.length; i += 3) {
+    const vertex = i / 3, t = uv[vertex * 2 + 1], angle = uv[vertex * 2] * Math.PI * 2;
+    const end = Math.max(0, (0.16 - t) / 0.16, (t - 0.84) / 0.16), cap = Math.sqrt(Math.max(0, 1 - end * end));
+    // A raised spine and belly arc share low, planted shoulders and hips.
+    const bow = Math.sin(Math.PI * t);
+    arch[i] = Math.cos(angle) * 0.65 * cap;
+    arch[i + 1] = HANDOFF_STANCE.spine + HANDOFF_STANCE.arch * bow - Math.sin(angle) * (HANDOFF_STANCE.radius + 0.14 * bow) * cap;
+    arch[i + 2] = mix(HANDOFF_STANCE.rear, HANDOFF_STANCE.front, t);
+    cower[i] = arch[i] * 0.96;
+    cower[i + 1] = 0.92 + 0.22 * bow - Math.sin(angle) * 0.55 * cap;
+    cower[i + 2] = arch[i + 2];
+  }
+  return { rest, arch, cower };
+}
+function poseHandoffBody(rig, amount, timid) {
+  const { rest, arch, cower } = rig.bodyShape, geometry = rig.bodyMesh.geometry, position = geometry.attributes.position;
+  for (let i = 0; i < rest.length; i++) position.array[i] = mix(rest[i], mix(arch[i], cower[i], timid), amount);
+  position.needsUpdate = true; geometry.boundingBox = geometry.boundingSphere = null;
+}
+function beginHandoff(id, palette) {
+  if (reduceMotion) { if (palette) applyCoat(palette); else setCoat(coatIndex(id)); return; }
+  const old = snapshotRig(), rest = rememberRig(liveRig);
+  liveRig.bodyShape = old.bodyShape = handoffBodyShape();
+  handoff = { id, at: performance.now(), old, rest, oldRest: rememberRig(old) };
+  if (palette) applyCoat(palette); else setCoat(coatIndex(id));
+  stopDemo(); wake(handoff.at); S.pet = false; S.happyUntil = 0; S.sleepAt = 0;
+  S.lastKey = S.lastMouse = -1e9; S.loaf = S.curl = S.low = S.sx = S.fwd = S.mouseLean = 0;
+  S.chips.forEach(c => c.el.remove()); S.chips = [];
+  for (const p of Object.values(paws)) { p.pos.copy(REST[p.side]); p.tapAt = -1e9; p.landed = true; p.pending = null; }
+  zzz.style.display = 'none'; resumeFrameLoop();
+}
+function switchCoat(id, palette) {
+  if (!handoff) { beginHandoff(id, palette); return; }
+  if (id === handoff.id) { pendingHandoff = null; if (palette) applyCoat(palette); }
+  else pendingHandoff = { id, palette };
+}
+function prepareHandoff(t) {
+  if (!handoff) return;
+  restoreRig(handoff.rest);
+  mouth.material = M.mouth;
+  for (const e of eyes) e.lid.material = M.lid;
+  liveRig.fangs.forEach(f => f.visible = false);
+  if (t - handoff.at < HANDOFF_MS) { S.lastInput = t; S.act = null; return; }
+  poseHandoffBody(liveRig, 0, 0); liveRig.bodyShape = null;
+  for (const leg of Object.values(hindLegs)) for (const mesh of [leg.rim, leg.core, leg.root]) mesh.visible = false;
+  handoff.old.dispose(); handoff = null;
+  actorRoot.position.set(0, 0, 0); actorRoot.rotation.set(0, 0, 0); actorRoot.scale.setScalar(1);
+  // Let the regular tail builder restore its geometry, even if its cached pose was unchanged.
+  tailDown = -1; wake(t);
+  const next = pendingHandoff; pendingHandoff = null;
+  if (next) beginHandoff(next.id, next.palette);
+}
+function drawHandoffLimb(p, shoulder, coat, amount) {
+  // A midpoint control keeps this leg straight, bypassing the typing elbow bow.
+  const middle = V((shoulder.x + p.pos.x) / 2, (shoulder.y + p.pos.y + 0.05 * FOOT) / 2, (shoulder.z + p.pos.z - 0.1 * FOOT) / 2);
+  drawLimb(p, shoulder, coat, middle, 1, mix(1, 0.9, amount));
+}
+function poseHandoff(rig, amount, timid, seconds, walk, facing) {
+  const threat = amount * (1 - timid), tremble = Math.sin(seconds * 48) * 0.012 * timid;
+  rig.upper.matrix.identity(); rig.headFix.matrix.identity();
+  rig.torso.rotation.x = 0;
+  rig.torso.position.set(0, 0, 0);
+  rig.torso.scale.set(P.bodyW, P.bodyH, 1);
+  poseHandoffBody(rig, amount, timid);
+  rig.head.position.set(tremble, mix(2.3 * P.bodyH + P.neck, HANDOFF_STANCE.headY - timid * 0.22, amount), mix(0.1, HANDOFF_STANCE.headZ - timid * 0.08, amount));
+  rig.head.rotation.set(0.03 * amount + timid * 0.13, -facing * amount * 0.88 + Math.sin(seconds * 11) * 0.025 * threat, -facing * (0.35 * threat + 0.1 * timid * amount) + Math.sin(seconds * 26) * 0.008 * threat);
+  rig.ears.forEach((ear, i) => { ear.rotation.z = (i ? -1 : 1) * (0.24 + threat * 0.25 + timid * 0.58); ear.rotation.x = -threat * 0.18 - timid * 0.5; });
+  for (const side of ['L', 'R']) {
+    const leg = rig.hindLegs[side], s = side === 'L' ? -1 : 1, step = Math.sin(seconds * 19 + (s > 0 ? Math.PI : 0));
+    leg.pos.set(s * mix(0.6, 0.4, amount) * P.bodyW, 0.1 + Math.max(0, step) * walk * 0.055, mix(0.25, -1.12, amount) + step * walk * 0.045);
+    drawHandoffLimb(leg, V(s * 0.36 * P.bodyW, mix(0.35, HANDOFF_STANCE.jointY - timid * 0.15, amount), mix(0.1, -1.0, amount)), rig.legCoat, amount);
+    for (const mesh of [leg.rim, leg.core, leg.root]) mesh.visible = amount > 0.01;
+  }
+  for (const side of ['L', 'R']) {
+    const p = rig.paws[side], s = side === 'L' ? -1 : 1, step = Math.sin(seconds * 19 + (s > 0 ? 0 : Math.PI));
+    const near = s === -facing, offset = near ? 0.055 : -0.055;
+    p.pos.set(s * mix(0.23, 0.3 - timid * 0.04, amount), 0.11 + Math.max(0, step) * walk * 0.055, mix(0.76, 0.98 + offset, amount) + step * walk * 0.045);
+    drawHandoffLimb(p, V(s * 0.28, mix(1.5 * P.bodyH, HANDOFF_STANCE.jointY - timid * 0.15, amount), mix(0.19, 0.78 + offset, amount)), rig.legCoat, amount);
+  }
+  const ex = 0.37 * P.eyeSpread, er = 0.205 * P.eyeSize;
+  for (const e of rig.eyes) {
+    const height = er * mix(0.74, 0.82, threat), tilt = e.s * mix(P.eyeTilt, 0, threat);
+    const clip = { cx: e.s * ex, cy: P.eyeY, rx: er, ry: height, side: e.s, amount: threat };
+    e.iris.material = e.s > 0 ? rig.materials.eye2 : rig.materials.eye;
+    e.lid.material = rig.materials.eyeRim;
+    fillPatch(e.lid, e.s * ex, P.eyeY, er + 0.025, height + 0.02, tilt, 0.008, { ...clip, pad: 0.02 });
+    fillPatch(e.iris, e.s * ex, P.eyeY, er, height, tilt, 0.018, clip);
+    fillPatch(e.pupil, e.s * ex + facing * threat * er * 0.24, P.eyeY - threat * er * 0.2, er * mix(timid > 0 ? 0.48 : 0.3, 0.4, threat), er * mix(0.62, 0.4, threat), tilt, 0.026, clip);
+    e.pupil.visible = true; e.lid.visible = threat > 0.04; e.blush.visible = false;
+  }
+  rig.mouth.visible = threat > 0.8 && ((seconds > 1.1 && seconds < 1.45) || (seconds > 1.8 && seconds < 2.15));
+  rig.mouth.material = rig.materials.pupil;
+  if (rig.mouth.visible) fillPatch(rig.mouth, 0, -0.29, 0.115, 0.035, 0, 0.02);
+  rig.fangs.forEach(f => f.visible = rig.mouth.visible);
+  rig.tongue.visible = false;
+  rig.whiskers.forEach(w => { w.pivot.rotation.z += w.s * threat * 0.18; });
+  const tailPose = new THREE.CatmullRomCurve3(TAIL_UP.map((point, i) => {
+    const high = [[0.1, 1.3, -1.16], [0.12, 1.65, -1.48], [0.14, 2.12, -1.55], [0.18, 2.65, -1.57], [0.25, 3.04, -1.43], [0.28, 3.11, -1.22]][i];
+    const low = [[0.1, 1.06, -1.16], [0.22, 0.8, -1.42], [0.28, 0.5, -1.55], [0.24, 0.23, -1.4], [0.16, 0.12, -1.15], [0.1, 0.12, -0.94]][i];
+    const target = V(...high).lerp(V(...low), timid); target.x += Math.sin(seconds * 17 + i) * i * 0.012 * threat;
+    return point.clone().lerp(target, amount);
+  }), false, 'catmullrom', 0.5);
+  shapeSausage(rig.tail, tailPose, u => 0.16 * TAIL_K * mix(1, 0.82, amount) * (1 + threat * 0.3) * (1 + 0.7 * (1 - smooth(0, 0.16, u)) ** 2), AZ);
+}
+function updateHandoff(t) {
+  if (!handoff) return;
+  const s = (t - handoff.at) / 1000, enter = smooth(0, 0.95, s), arrive = smooth(0.18, 1.05, s), square = smooth(0, 0.45, s), retreat = smooth(2.55, 3.75, s), settle = smooth(3.65, 4.4, s);
+  const timid = smooth(2.3, 2.65, s), argue = smooth(0.85, 1.1, s) * (1 - smooth(2.2, 2.4, s));
+  // Two short nose-to-nose challenges, followed by a clear pause before the retreat.
+  const lunge = (Math.sin(clamp((s - 1.1) / 0.34, 0, 1) * Math.PI) + Math.sin(clamp((s - 1.75) / 0.34, 0, 1) * Math.PI)) * 0.1;
+  restoreRig(handoff.oldRest);
+  const oldWalk = s > 0.45 && s < 0.95 ? 0.6 * (1 - smooth(0.8, 0.95, s)) : retreat > 0 && retreat < 1 ? 0.8 : 0;
+  poseHandoff(handoff.old, square, timid, s, oldWalk, 1);
+  // The newcomer is already standing offscreen; walking in must not stretch seated legs.
+  const newWalk = s < 1.05 ? 0.8 * (1 - smooth(0.85, 1.05, s)) : settle > 0 && settle < 1 ? 0.45 : 0;
+  poseHandoff(liveRig, 1 - settle, 0, s + 0.3, newWalk, -1);
+  const old = handoff.old.root;
+  old.position.set(mix(0, -1.60, enter) - retreat * 3.6 + lunge * 0.55 * argue, Math.sin(s * 22) * 0.012 * timid, 0);
+  old.rotation.y = mix(0, 1.48, square) + timid * 0.04; old.scale.setScalar(mix(1, 0.8, enter));
+  old.visible = retreat < 0.99;
+  actorRoot.position.set(mix(6.0, 1.60, arrive) * (1 - settle) - lunge * argue, 0, 0);
+  actorRoot.rotation.y = -1.48 * (1 - settle); actorRoot.scale.setScalar(mix(0.8, 1, settle));
 }
 
 /* ---------- coats and backgrounds ---------- */
@@ -562,7 +750,7 @@ const wake = t => { if (S.sleepAt) { S.sleepAt = 0; S.blinkUntil = t + 320; S.bl
 function land(p, t) {
   p.landed = true; p.landedAt = t; S.thump = 1; S.thumpSide = p.side === 'L' ? -1 : 1; S.jolt = t;
   const k = p.pending; p.pending = null; if (!k) return;
-  k.glow = 1; k.down = S.down.has(k.code); if (showKeyLabels) addChip(k); if (!k.down) { const c = S.chips[S.chips.length - 1]; if (c) setTimeout(() => c.gone = performance.now(), 160); }
+  k.glow = 1; k.down = S.down.has(k.code); if (showKeyLabels && !handoff) addChip(k); if (!k.down) { const c = S.chips[S.chips.length - 1]; if (c) setTimeout(() => c.gone = performance.now(), 160); }
 }
 function strike(side, x, z, t, key) {
   const p = paws[side]; if (!p.landed) land(p, t);
@@ -619,8 +807,9 @@ on('pointermove', e => { const r = stageEl.getBoundingClientRect(); S.pointer = 
 // Only a press on the head is a pet: the eyes arch shut and the head leans into the hand for as long as it is held.
 const petRay = new THREE.Raycaster(), petAt = new THREE.Vector2();
 const onHeadAt = e => { if (!stageEl.contains(e.target) || (e.target.closest && e.target.closest('button, input, a'))) return 0; const r = renderer.domElement.getBoundingClientRect(); petAt.set((e.clientX - r.left) / r.width * 2 - 1, -((e.clientY - r.top) / r.height * 2 - 1)); petRay.setFromCamera(petAt, camera);
-  if (!petRay.intersectObject(head, true).length) return 0; proj.setFromMatrixPosition(head.matrixWorld).project(camera); return petAt.x > proj.x ? -1 : 1; };
-on('pointerdown', e => { if (e.button !== 0) return; const t = performance.now(), side = onHeadAt(e); wake(t); if (side) { S.pet = true; S.petSide = side; S.happyUntil = 1e15; return; }
+  const target = petRay.intersectObject(head, true).length ? head : handoff && handoff.old.root.visible && petRay.intersectObject(handoff.old.head, true).length ? handoff.old.head : null;
+  if (!target) return 0; proj.setFromMatrixPosition(target.matrixWorld).project(camera); return petAt.x > proj.x ? -1 : 1; };
+on('pointerdown', e => { if (e.button !== 0 || handoff) return; const t = performance.now(), side = onHeadAt(e); wake(t); if (side) { S.pet = true; S.petSide = side; S.happyUntil = 1e15; return; }
 });
 on('pointerout', e => { /* keep the last global cursor position for gaze tracking */ });
 const endPet = () => { if (S.pet) { S.pet = false; S.happyUntil = performance.now() + 900; } };
@@ -653,6 +842,7 @@ function resumeFrameLoop() {
 }
 function frame() {
   const t = performance.now(), realDt = Math.min(1, (t - S.last) / 1000), dt = Math.min(0.05, realDt); S.last = t;
+  prepareHandoff(t);
   if (!manualRender && lastDirectFrame > 0 && refreshSamples < 6) { const gap = t - lastDirectFrame; if (gap >= 3.2 && gap <= 25) { refreshMs = refreshSamples === 0 ? gap : Math.min(refreshMs, gap); refreshSamples += 1; } }
   const ease = k => 1 - Math.exp(-dt * k);
   runDemo(t);
@@ -671,7 +861,7 @@ function frame() {
   if (dead) return;
   // [7paws] busy drives the frame rate; idle actions, blinks and sleep Zzz stay at the low rate.
   const settling = asleep && t - (S.sleepAt || 0) < 900;
-  const busy = settling || (!asleep && (t - S.lastKey < 3000 || t - S.lastMouse < 2400 || S.pet || t < S.happyUntil || mouseOn || mousing || S.chips.length > 0));
+  const busy = !!handoff || settling || (!asleep && (t - S.lastKey < 3000 || t - S.lastMouse < 2400 || S.pet || t < S.happyUntil || mouseOn || mousing || S.chips.length > 0));
   const w = stageEl.clientWidth, h = stageEl.clientHeight; if (!w || !h) { scheduleFrame(); return; }
   zzz.style.fontSize = (w * 0.063) + 'px';
   if (renderer.domElement.width !== Math.round(w * renderer.getPixelRatio()) || renderer.domElement.height !== Math.round(h * renderer.getPixelRatio())) { renderer.setSize(w, h, false); camera.aspect = w / h; camera.fov = w / h < 1 ? 38 : 31; camera.updateProjectionMatrix(); }
@@ -773,9 +963,10 @@ function frame() {
       else if (since > STRIKE + 110) { p.mode = hover ? 'up' : 'rest'; const goal = hover ? tmpGoal.copy(UP[side]) : REST[side]; if (hover) goal.z += fwd * 0.6; p.pos.lerp(goal, ease(hover ? 20 : 9)); if (hover) p.pos.y += Math.sin(t / 240 + (side === 'L' ? 0 : 1.8)) * 0.004; }
     }
     shoulderW.copy(SHOULDER[side]); shoulderW.x += sx * shoulderW.y; shoulderW.z += fwd * shoulderW.y; shoulderW.y = shoulderW.y * (1 - fwd * fwd * 0.35) * squat + breath * 0.02 + bounce * 0.06;
-    drawLimb(p, shoulderW);
+    if (!handoff) drawLimb(p, shoulderW);
   }
 
+  updateHandoff(t);
   renderer.render(scene, camera);
   // labels above the keys that were hit
   tongue.visible = (licking && paws.R.mode === 'lick') || (grooming && paws.R.mode === 'groom'); if (tongue.visible) { const k = Math.sin(t / (grooming ? 170 : 140)); tongue.position.y = -0.38 - 0.05 * k; tongue.scale.set(0.06, 0.085 + 0.03 * k, 0.04); }
@@ -894,13 +1085,15 @@ return {
   hitRegions() {
     if (!stageEl.clientWidth || !stageEl.clientHeight) return [];
     scene.updateMatrixWorld(true);
-    return [
+    const regions = [
       hitExpand([head]),
-      hitExpand([torso, ...hindFeet, paws.L.rim, paws.L.core, paws.L.root, paws.L.foot, paws.R.rim, paws.R.core, paws.R.root, paws.R.foot]),
+      hitExpand([torso, ...hindFeet, ...(handoff ? Object.values(hindLegs).flatMap(p => [p.rim, p.core, p.root]) : []), paws.L.rim, paws.L.core, paws.L.root, paws.L.foot, paws.R.rim, paws.R.core, paws.R.root, paws.R.foot]),
       hitExpand([tail]),
       hitExpand([activeLayout.group]),
       hitExpand([mouseGroup]),
     ];
+    if (handoff && handoff.old.root.visible) regions.push(hitExpand([handoff.old.root]));
+    return regions;
   },
   setPointerNdc(x, y) {
     S.pointer = { x, y };
@@ -939,15 +1132,16 @@ return {
     }
   },
   // [7paws] whole-palette coat (photo-derived); takes the same shape as a COATS entry.
-  setCustomCoat(c) { applyCoat(c); },
+  setCustomCoat(c) { if (pendingHandoff) pendingHandoff.palette = c; else applyCoat(c); },
+  switchCoat,
   // The mouse is being moved somewhere on the system. No position is involved; the paw goes to the mouse and nudges it.
   mouseMoved() { const t = performance.now(); wake(t); S.lastMouse = t; S.wigX = clamp(S.wigX + rnd(-0.07, 0.07), -0.16, 0.16); S.wigZ = clamp(S.wigZ + rnd(-0.06, 0.06), -0.12, 0.12); },
   // [7paws] the scroll wheel turned; roll the desk mouse and let the cat look over.
   mouseWheel(dir) { const t = performance.now(); wake(t); S.lastMouse = t; S.wheelAt = t; S.wheelDir = Math.sign(dir) || 1; S.wigX = clamp(S.wigX + rnd(-0.02, 0.02), -0.16, 0.16); },
   clear() { wake(performance.now()); [...S.down.keys()].forEach(keyUp); shownKeys = new Set(); downAt.clear(); buttonsDown = 0; buttonsAt = 0; S.mouseDown = false; },
-  state() { const t = performance.now(); return sleeping(t) ? 'sleeping' : S.pet || t < S.happyUntil ? 'petting' : t - S.lastKey < 3000 ? 'typing' : mouseGroup.visible && t - S.lastMouse < 2200 ? 'mouse' : 'idle'; },
+  state() { const t = performance.now(); return handoff ? 'switching' : sleeping(t) ? 'sleeping' : S.pet || t < S.happyUntil ? 'petting' : t - S.lastKey < 3000 ? 'typing' : mouseGroup.visible && t - S.lastMouse < 2200 ? 'mouse' : 'idle'; },
   idleAction() { return S.act || ''; },
   fastForwardToSleep() { S.sleepAt = performance.now(); S.lastKey = S.lastMouse = -1e9; },
-  destroy() { dead = true; afterRender = null; clearInterval(letGo); clearInterval(renderTimer); clearTimeout(pauseTimer); cancelAnimationFrame(raf); offs.forEach(f => f()); S.chips.forEach(c => c.el.remove()); zzz.remove(); renderer.domElement.remove(); renderer.dispose(); },
+  destroy() { dead = true; afterRender = null; if (handoff) handoff.old.dispose(); handoff = pendingHandoff = null; clearInterval(letGo); clearInterval(renderTimer); clearTimeout(pauseTimer); cancelAnimationFrame(raf); offs.forEach(f => f()); S.chips.forEach(c => c.el.remove()); zzz.remove(); renderer.domElement.remove(); renderer.dispose(); },
 };
 };
