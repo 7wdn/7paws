@@ -580,7 +580,7 @@ function beginHandoff(id, palette) {
   if (reduceMotion) { if (palette) applyCoat(palette); else setCoat(coatIndex(id)); return; }
   const old = snapshotRig(), rest = rememberRig(liveRig);
   liveRig.bodyShape = old.bodyShape = handoffBodyShape();
-  handoff = { id, at: performance.now(), old, rest, oldRest: rememberRig(old) };
+  handoff = { id, at: performance.now(), old, rest, oldRest: rememberRig(old), soundStarted: false, soundDone: true, holdMs: 0 };
   if (palette) applyCoat(palette); else setCoat(coatIndex(id));
   stopDemo(); wake(handoff.at); S.pet = false; S.happyUntil = 0; S.sleepAt = 0;
   S.lastKey = S.lastMouse = -1e9; S.loaf = S.curl = S.low = S.sx = S.fwd = S.mouseLean = 0;
@@ -593,13 +593,36 @@ function switchCoat(id, palette) {
   if (id === handoff.id) { pendingHandoff = null; if (palette) applyCoat(palette); }
   else pendingHandoff = { id, palette };
 }
+function startHandoffSound() {
+  const current = handoff;
+  if (!current || current.soundStarted) return;
+  current.soundStarted = true;
+  if (!options.onHandoffSound) return;
+  let completion;
+  try { completion = options.onHandoffSound(); } catch { return; }
+  if (!completion || typeof completion.then !== 'function') return;
+  current.soundDone = false;
+  const finish = () => {
+    if (handoff !== current) return;
+    current.holdMs = Math.max(0, performance.now() - current.at - 2200);
+    current.soundDone = true;
+    resumeFrameLoop();
+  };
+  Promise.resolve(completion).then(finish, finish);
+}
+function handoffSeconds(t) {
+  const elapsed = t - handoff.at;
+  // Hold the fierce pose while the full sound plays, then resume the original exit.
+  const held = handoff.soundStarted && !handoff.soundDone ? Math.max(0, elapsed - 2200) : handoff.holdMs;
+  return (elapsed - held) / 1000;
+}
 function prepareHandoff(t) {
   if (!handoff) return;
   restoreRig(handoff.rest);
   mouth.material = M.mouth;
   for (const e of eyes) e.lid.material = M.lid;
   liveRig.fangs.forEach(f => f.visible = false);
-  if (t - handoff.at < HANDOFF_MS) { S.lastInput = t; S.act = null; return; }
+  if (handoffSeconds(t) * 1000 < HANDOFF_MS) { S.lastInput = t; S.act = null; return; }
   poseHandoffBody(liveRig, 0, 0); liveRig.bodyShape = null;
   for (const leg of Object.values(hindLegs)) for (const mesh of [leg.rim, leg.core, leg.root]) mesh.visible = false;
   handoff.old.dispose(); handoff = null;
@@ -663,16 +686,18 @@ function poseHandoff(rig, amount, timid, seconds, walk, facing) {
 }
 function updateHandoff(t) {
   if (!handoff) return;
-  const s = (t - handoff.at) / 1000, enter = smooth(0, 0.95, s), arrive = smooth(0.18, 1.05, s), square = smooth(0, 0.45, s), retreat = smooth(2.55, 3.75, s), settle = smooth(3.65, 4.4, s);
+  const elapsed = (t - handoff.at) / 1000;
+  if (elapsed >= 1.05) startHandoffSound();
+  const s = handoffSeconds(t), enter = smooth(0, 0.95, s), arrive = smooth(0.18, 1.05, s), square = smooth(0, 0.45, s), retreat = smooth(2.55, 3.75, s), settle = smooth(3.65, 4.4, s);
   const timid = smooth(2.3, 2.65, s), argue = smooth(0.85, 1.1, s) * (1 - smooth(2.2, 2.4, s));
   // Two short nose-to-nose challenges, followed by a clear pause before the retreat.
   const lunge = (Math.sin(clamp((s - 1.1) / 0.34, 0, 1) * Math.PI) + Math.sin(clamp((s - 1.75) / 0.34, 0, 1) * Math.PI)) * 0.1;
   restoreRig(handoff.oldRest);
   const oldWalk = s > 0.45 && s < 0.95 ? 0.6 * (1 - smooth(0.8, 0.95, s)) : retreat > 0 && retreat < 1 ? 0.8 : 0;
-  poseHandoff(handoff.old, square, timid, s, oldWalk, 1);
+  poseHandoff(handoff.old, square, timid, elapsed, oldWalk, 1);
   // The newcomer is already standing offscreen; walking in must not stretch seated legs.
   const newWalk = s < 1.05 ? 0.8 * (1 - smooth(0.85, 1.05, s)) : settle > 0 && settle < 1 ? 0.45 : 0;
-  poseHandoff(liveRig, 1 - settle, 0, s + 0.3, newWalk, -1);
+  poseHandoff(liveRig, 1 - settle, 0, elapsed + 0.3, newWalk, -1);
   const old = handoff.old.root;
   old.position.set(mix(0, -1.60, enter) - retreat * 3.6 + lunge * 0.55 * argue, Math.sin(s * 22) * 0.012 * timid, 0);
   old.rotation.y = mix(0, 1.48, square) + timid * 0.04; old.scale.setScalar(mix(1, 0.8, enter));

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, CatInput, CustomCat, PawSide } from "../types";
-import { catAudio } from "../audio";
+import { catAudio, CatHandoffAudio } from "../audio";
 import { buildCoatPalette, type CoatPalette } from "./catPalette";
 import { COATS } from "./coats";
 
@@ -32,7 +32,7 @@ declare global {
   interface Window {
     createCat?: (
       host: HTMLElement,
-      options?: { coat?: string; sleepMinutes?: number; idleActions?: boolean; pixelRatio?: number; win7Capture?: boolean; manualRender?: boolean; onError?: (message: string) => void; onDebug?: (message: string) => void },
+      options?: { coat?: string; sleepMinutes?: number; idleActions?: boolean; pixelRatio?: number; win7Capture?: boolean; manualRender?: boolean; onError?: (message: string) => void; onDebug?: (message: string) => void; onHandoffSound?: () => Promise<void> | void },
     ) => RefCatApi | null;
   }
 }
@@ -48,6 +48,7 @@ export class SevenPawsPet {
   private keys = new Set<string>();
   private buttons = new Set<string>();
   private purrTimer = 0;
+  private handoffAudio: CatHandoffAudio | null = null;
   private smoothX = 0.5;
   private smoothY = 0.5;
   private lastCursorAt = 0;
@@ -82,9 +83,11 @@ export class SevenPawsPet {
       manualRender: win7Mode,
       onError: win7Mode ? (message) => this.logDebug(`webgl:${message}`) : undefined,
       onDebug: win7Mode ? (message) => this.logDebug(message) : undefined,
+      onHandoffSound: () => this.handoffAudio?.play(),
     });
     if (!api) throw new Error("3D cat renderer failed to start");
     this.api = api;
+    if (audioEnabled) this.handoffAudio = new CatHandoffAudio();
     this.host = host;
     this.settings = settings;
     this.cats = cats;
@@ -238,6 +241,7 @@ export class SevenPawsPet {
     this.api.setAfterRender(null);
     window.clearInterval(this.purrTimer);
     this.api.destroy();
+    this.handoffAudio?.destroy();
   }
 
   private presentFrame() {
@@ -298,6 +302,7 @@ export class SevenPawsPet {
       if (palette) this.api.setCustomCoat(palette);
       else this.api.setOptions({ coat: settings.coat });
     } else if (this.appliedCoat !== settings.coat) {
+      this.handoffAudio?.preload();
       this.api.switchCoat(settings.coat, palette);
       this.refreshHitRegions();
     } else if (palette) {
