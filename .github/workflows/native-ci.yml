@@ -62,7 +62,7 @@ jobs:
         with:
           name: native-windows-x64-bundle
           path: |
-            native/target/native-bundle/*-x64-native-portable.zip
+            native/target/**/*_x64-native-portable.zip
             native/target/native-bundle/*-x64-native-setup.exe
           if-no-files-found: error
 
@@ -83,7 +83,7 @@ jobs:
         with:
           name: native-windows-arm64-bundle
           path: |
-            native/target/native-bundle/*-arm64-native-portable.zip
+            native/target/**/*_arm64-native-portable.zip
             native/target/native-bundle/*-arm64-native-setup.exe
           if-no-files-found: error
 
