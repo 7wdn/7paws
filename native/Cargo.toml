@@ -32,6 +32,7 @@ sevenpaws-platform = { path = "crates/sevenpaws-platform" }
 sevenpaws-audio = { path = "crates/sevenpaws-audio" }
 sevenpaws-reminder = { path = "crates/sevenpaws-reminder" }
 sevenpaws-integrations = { path = "crates/sevenpaws-integrations" }
+tauri-winres = "=0.3.6"
 
 # External deps are pinned exactly; upgrade commits must include a lockfile diff.
 # wgpu 30 / pollster 1.0 resolved at scaffold time (2026-12-01).
