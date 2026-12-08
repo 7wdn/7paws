@@ -40,6 +40,7 @@ jobs:
           key: native-test-${{ matrix.target }}
 
       - name: Install target
+        working-directory: native
         run: rustup target add ${{ matrix.target }}
 
       - name: Install NSIS
@@ -142,6 +143,7 @@ jobs:
           key: native-test-${{ matrix.target }}
 
       - name: Install target
+        working-directory: native
         run: rustup target add ${{ matrix.target }}
 
       - name: Test native workspace
