@@ -16,6 +16,9 @@ sevenpaws-integrations.workspace = true
 sevenpaws-platform.workspace = true
 sevenpaws-render.workspace = true
 
+[build-dependencies]
+tauri-winres.workspace = true
+
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 sevenpaws-audio.workspace = true
 sevenpaws-reminder.workspace = true
