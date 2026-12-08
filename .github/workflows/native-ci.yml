@@ -43,7 +43,7 @@ jobs:
         run: |
           cargo build --release --locked --target x86_64-pc-windows-msvc -p sevenpaws-app -p sevenpaws-ui
           $stage = Join-Path $env:GITHUB_WORKSPACE "native/target/native-portable-stage"
-          $out = Join-Path $env:GITHUB_WORKSPACE "native/target/native-portable"
+          $out = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle"
           New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/7paws.exe" $stage
           Copy-Item "target/x86_64-pc-windows-msvc/release/7paws-settings.exe" $stage
@@ -62,7 +62,7 @@ jobs:
         with:
           name: native-windows-x64-bundle
           path: |
-            native/target/native-portable/*-x64-native-portable.zip
+            native/target/native-bundle/*-x64-native-portable.zip
             native/target/native-bundle/*-x64-native-setup.exe
           if-no-files-found: error
 
@@ -71,7 +71,7 @@ jobs:
         run: |
           cargo build --release --locked --target aarch64-pc-windows-msvc -p sevenpaws-app -p sevenpaws-ui
           $stage = Join-Path $env:GITHUB_WORKSPACE "native/target/native-portable-arm64-stage"
-          $out = Join-Path $env:GITHUB_WORKSPACE "native/target/native-portable-arm64"
+          $out = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle"
           New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
           Copy-Item "target/aarch64-pc-windows-msvc/release/7paws.exe" $stage
           Copy-Item "target/aarch64-pc-windows-msvc/release/7paws-settings.exe" $stage
@@ -83,7 +83,7 @@ jobs:
         with:
           name: native-windows-arm64-bundle
           path: |
-            native/target/native-portable-arm64/*-arm64-native-portable.zip
+            native/target/native-bundle/*-arm64-native-portable.zip
             native/target/native-bundle/*-arm64-native-setup.exe
           if-no-files-found: error
 
