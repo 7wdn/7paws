@@ -7,7 +7,6 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
-#[cfg(not(target_os = "macos"))]
 use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::base::input::{Input, InputAccessibility, InputEditorStyle, InputEvent, InputState};
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
@@ -1946,6 +1945,7 @@ impl SettingsPanel {
             .lang
             .text(["Reset position", "回到右下角", "回到右下角"]);
         let quit = self.lang.text(["Quit", "退出", "結束"]);
+        #[allow(unused_mut)]
         let mut actions = vec![
             (reset, SettingsAction::ResetPosition),
             (quit, SettingsAction::Quit),
