@@ -82,11 +82,17 @@
 | --- | --- | --- |
 | Windows x64 | `*-x64-setup.exe` | Windows 10/11 x64 |
 | Windows ARM64 | `*-arm64-setup.exe` | Windows ARM64；安装器为 x86，应用为原生 ARM64 |
+| Windows x64 原生安装版 | `*-x64-native-setup.exe` | 用户级原生安装；包含主程序与设置程序，无需 WebView2 |
+| Windows ARM64 原生安装版 | `*-arm64-native-setup.exe` | Windows ARM64 用户级原生安装；安装器为 x86 |
 | Windows x64 便携版 | `*-x64-portable.zip` | 解压后双击运行，无需安装；需要系统已安装 WebView2 Runtime |
 | Windows ARM64 便携版 | `*-arm64-portable.zip` | 同上 |
+| Windows x64 原生便携版 | `*-x64-native-portable.zip` | 原生 Win32/D3D11 版；同一压缩包包含 `7paws.exe` 与 `7paws-settings.exe`，无需 WebView2 |
+| Windows ARM64 原生便携版 | `*-arm64-native-portable.zip` | 原生 ARM64 版；同上 |
 | Windows 7 SP1 x64 兼容便携版 | `*-win7-x64-portable.zip` | 非官方兼容构建；内置 WebView2 109 固定运行时，解压后本地运行 |
 | macOS Intel | `*-x64.dmg` | Intel Mac |
 | macOS Apple Silicon | `*-aarch64.dmg` | Apple Silicon |
+| macOS Intel 原生版 | `*-x86_64-native.dmg` / `*-x86_64-native-app.zip` | AppKit/Metal 原生版，要求 macOS 12+ |
+| macOS Apple Silicon 原生版 | `*-arm64-native.dmg` / `*-arm64-native-app.zip` | AppKit/Metal 原生版，要求 macOS 12+ |
 
 每个 Release 附带 `SHA256SUMS.txt`，正文是该版本的更新日志。Windows 安装器跟随系统语言，内置 English、简体中文和繁體中文。历史改动见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -123,11 +129,12 @@ tccutil reset All com.qoder.7paws
 
 ## Windows 安装
 
-- 需要 Microsoft Edge WebView2 Runtime；安装包内置引导程序，安装时会自动尝试补齐。
+- 旧版 Tauri 安装包需要 Microsoft Edge WebView2 Runtime，并会在安装时自动尝试补齐；原生 `*-native-setup.exe` 不依赖 WebView2。
 - 如果提示 **Could not find the WebView2 Runtime**，常见于 Windows 10 LTSC、精简版或移除了 Edge 的系统。可安装微软官方的 [Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，安装后重新打开 7paws。离线环境请先在有网络的机器下载安装程序，再拷贝到目标机器。
 - 未签名安装包可能显示「未知发布者」；确认文件来自本仓库的 Releases 后，可以选择「更多信息 → 仍要运行」。
-- Windows ARM64 版需要 ARM64 WebView2 Runtime，安装包会自动尝试安装。
-- Windows 便携版可在设置页创建桌面快捷方式；快捷方式指向当前 `7paws.exe`，不会复制文件或运行时。NSIS 安装版不显示该入口。
+- 旧版 Windows ARM64 Tauri 安装包需要 ARM64 WebView2 Runtime；原生 ARM64 安装包不需要。
+- 原生安装版按当前用户安装到 `%LOCALAPPDATA%\Programs\7paws Native`，可与旧版 Tauri 安装并存；它会创建开始菜单快捷方式，可在完成页选择桌面快捷方式，并从系统“已安装的应用”卸载。设置与自定义猫保存在 `%APPDATA%\7paws`，卸载时保留。
+- Windows 原生便携版可在设置页创建桌面快捷方式；快捷方式指向当前 `7paws.exe`，不会复制文件或运行时。安装版不显示该入口。
 - Windows 7 SP1 x64 兼容版的安装与限制见下文。
 
 ## 全屏游戏
@@ -299,6 +306,25 @@ cargo build --release --locked -p sevenpaws-app -p sevenpaws-ui
 
 原生桌宠与 GPUI 设置程序分别为 `native/target/release/7paws.exe` 和同目录的 `7paws-settings.exe`；两者都不使用 WebView。
 
+安装 NSIS 后，可从仓库根目录生成当前用户级安装包；`-Arch arm64` 用于 ARM64：
+
+```powershell
+pwsh .\scripts\package-native-windows.ps1 -Arch x64
+```
+
+产物为 `native/target/native-bundle/7paws_<version>_x64-native-setup.exe`。CI 会对 x64 包执行静默安装、运行中 MCP 进程锁检测、文件与卸载注册项检查，再执行卸载。
+
+需要交给测试人员下载构建包时，可在 GitHub Actions 手动运行 **Build native test bundles**。工作流只上传测试 artifact，不创建 Release：Windows 会提供 x64/ARM64 安装包和双可执行文件 portable 包，macOS 会提供 Intel/Apple Silicon 的 DMG 与 app zip。ARM64 包需要在 ARM64 Windows 设备上安装验证；macOS 包需要在 macOS 真机上验证权限、输入和窗口行为。
+
+macOS 原生版正在对齐，使用 AppKit 窗口、Metal 渲染和本地音频，不依赖 WebView。当前原生测试包要求 macOS 12+（设置 UI 依赖的最低要求）；macOS 10.15/11 暂继续使用 Tauri 版。在 macOS 上安装 Xcode Command Line Tools 后构建测试包：
+
+```bash
+bash scripts/package-native-macos.sh aarch64-apple-darwin
+# Intel: bash scripts/package-native-macos.sh x86_64-apple-darwin
+```
+
+产物在 `native/target/<target>/release/bundle/`，包含同一应用内的桌宠和设置程序。把 `7paws.app` 放到 `/Applications` 后打开，并开启「辅助功能」与「输入监控」；缺少权限时小猫会显示提示。可手动运行 Actions 的 **Test native macOS** 构建两种架构的测试包，不发布 Release。原生版仍需在 macOS 真机验证权限、摸猫、拖拽、穿透、睡眠、音频、提醒和 OBS 采集；目前保留 Tauri 版作为对照。
+
 旧版 Tauri 构建：
 
 ```bash
@@ -383,9 +409,9 @@ pnpm dev
 
 ## 发布
 
-1. 同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 与 `src-tauri/Cargo.lock` 的版本号。
+1. 同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`native/Cargo.toml` 与 `native/Cargo.lock` 的版本号。
 2. 推送 `vX.Y.Z` tag。
-3. GitHub Actions 的 Release 工作流构建 Windows x64/ARM64 NSIS 与 macOS Intel/Apple Silicon DMG，并发布 Release，附 `SHA256SUMS.txt`。
+3. GitHub Actions 的 Release 工作流同时构建旧版 Tauri 包、原生 Windows x64/ARM64 安装包与 portable、原生 macOS Intel/Apple Silicon DMG/app zip，并发布 Release，附 `SHA256SUMS.txt`。
 
 发版只走 tag 触发的一次构建；不要先手动运行 “Build bundles” 再打 tag。手动构建工作流只用于排障。
 

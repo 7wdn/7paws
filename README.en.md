@@ -82,11 +82,17 @@ Packages are published on [GitHub Releases](https://github.com/7wdn/7paws/releas
 | --- | --- | --- |
 | Windows x64 | `*-x64-setup.exe` | Windows 10/11 x64 |
 | Windows ARM64 | `*-arm64-setup.exe` | Windows ARM64; the installer is x86, the app is native ARM64 |
+| Windows x64 native installer | `*-x64-native-setup.exe` | Per-user native install; includes the pet and settings helper, with no WebView2 |
+| Windows ARM64 native installer | `*-arm64-native-setup.exe` | Per-user Windows ARM64 native install; the installer itself is x86 |
 | Windows x64 portable | `*-x64-portable.zip` | Unzip and run, no installation; requires WebView2 Runtime on the system |
 | Windows ARM64 portable | `*-arm64-portable.zip` | Same as above |
+| Windows x64 native portable | `*-x64-native-portable.zip` | Native Win32/D3D11 build; the archive contains both `7paws.exe` and `7paws-settings.exe`, with no WebView2 |
+| Windows ARM64 native portable | `*-arm64-native-portable.zip` | Native ARM64 build; same contents |
 | Windows 7 SP1 x64 compatibility portable | `*-win7-x64-portable.zip` | Unofficial compatibility build; bundles the WebView2 109 Fixed Version runtime and runs locally after unzipping |
 | macOS Intel | `*-x64.dmg` | Intel Mac |
 | macOS Apple Silicon | `*-aarch64.dmg` | Apple Silicon |
+| macOS Intel native | `*-x86_64-native.dmg` / `*-x86_64-native-app.zip` | AppKit/Metal native build; requires macOS 12+ |
+| macOS Apple Silicon native | `*-arm64-native.dmg` / `*-arm64-native-app.zip` | AppKit/Metal native build; requires macOS 12+ |
 
 Every release ships a `SHA256SUMS.txt`, and its body is that version's changelog. The Windows installer follows the system language and includes English, Simplified Chinese and Traditional Chinese. Historical changes are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -123,11 +129,12 @@ tccutil reset All com.qoder.7paws
 
 ## Windows installation
 
-- Requires the Microsoft Edge WebView2 Runtime; the installer bundles a bootstrapper and installs it automatically when needed.
+- Legacy Tauri installers require Microsoft Edge WebView2 Runtime and try to install it automatically; `*-native-setup.exe` needs no WebView2.
 - If you see **Could not find the WebView2 Runtime**, this is common on Windows 10 LTSC, trimmed-down builds or systems with Edge removed. Install Microsoft's official [Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) and reopen 7paws. For offline machines, download the installer on a networked machine first and copy it over.
 - The unsigned installer may show "Unknown publisher"; once you've confirmed the file came from this repository's Releases, choose "More info → Run anyway".
-- The Windows ARM64 build needs the ARM64 WebView2 Runtime; the installer attempts to install it automatically.
-- The Windows portable build can create a desktop shortcut from the settings page; the shortcut points at the current `7paws.exe` and copies no files or runtimes. The NSIS installation doesn't show this entry.
+- The legacy Windows ARM64 Tauri build needs the ARM64 WebView2 Runtime; the native ARM64 installer does not.
+- The native installer installs for the current user in `%LOCALAPPDATA%\Programs\7paws Native` and can coexist with the legacy Tauri install. It creates a Start menu shortcut, offers an optional desktop shortcut on the finish page, and registers an entry in Installed apps. Settings and custom cats stay in `%APPDATA%\7paws` and are preserved during uninstall.
+- The native Windows portable build can create a desktop shortcut from the settings page; the shortcut points at the current `7paws.exe` and copies no files or runtimes. Installed builds hide this entry.
 - See below for the Windows 7 SP1 x64 compatibility build's installation and limits.
 
 ## Fullscreen games
@@ -299,6 +306,25 @@ cargo build --release --locked -p sevenpaws-app -p sevenpaws-ui
 
 The native pet is `native/target/release/7paws.exe`; its GPUI settings helper is `7paws-settings.exe` in the same directory. Neither uses WebView.
 
+With NSIS installed, build the per-user installer from the repository root; use `-Arch arm64` for ARM64:
+
+```powershell
+pwsh .\scripts\package-native-windows.ps1 -Arch x64
+```
+
+The output is `native/target/native-bundle/7paws_<version>_x64-native-setup.exe`. CI silently installs the x64 package, verifies a running MCP process is detected as a file lock, checks files and the uninstall entry, then uninstalls it.
+
+To give testers downloadable builds, manually run **Build native test bundles** in GitHub Actions. The workflow uploads test artifacts only and does not create a Release: Windows provides x64/ARM64 installers and portable archives containing both executables, while macOS provides Intel/Apple Silicon DMGs and app zips. ARM64 packages need to be installed on an ARM64 Windows device; macOS packages need real-Mac checks for permissions, input and window behavior.
+
+The native macOS build is being brought to parity using AppKit windows, Metal rendering and local audio, without WebView. Native test bundles currently require macOS 12+ because of the settings UI dependency; macOS 10.15/11 should keep using the Tauri build. Build a test bundle on macOS with Xcode Command Line Tools installed:
+
+```bash
+bash scripts/package-native-macos.sh aarch64-apple-darwin
+# Intel: bash scripts/package-native-macos.sh x86_64-apple-darwin
+```
+
+Bundles are written to `native/target/<target>/release/bundle/` and include the pet and settings helper in one app. Move `7paws.app` to `/Applications`, open it, and grant Accessibility and Input Monitoring; the pet displays a hint when permissions are missing. The manual **Test native macOS** workflow builds test bundles for both architectures without publishing a Release. Native permissions, petting, dragging, click-through, sleep, audio, reminders and OBS capture still require testing on a Mac; the Tauri build remains available for comparison.
+
 Legacy Tauri build:
 
 ```bash
@@ -383,9 +409,9 @@ The browser preview has no Tauri global hooks or native windows: keyboard and mo
 
 ## Releasing
 
-1. Sync the version across `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`.
+1. Sync the version across `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `native/Cargo.toml` and `native/Cargo.lock`.
 2. Push a `vX.Y.Z` tag.
-3. The GitHub Actions release workflow builds the Windows x64/ARM64 NSIS installers and the macOS Intel/Apple Silicon DMGs, then publishes the Release with `SHA256SUMS.txt`.
+3. The GitHub Actions release workflow builds the legacy Tauri packages, native Windows x64/ARM64 installers and portable archives, and native macOS Intel/Apple Silicon DMG/app zip bundles, then publishes the Release with `SHA256SUMS.txt`.
 
 Releases go through the single build triggered by the tag; don't run "Build bundles" manually and then tag. The manual build workflow is for troubleshooting only.
 

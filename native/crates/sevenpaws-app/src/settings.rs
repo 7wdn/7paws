@@ -145,7 +145,14 @@ pub(super) fn dimensions(s: &AppSettings) -> (u32, u32) {
         "104" => (740., 520.),
         _ => (660., 480.),
     };
-    ((w * s.scale).round() as u32, (h * s.scale).round() as u32)
+    #[cfg(target_os = "macos")]
+    let pixel_scale = platform::desktop_scale();
+    #[cfg(not(target_os = "macos"))]
+    let pixel_scale = 1.0;
+    (
+        (w * s.scale * pixel_scale).round() as u32,
+        (h * s.scale * pixel_scale).round() as u32,
+    )
 }
 
 fn labels(setting: &str) -> TrayLabels {
@@ -162,7 +169,11 @@ fn labels(setting: &str) -> TrayLabels {
     TrayLabels {
         tip: "7paws".into(),
         toggle_visible: visible.into(),
-        toggle_click_through: locked.into(),
+        toggle_click_through: if cfg!(target_os = "macos") {
+            locked.replace("Alt", "Option")
+        } else {
+            locked.into()
+        },
         open_settings: settings.into(),
         quit: quit.into(),
     }
@@ -197,7 +208,7 @@ impl SettingsWindow {
     }
 
     fn start(&mut self, pet: OverlayWindow, path: &Path) -> io::Result<()> {
-        let helper = std::env::current_exe()?.with_file_name("7paws-settings.exe");
+        let helper = settings_helper(&std::env::current_exe()?);
         let mut cmd = Command::new(&helper);
         cmd.arg("--settings")
             .arg(path)
@@ -212,6 +223,8 @@ impl SettingsWindow {
         let mut child = cmd
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", helper.display())))?;
+        #[cfg(target_os = "macos")]
+        platform::register_settings_process(child.id());
         let pipe = child.stdout.take().unwrap();
         self.child = Some(child);
         let actions = self.actions.clone();
@@ -292,6 +305,8 @@ struct Desktop {
 }
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    platform::initialize_desktop_scale()?;
     let policy = startup_policy(args);
     let _guard = if policy != StartupPolicy::Isolated {
         let Some(guard) = platform::startup::acquire_instance()? else {
@@ -304,6 +319,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     };
     let (file, mut settings) =
         SettingsFile::open(args, &config::config_path()).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
     if policy == StartupPolicy::Standard && settings.run_as_admin {
         match platform::startup::request_admin(args) {
             Ok(true) => return Ok(()),
@@ -340,6 +356,13 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     };
     let (w, h) = dimensions(&settings);
     let window = platform::create_overlay(w, h, settings.x.zip(settings.y))?;
+    #[cfg(target_os = "macos")]
+    {
+        sevenpaws_input::set_cursor_scale(f64::from(platform::window_scale(window)));
+        if policy != StartupPolicy::Isolated {
+            sevenpaws_input::request_permissions();
+        }
+    }
     let privacy = Arc::new(AtomicBool::new(settings.privacy_mode));
     let input = sevenpaws_input::start(Arc::clone(&privacy))?;
     let running = Arc::new(AtomicBool::new(true));
@@ -373,6 +396,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         speech: sevenpaws_reminder::Speech::default(),
     };
     desktop.configure_reminder();
+    #[cfg(target_os = "macos")]
+    desktop.sync_input_permissions();
     platform::set_click_through_locked(window, settings.click_through_locked);
     platform::set_always_on_top(window, settings.always_on_top);
     if settings.show_tray_icon {
@@ -386,7 +411,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     if seconds > 0 {
         platform::close_after(window, seconds);
     }
-    println!("[7paws] overlay created ({w}x{h}) on the win32 loop");
+    println!("[7paws] overlay created ({w}x{h})");
     super::log_rss("after overlay");
     let live = Arc::clone(&running);
     let touching = Arc::clone(&petting);
@@ -430,6 +455,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         }
         match tick {
             platform::LoopTick::Settings => {
+                #[cfg(target_os = "macos")]
+                desktop.sync_input_permissions();
                 desktop.reload_cats();
                 if let Some(s) = desktop.file.changed() {
                     desktop.adopt(s);
@@ -468,7 +495,33 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     result
 }
 
+fn settings_helper(executable: &Path) -> PathBuf {
+    executable.with_file_name(if cfg!(windows) {
+        "7paws-settings.exe"
+    } else {
+        "7paws-settings"
+    })
+}
+
 impl Desktop {
+    #[cfg(target_os = "macos")]
+    fn sync_input_permissions(&self) {
+        sevenpaws_input::set_cursor_scale(f64::from(platform::window_scale(self.window)));
+        let status = sevenpaws_input::permission_status();
+        let hint = if status.accessibility && status.input_monitoring && status.tap_active {
+            None
+        } else {
+            Some(match config::ui_language(&self.current.language) {
+                "zh-CN" => "请在设置中启用辅助功能与输入监控，让小猫响应键鼠。",
+                "zh-TW" => "請在設定中啟用輔助使用與輸入監控，讓小貓回應鍵鼠。",
+                _ => {
+                    "Enable Accessibility and Input Monitoring in settings for keyboard and mouse reactions."
+                }
+            })
+        };
+        platform::set_input_permission_hint(self.window, hint);
+    }
+
     fn scene(&self) -> SceneSettings {
         SceneSettings {
             settings: self.current.clone(),
@@ -623,6 +676,32 @@ impl Desktop {
                 }
             }
             SettingsAction::Quit => self.command(TrayCommand::Quit),
+            SettingsAction::InputPermissions => {
+                #[cfg(target_os = "macos")]
+                {
+                    sevenpaws_input::request_permissions();
+                    if let Err(err) = sevenpaws_input::open_permission_settings() {
+                        eprintln!("[7paws] cannot open permission settings: {err}");
+                    }
+                    self.sync_input_permissions();
+                }
+            }
+            #[cfg(windows)]
+            SettingsAction::CreateDesktopShortcut => {
+                match platform::startup::create_desktop_shortcut() {
+                    Ok(()) => platform::startup::show_info(
+                        match config::ui_language(&self.current.language) {
+                            "zh-CN" => "桌面快捷方式已创建。",
+                            "zh-TW" => "桌面捷徑已建立。",
+                            _ => "Desktop shortcut created.",
+                        },
+                    ),
+                    Err(err) => platform::startup::show_shortcut_error(
+                        config::ui_language(&self.current.language),
+                        &err,
+                    ),
+                }
+            }
             SettingsAction::RestartAsAdmin => {
                 if self.panel.startup_policy != StartupPolicy::Standard || self.restarting {
                     return;

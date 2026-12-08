@@ -18,10 +18,11 @@ pub fn run<F>(on_ready: F)
 where
     F: FnOnce(&mut gpui_kit::App) + 'static,
 {
-    gpui_kit::application()
-        .with_assets(SettingsIcons)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            on_ready(cx);
-        });
+    let application = gpui_kit::application().with_assets(SettingsIcons);
+    #[cfg(target_os = "macos")]
+    let application = application.with_windowing(gpui_kit::WindowingRequest::Headless);
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        on_ready(cx);
+    });
 }

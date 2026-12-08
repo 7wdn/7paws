@@ -1,7 +1,6 @@
 //! Platform window and OS integration for the pet overlay.
 //!
-//! Phase 0 spike: Win32 layered overlay window plus an `UpdateLayeredWindow`
-//! presenter. macOS is deferred (ADR-N10) and keeps a compiling stub.
+//! Win32 and AppKit overlays with shared interaction contracts.
 
 pub mod head_pick;
 
@@ -15,7 +14,7 @@ mod event_loop;
 mod reminder_bubble;
 #[cfg(windows)]
 pub mod startup;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod tray_icon;
 #[cfg(windows)]
 pub use event_loop::{LoopTick, run_desktop_loop, set_panel_retry};
@@ -26,7 +25,18 @@ mod windows_impl;
 #[cfg(windows)]
 pub use windows_impl::*;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos_impl;
+#[cfg(target_os = "macos")]
+pub use macos_impl::*;
+#[cfg(target_os = "macos")]
+#[path = "macos_startup.rs"]
+pub mod startup;
+
+#[cfg(any(target_os = "macos", test))]
+mod macos_geometry;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use stub::*;

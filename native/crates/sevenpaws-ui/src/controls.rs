@@ -183,6 +183,7 @@ pub enum Toggle {
     ReminderVoice,
     ReminderBubble,
     Autostart,
+    #[cfg(not(target_os = "macos"))]
     RunAsAdmin,
     Mcp,
 }
@@ -220,6 +221,7 @@ impl Toggle {
             Self::ReminderVoice => s.reminder_enabled = value,
             Self::ReminderBubble => s.reminder_text_enabled = value,
             Self::Autostart => s.autostart = value,
+            #[cfg(not(target_os = "macos"))]
             Self::RunAsAdmin => s.run_as_admin = value,
             Self::Mcp => s.mcp_enabled = value,
         }
@@ -228,6 +230,13 @@ impl Toggle {
     pub fn label(self, lang: Lang) -> &'static str {
         lang.text(match self {
             Self::OnTop => ["Always on top", "始终置顶", "始終置頂"],
+            #[cfg(target_os = "macos")]
+            Self::ClickThrough => [
+                "Lock mouse pass-through (Option unlocks)",
+                "锁定鼠标穿透（Option 解锁）",
+                "鎖定滑鼠穿透（Option 解鎖）",
+            ],
+            #[cfg(not(target_os = "macos"))]
             Self::ClickThrough => [
                 "Lock mouse pass-through (Alt unlocks)",
                 "锁定鼠标穿透（Alt 解锁）",
@@ -236,6 +245,9 @@ impl Toggle {
             Self::Privacy => ["Privacy mode", "隐私模式", "隱私模式"],
             Self::Idle => ["Idle actions", "闲置自由动作", "閒置自由動作"],
             Self::CatHandoff => ["Cat switch standoff", "切换小猫时对峙", "切換小貓時對峙"],
+            #[cfg(target_os = "macos")]
+            Self::Tray => ["Show menu bar icon", "显示菜单栏图标", "顯示選單列圖示"],
+            #[cfg(not(target_os = "macos"))]
             Self::Tray => ["Show tray icon", "显示托盘图标", "顯示托盤圖示"],
             Self::LeftMouse => ["Mouse on left side", "鼠标在左手边", "滑鼠在左手邊"],
             Self::KeyLabels => ["Show key letters", "显示按键字母", "顯示按鍵字母"],
@@ -246,6 +258,7 @@ impl Toggle {
             Self::ReminderVoice => ["Voice reminders", "开启语音提醒", "開啟語音提醒"],
             Self::ReminderBubble => ["Text bubble", "文字提醒", "文字提醒"],
             Self::Autostart => ["Start at login", "开机自启", "開機自啟"],
+            #[cfg(not(target_os = "macos"))]
             Self::RunAsAdmin => [
                 "Run as administrator by default",
                 "默认以管理员身份运行",
@@ -276,6 +289,7 @@ impl Toggle {
             Self::ReminderVoice => s.reminder_enabled,
             Self::ReminderBubble => s.reminder_text_enabled,
             Self::Autostart => s.autostart,
+            #[cfg(not(target_os = "macos"))]
             Self::RunAsAdmin => s.run_as_admin,
             Self::Mcp => s.mcp_enabled,
         }

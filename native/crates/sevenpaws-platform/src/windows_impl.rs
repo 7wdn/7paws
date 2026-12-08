@@ -760,6 +760,12 @@ fn guard_topmost(hwnd: HWND) {
     if !ALWAYS_ON_TOP.get() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return;
     }
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        LAST_TOPMOST.set(None);
+    }
     let foreground = unsafe { GetForegroundWindow() };
     if LAST_TOPMOST.get().is_some_and(|(previous, at)| {
         previous == foreground && at.elapsed() < Duration::from_millis(900)

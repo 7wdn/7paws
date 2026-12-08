@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/7wdn/7paws"
@@ -37,7 +37,7 @@ sevenpaws-integrations = { path = "crates/sevenpaws-integrations" }
 # wgpu 30 / pollster 1.0 resolved at scaffold time (2026-12-01).
 # windows is pinned to the known-good API baseline; upgrades are tracked separately.
 # wgpu is the non-Windows backend; Windows renders through D3D11.
-wgpu = { version = "=30.0.2", default-features = false, features = ["std", "dx12", "wgsl"] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "dx12", "metal", "wgsl"] }
 pollster = "=1.0.3"
 glam = "=0.34.3"
 bytemuck = { version = "=1.25.2", features = ["derive"] }

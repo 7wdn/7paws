@@ -10,9 +10,11 @@ pub mod ears;
 pub mod face;
 mod geometry;
 mod handoff;
-#[cfg(windows)]
 mod head_pick;
 #[cfg(windows)]
+mod key_chip_atlas;
+#[cfg(target_os = "macos")]
+#[path = "key_chip_atlas_macos.rs"]
 mod key_chip_atlas;
 #[cfg(windows)]
 mod key_chip_draw;
@@ -24,14 +26,38 @@ pub mod mouse;
 mod readback;
 mod scene;
 pub mod scene_render;
-#[cfg(any(windows, test))]
 mod sleep_z;
 pub mod tail;
 pub mod texture;
+#[cfg(not(windows))]
+mod wgpu_composite;
+#[cfg(target_os = "macos")]
+mod wgpu_labels;
 #[cfg(any(windows, test))]
 mod white_outline;
 
 pub use scene::{key_count, key_index, key_position};
+
+#[cfg(test)]
+mod shader_tests {
+    #[test]
+    fn metal_shaders_parse_and_validate_without_a_gpu() {
+        for (name, source) in [
+            ("scene", include_str!("scene.wgsl")),
+            ("composite", include_str!("wgpu_composite.wgsl")),
+            ("labels", include_str!("wgpu_labels.wgsl")),
+        ] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        }
+    }
+}
 
 /// Where the head sits on screen, in the same normalized, down-positive
 /// coordinates the cursor is reported in. Used for "watch the cursor".

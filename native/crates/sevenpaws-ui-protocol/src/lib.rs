@@ -33,6 +33,9 @@ pub enum SettingsAction {
     ResetPosition,
     Quit,
     RestartAsAdmin,
+    InputPermissions,
+    #[cfg(windows)]
+    CreateDesktopShortcut,
 }
 
 impl SettingsAction {
@@ -41,13 +44,23 @@ impl SettingsAction {
             Self::ResetPosition => "7paws:reset-position",
             Self::Quit => "7paws:quit",
             Self::RestartAsAdmin => "7paws:restart-as-admin",
+            Self::InputPermissions => "7paws:input-permissions",
+            #[cfg(windows)]
+            Self::CreateDesktopShortcut => "7paws:create-desktop-shortcut",
         }
     }
 
     pub fn parse(line: &str) -> Option<Self> {
-        [Self::ResetPosition, Self::Quit, Self::RestartAsAdmin]
-            .into_iter()
-            .find(|action| action.line() == line)
+        [
+            Self::ResetPosition,
+            Self::Quit,
+            Self::RestartAsAdmin,
+            Self::InputPermissions,
+            #[cfg(windows)]
+            Self::CreateDesktopShortcut,
+        ]
+        .into_iter()
+        .find(|action| action.line() == line)
     }
 }
 
@@ -67,6 +80,9 @@ mod tests {
             SettingsAction::ResetPosition,
             SettingsAction::Quit,
             SettingsAction::RestartAsAdmin,
+            SettingsAction::InputPermissions,
+            #[cfg(windows)]
+            SettingsAction::CreateDesktopShortcut,
         ] {
             assert_eq!(SettingsAction::parse(action.line()), Some(action));
         }

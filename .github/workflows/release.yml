@@ -33,12 +33,16 @@ jobs:
           tauri="$(node -p "require('./src-tauri/tauri.conf.json').version")"
           cargo="$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n1)"
           cargo_lock="$(awk '/^name = "seven-paws"$/{f=1; next} f && /^version = /{gsub(/version = |"/, ""); print; exit}' src-tauri/Cargo.lock)"
-          echo "tag=${tag} package=${pkg} package-lock=${lock} tauri=${tauri} cargo=${cargo} cargo-lock=${cargo_lock}"
+          native_cargo="$(sed -n 's/^version = "\(.*\)"/\1/p' native/Cargo.toml | head -n1)"
+          native_lock="$(awk '/^name = "sevenpaws-app"$/{f=1; next} f && /^version = /{gsub(/version = |\"/, ""); print; exit}' native/Cargo.lock)"
+          echo "tag=${tag} package=${pkg} package-lock=${lock} tauri=${tauri} cargo=${cargo} cargo-lock=${cargo_lock} native=${native_cargo} native-lock=${native_lock}"
           test "${tag}" = "${pkg}"
           test "${tag}" = "${lock}"
           test "${tag}" = "${tauri}"
           test "${tag}" = "${cargo}"
           test "${tag}" = "${cargo_lock}"
+          test "${tag}" = "${native_cargo}"
+          test "${tag}" = "${native_lock}"
 
   build-windows:
     needs: verify
@@ -211,8 +215,134 @@ jobs:
           path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
+  build-native-windows:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          key: native-${{ matrix.target }}
+
+      - run: rustup target add ${{ matrix.target }}
+
+      - name: Ensure NSIS
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis --no-progress -y
+          }
+
+      - name: Build native binaries (${{ matrix.arch }})
+        run: cargo build --release --locked --target ${{ matrix.target }} -p sevenpaws-app -p sevenpaws-ui
+
+      - name: Package native portable zip (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+          $release = "target/${{ matrix.target }}/release"
+          $exe = Join-Path $release "7paws.exe"
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          $expected = if ("${{ matrix.arch }}" -eq "x64") { 0x8664 } else { 0xAA64 }
+          if ($machine -ne $expected) {
+            throw ("Unexpected native PE machine 0x{0:X4}" -f $machine)
+          }
+          $stage = "target/native-stage-${{ matrix.arch }}"
+          $out = "target/native-bundle"
+          New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
+          Copy-Item $exe $stage
+          Copy-Item (Join-Path $release "7paws-settings.exe") $stage
+          $archive = Join-Path $out "7paws_${version}_${{ matrix.arch }}-native-portable.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
+          $verify = "target/native-verify-${{ matrix.arch }}"
+          Expand-Archive -Path $archive -DestinationPath $verify -Force
+          if (-not (Test-Path (Join-Path $verify "7paws.exe")) -or -not (Test-Path (Join-Path $verify "7paws-settings.exe"))) {
+            throw "Native portable archive is missing an executable"
+          }
+
+      - name: Package native installer (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/scripts/package-native-windows.ps1" -Arch "${{ matrix.arch }}"
+
+      - name: Smoke test native x64 installer
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-native-setup.exe"
+          & "$env:GITHUB_WORKSPACE/scripts/test-native-windows-installer.ps1" -Installer $installer -Version $version -Arch x64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-windows-${{ matrix.arch }}-bundle
+          path: |
+            native/target/native-bundle/*-native-portable.zip
+            native/target/native-bundle/*-native-setup.exe
+          if-no-files-found: error
+
+  build-native-macos:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          key: native-${{ matrix.target }}
+
+      - name: Install Apple target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Test native workspace
+        working-directory: native
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Package native macOS bundle
+        run: bash scripts/package-native-macos.sh ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-macos-${{ matrix.target }}-release
+          path: |
+            native/target/${{ matrix.target }}/release/bundle/*-native.dmg
+            native/target/${{ matrix.target }}/release/bundle/*-native-app.zip
+          if-no-files-found: error
+
   publish:
-    needs: [build-windows, build-windows-7, build-macos]
+    needs: [build-windows, build-windows-7, build-macos, build-native-windows, build-native-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -232,7 +362,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release
-          find . -mindepth 2 -type f \( -name '*-setup.exe' -o -name '*.dmg' -o -name '*-portable.zip' \) -exec mv -f {} . \;
+          find . -mindepth 2 -type f \( -name '*-setup.exe' -o -name '*.dmg' -o -name '*-portable.zip' -o -name '*-native-app.zip' \) -exec mv -f {} . \;
           find . -mindepth 1 -type d -empty -delete
 
       - name: Verify assets
@@ -240,9 +370,13 @@ jobs:
         run: |
           set -euo pipefail
           ls -l release
-          test "$(find release -name '*-setup.exe' | wc -l)" -eq 2
-          test "$(find release -name '*.dmg' | wc -l)" -eq 2
-          test "$(find release -name '*-portable.zip' | wc -l)" -eq 3
+          test "$(find release -maxdepth 1 -name '*-setup.exe' ! -name '*-native-setup.exe' | wc -l)" -eq 2
+          test "$(find release -maxdepth 1 -name '*-native-setup.exe' | wc -l)" -eq 2
+          test "$(find release -maxdepth 1 -name '*.dmg' ! -name '*-native.dmg' | wc -l)" -eq 2
+          test "$(find release -maxdepth 1 -name '*-native.dmg' | wc -l)" -eq 2
+          test "$(find release -maxdepth 1 -name '*-native-app.zip' | wc -l)" -eq 2
+          test "$(find release -maxdepth 1 -name '*-portable.zip' ! -name '*-native-portable.zip' | wc -l)" -eq 3
+          test "$(find release -maxdepth 1 -name '*-native-portable.zip' | wc -l)" -eq 2
           test "$(find release -name '*-win7-x64-portable.zip' | wc -l)" -eq 1
 
       - name: Create checksums

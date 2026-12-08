@@ -7,8 +7,10 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::base::input::{Input, InputAccessibility, InputEditorStyle, InputEvent, InputState};
-use gpui_kit::base::{A11yDisabledExt, Scrollbar, ScrollbarMode};
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::{prelude::*, *};
 use sevenpaws_config::{
     AppSettings,
@@ -29,6 +31,19 @@ const COLOR_SWATCHES: [&str; 18] = [
     "#c26a1f", "#e9973f", "#e2b93b", "#c79a2e", "#8090a0", "#667686", "#5c8a3a", "#5aa9c9",
     "#fbe8c9", "#f8f6ef",
 ];
+
+#[cfg(windows)]
+fn desktop_shortcut_available() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(desktop_shortcut_available_in))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn desktop_shortcut_available_in(directory: &std::path::Path) -> bool {
+    !directory.join("uninstall.exe").is_file()
+}
 
 struct OpenColor {
     field: CatField,
@@ -1191,6 +1206,7 @@ impl SettingsPanel {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn input_permissions(&self, t: Theme, cx: &Context<Self>) -> Div {
         let restart = self.lang.text([
             "Restart as administrator",
@@ -1257,6 +1273,57 @@ impl SettingsPanel {
                         "同步任务管理器等管理员窗口内的键盘、点击和滚轮动作，需要让小猫以同等的管理员权限运行。",
                         "同步工作管理員等系統管理員視窗內的鍵盤、點擊與滾輪動作，需要讓小貓以相同的系統管理員權限執行。",
                     ])),
+            )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn input_permissions(&self, t: Theme, cx: &Context<Self>) -> Div {
+        let status = if self.action_pipe && self.startup_policy != StartupPolicy::Isolated {
+            self.lang.text([
+                "Grant Accessibility and Input Monitoring to 7paws in System Settings. The pet resumes when both permissions are available.",
+                "请在系统设置中为 7paws 开启辅助功能与输入监控，两项权限可用后小猫会恢复响应。",
+                "請在系統設定中為 7paws 開啟輔助使用與輸入監控，兩項權限可用後小貓會恢復回應。",
+            ])
+        } else {
+            self.lang.text([
+                "Grant permissions to the 7paws pet app, then reopen its settings.",
+                "请给 7paws 小猫应用授权，再从小猫打开设置。",
+                "請為 7paws 小貓應用程式授權，再從小貓開啟設定。",
+            ])
+        };
+        section(t)
+            .border_b_0()
+            .child(
+                div().pb(px(8.)).child(caption(
+                    self.lang
+                        .text(["Input permissions", "输入权限", "輸入權限"]),
+                    t,
+                )),
+            )
+            .child(
+                div()
+                    .pb(px(8.))
+                    .text_size(px(10.))
+                    .line_height(px(14.))
+                    .text_color(t.muted)
+                    .child(status),
+            )
+            .child(
+                action_button(
+                    "macos-permissions",
+                    self.lang
+                        .text(["Open System Settings", "打开系统设置", "開啟系統設定"]),
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.action_pipe {
+                        this.send_action(SettingsAction::InputPermissions, window, cx);
+                    } else {
+                        if let Err(err) = sevenpaws_input::open_permission_settings() {
+                            eprintln!("[7paws] cannot open permission settings: {err}");
+                        }
+                    }
+                })),
             )
     }
 
@@ -1381,6 +1448,14 @@ impl SettingsPanel {
                     "Version service unavailable. Try again later",
                     "版本服务暂不可用，请稍后重试",
                     "版本服務暫時無法使用，請稍後重試",
+                ])
+                .to_owned(),
+            Some(Err(updates::CheckError::NoNativeRelease)) => self
+                .lang
+                .text([
+                    "No native release is available yet",
+                    "目前还没有原生版 Release",
+                    "目前還沒有原生版 Release",
                 ])
                 .to_owned(),
         };
@@ -1871,6 +1946,19 @@ impl SettingsPanel {
             .lang
             .text(["Reset position", "回到右下角", "回到右下角"]);
         let quit = self.lang.text(["Quit", "退出", "結束"]);
+        let mut actions = vec![
+            (reset, SettingsAction::ResetPosition),
+            (quit, SettingsAction::Quit),
+        ];
+        #[cfg(windows)]
+        if desktop_shortcut_available() {
+            let shortcut = self.lang.text([
+                "Create desktop shortcut",
+                "创建桌面快捷方式",
+                "建立桌面捷徑",
+            ]);
+            actions.insert(1, (shortcut, SettingsAction::CreateDesktopShortcut));
+        }
         div()
             .flex()
             .flex_shrink_0()
@@ -1879,32 +1967,28 @@ impl SettingsPanel {
             .pb(px(2.))
             .border_t_1()
             .border_color(t.line)
-            .children(
-                [
-                    (reset, SettingsAction::ResetPosition),
-                    (quit, SettingsAction::Quit),
-                ]
-                .map(|(label, action)| {
-                    button(action.line(), label, t)
-                        .flex_1()
-                        .h(px(31.))
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .justify_center()
-                        .rounded(px(9.))
-                        .border_color(t.line)
-                        .bg(t.control)
-                        .text_color(if action == SettingsAction::Quit {
-                            t.danger
-                        } else {
-                            t.muted
-                        })
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
+            .children(actions.into_iter().map(|(label, action)| {
+                button(action.line(), label, t)
+                    .flex_1()
+                    .h(px(31.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .justify_center()
+                    .rounded(px(9.))
+                    .border_color(t.line)
+                    .bg(t.control)
+                    .text_color(if action == SettingsAction::Quit {
+                        t.danger
+                    } else {
+                        t.muted
+                    })
+                    .child(label)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| {
                             this.send_action(action, window, cx)
-                        }))
-                }),
-            )
+                        }),
+                    )
+            }))
     }
 
     fn reminder_fields(&self, t: Theme) -> Div {

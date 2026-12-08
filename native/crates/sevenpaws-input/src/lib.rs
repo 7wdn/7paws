@@ -1,15 +1,25 @@
-//! Native keyboard and mouse input with Windows Raw Input, cursor fallback, and filtering.
+//! Native global input, permission checks and privacy filtering.
 
 pub mod keymap;
+
+#[cfg(any(target_os = "macos", test))]
+mod keymap_macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_filter;
+
+#[cfg(target_os = "macos")]
+mod macos_impl;
+#[cfg(target_os = "macos")]
+pub use macos_impl::*;
 
 #[cfg(windows)]
 mod windows_impl;
 #[cfg(windows)]
 pub use windows_impl::*;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use stub::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

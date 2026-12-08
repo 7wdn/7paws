@@ -7,12 +7,9 @@ use std::{
 use serde_json::Value;
 
 pub const REPOSITORY_URL: &str = "https://github.com/7wdn/7paws";
-pub const RELEASE_URL: &str = "https://github.com/7wdn/7paws/releases/latest";
+pub const RELEASE_URL: &str = "https://github.com/7wdn/7paws/releases";
 pub const TIMEOUT: Duration = Duration::from_secs(8);
-const SOURCES: [&str; 2] = [
-    "https://data.jsdelivr.com/v1/packages/gh/7wdn/7paws",
-    "https://api.github.com/repos/7wdn/7paws/releases/latest",
-];
+const RELEASES_API: &str = "https://api.github.com/repos/7wdn/7paws/releases?per_page=100";
 const MAX_RESPONSE: u64 = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +17,7 @@ pub enum CheckError {
     Timeout,
     Network,
     Service,
+    NoNativeRelease,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,27 +55,31 @@ fn newer(remote: &str, current: &str) -> Option<bool> {
     Some(false)
 }
 
-fn latest(index: usize, value: &Value) -> Option<String> {
-    let tag = if index == 0 {
-        value
-            .get("versions")?
-            .as_array()?
-            .iter()
-            .filter_map(|entry| entry.get("version")?.as_str())
-            .filter(|raw| version(raw).is_some())
-            .fold(None, |best: Option<&str>, raw| {
-                if best.is_none_or(|best| newer(raw, best) == Some(true)) {
-                    Some(raw)
-                } else {
-                    best
-                }
-            })?
-    } else {
-        let tag = value.get("tag_name")?.as_str()?;
-        version(tag)?;
-        tag
-    };
-    Some(format!("v{}", tag.trim().trim_start_matches(['v', 'V'])))
+fn latest_native(value: &Value) -> Result<String, CheckError> {
+    let releases = value.as_array().ok_or(CheckError::Service)?;
+    let latest = releases
+        .iter()
+        .filter_map(|release| {
+            let tag = release.get("tag_name")?.as_str()?;
+            let assets = release.get("assets")?.as_array()?;
+            let has_native_asset = assets.iter().any(|asset| {
+                asset
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.contains("-native"))
+            });
+            has_native_asset.then_some(tag)
+        })
+        .filter(|tag| version(tag).is_some())
+        .fold(None, |best: Option<&str>, tag| {
+            if best.is_none_or(|best| newer(tag, best) == Some(true)) {
+                Some(tag)
+            } else {
+                best
+            }
+        })
+        .ok_or(CheckError::NoNativeRelease)?;
+    Ok(format!("v{}", latest.trim().trim_start_matches(['v', 'V'])))
 }
 
 fn read_json(reader: impl Read) -> Result<Value, CheckError> {
@@ -140,37 +142,25 @@ fn request(url: &str, remaining: Duration) -> Result<Value, CheckError> {
 fn check_with(
     current: &str,
     timeout: Duration,
-    mut fetch: impl FnMut(&str, Duration) -> Result<Value, CheckError>,
+    fetch: impl FnOnce(Duration) -> Result<Value, CheckError>,
 ) -> Result<UpdateStatus, CheckError> {
     version(current).ok_or(CheckError::Service)?;
     let deadline = Instant::now() + timeout;
-    let mut failure = CheckError::Service;
-    for (index, url) in SOURCES.into_iter().enumerate() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(CheckError::Timeout);
-        }
-        match fetch(url, remaining)
-            .and_then(|value| latest(index, &value).ok_or(CheckError::Service))
-        {
-            Ok(latest) => {
-                return Ok(UpdateStatus {
-                    newer: newer(&latest, current).ok_or(CheckError::Service)?,
-                    latest,
-                });
-            }
-            Err(error) => failure = error,
-        }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(CheckError::Timeout);
     }
-    if Instant::now() >= deadline {
-        Err(CheckError::Timeout)
-    } else {
-        Err(failure)
-    }
+    let latest = latest_native(&fetch(remaining)?)?;
+    Ok(UpdateStatus {
+        newer: newer(&latest, current).ok_or(CheckError::Service)?,
+        latest,
+    })
 }
 
 pub fn check(current: &str) -> Result<UpdateStatus, CheckError> {
-    check_with(current, TIMEOUT, request)
+    check_with(current, TIMEOUT, |remaining| {
+        request(RELEASES_API, remaining)
+    })
 }
 
 #[cfg(test)]
@@ -187,50 +177,51 @@ mod tests {
             assert!(version(invalid).is_none());
         }
         assert_eq!(
-            latest(
-                0,
-                &json!({"versions":[{"version":"nightly"},{"version":"0.9.1"},{"version":"v0.10.0"}]})
+            latest_native(&json!([
+                {"tag_name":"v0.8.0","assets":[{"name":"7paws_0.8.0_x64-native.zip"}]},
+                {"tag_name":"v0.10.0","assets":[{"name":"7paws_0.10.0_x64-setup.exe"}]},
+                {"tag_name":"v0.9.0","assets":[{"name":"7paws_0.9.0_arm64-native.dmg"}]}
+            ])),
+            Ok("v0.9.0".into())
+        );
+        assert_eq!(
+            latest_native(
+                &json!([{"tag_name":"v0.10.0","assets":[{"name":"7paws_0.10.0_x64-setup.exe"}]}])
             ),
-            Some("v0.10.0".into())
+            Err(CheckError::NoNativeRelease)
         );
     }
 
     #[test]
-    fn fallback_only_runs_when_the_mirror_does_not_supply_a_version() {
-        let mut visited = Vec::new();
-        let status = check_with("0.1.0", TIMEOUT, |url, _| {
-            visited.push(url.to_owned());
-            if url == SOURCES[0] {
-                Err(CheckError::Network)
-            } else {
-                Ok(json!({"tag_name":"v0.6.0"}))
-            }
-        })
-        .unwrap();
+    fn only_native_assets_can_be_offered_as_an_update() {
+        let releases = json!([
+            {"tag_name":"v0.7.0","assets":[{"name":"7paws_0.7.0_x64-native.zip"}]},
+            {"tag_name":"v0.9.0","assets":[{"name":"7paws_0.9.0_x64-setup.exe"}]}
+        ]);
+        let status = check_with("0.6.0", TIMEOUT, |_| Ok(releases)).unwrap();
+        assert_eq!(status.latest, "v0.7.0");
         assert!(status.newer);
-        assert_eq!(visited, SOURCES);
-        let mut count = 0;
-        let status = check_with("0.6.0", TIMEOUT, |_, _| {
-            count += 1;
-            Ok(json!({"versions":[{"version":"v0.6.0"}]}))
+
+        let status = check_with("0.7.0", TIMEOUT, |_| {
+            Ok(json!([{"tag_name":"v0.7.0","assets":[{"name":"7paws_0.7.0_x64-native.zip"}]}]))
         })
         .unwrap();
         assert!(!status.newer);
-        assert_eq!(count, 1);
     }
 
     #[test]
     fn expired_budget_stops_requests_and_errors_stay_specific() {
         assert_eq!(
-            check_with("0.1.0", Duration::ZERO, |_, _| panic!("must not fetch")),
+            check_with("0.1.0", Duration::ZERO, |_| panic!("must not fetch")),
             Err(CheckError::Timeout)
         );
         for error in [
             CheckError::Network,
             CheckError::Service,
             CheckError::Timeout,
+            CheckError::NoNativeRelease,
         ] {
-            assert_eq!(check_with("0.1.0", TIMEOUT, |_, _| Err(error)), Err(error));
+            assert_eq!(check_with("0.1.0", TIMEOUT, |_| Err(error)), Err(error));
         }
         assert_eq!(read_json(&b"not JSON"[..]), Err(CheckError::Service));
         assert_eq!(

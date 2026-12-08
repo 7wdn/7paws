@@ -2,9 +2,9 @@ name: Native CI
 
 on:
   push:
-    branches: [feat-native-rewrite]
+    branches: [main, feat-native-rewrite]
   pull_request:
-    branches: [feat-native-rewrite]
+    branches: [main, feat-native-rewrite]
   workflow_dispatch:
 
 jobs:
@@ -31,8 +31,66 @@ jobs:
           rustup target add aarch64-pc-windows-msvc
           cargo check --target aarch64-pc-windows-msvc
 
+      - name: Ensure NSIS
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis --no-progress -y
+          }
+
+      - name: Build and package x64 binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p sevenpaws-app -p sevenpaws-ui
+          $stage = Join-Path $env:GITHUB_WORKSPACE "native/target/native-portable-stage"
+          $out = Join-Path $env:GITHUB_WORKSPACE "native/target/native-portable"
+          New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/7paws.exe" $stage
+          Copy-Item "target/x86_64-pc-windows-msvc/release/7paws-settings.exe" $stage
+          $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+          Compress-Archive -Path "$stage/*" -DestinationPath "$out/7paws_${version}_x64-native-portable.zip" -Force
+          & "$env:GITHUB_WORKSPACE/scripts/package-native-windows.ps1" -Arch x64
+
+      - name: Smoke test x64 installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-native-setup.exe"
+          & "$env:GITHUB_WORKSPACE/scripts/test-native-windows-installer.ps1" -Installer $installer -Version $version -Arch x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-x64-bundle
+          path: |
+            native/target/native-portable/*-x64-native-portable.zip
+            native/target/native-bundle/*-x64-native-setup.exe
+          if-no-files-found: error
+
+      - name: Build and package ARM64 binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target aarch64-pc-windows-msvc -p sevenpaws-app -p sevenpaws-ui
+          $stage = Join-Path $env:GITHUB_WORKSPACE "native/target/native-portable-arm64-stage"
+          $out = Join-Path $env:GITHUB_WORKSPACE "native/target/native-portable-arm64"
+          New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
+          Copy-Item "target/aarch64-pc-windows-msvc/release/7paws.exe" $stage
+          Copy-Item "target/aarch64-pc-windows-msvc/release/7paws-settings.exe" $stage
+          $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+          Compress-Archive -Path "$stage/*" -DestinationPath "$out/7paws_${version}_arm64-native-portable.zip" -Force
+          & "$env:GITHUB_WORKSPACE/scripts/package-native-windows.ps1" -Arch arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-arm64-bundle
+          path: |
+            native/target/native-portable-arm64/*-arm64-native-portable.zip
+            native/target/native-bundle/*-arm64-native-setup.exe
+          if-no-files-found: error
+
   macos:
     runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     defaults:
       run:
         working-directory: native
@@ -43,9 +101,9 @@ jobs:
           components: rustfmt, clippy
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Install Apple targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Check Apple Silicon
-        run: cargo check --target aarch64-apple-darwin
+        run: cargo check --locked --all-targets --target aarch64-apple-darwin
       - name: Check Intel
-        run: |
-          rustup target add x86_64-apple-darwin
-          cargo check --target x86_64-apple-darwin
+        run: cargo check --locked --all-targets --target x86_64-apple-darwin

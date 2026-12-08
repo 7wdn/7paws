@@ -214,6 +214,47 @@ pub fn set_autostart(enabled: bool, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn create_desktop_shortcut() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_string_lossy().replace('\'', "''");
+    let work_dir = exe
+        .rsplit_once('\\')
+        .map(|(parent, _)| parent)
+        .unwrap_or("")
+        .replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $desktop = [Environment]::GetFolderPath('Desktop'); $lnk = Join-Path $desktop '7paws.lnk'; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($lnk); $s.TargetPath = '{exe}'; $s.WorkingDirectory = '{work_dir}'; $s.IconLocation = '{exe},0'; $s.Description = '7paws desktop pet'; $s.Save(); if (-not (Test-Path $lnk)) {{ throw 'Shortcut file was not created' }}",
+        exe = exe,
+        work_dir = work_dir,
+    );
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("could not start PowerShell: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if error.is_empty() {
+            "could not create desktop shortcut".into()
+        } else {
+            format!("could not create desktop shortcut: {error}")
+        })
+    }
+}
+
 pub fn show_error(language: &str, detail: &str) {
     let message = match language {
         "zh-CN" => format!("未能应用启动设置。\n{detail}"),
@@ -226,6 +267,37 @@ pub fn show_error(language: &str, detail: &str) {
             None,
             PCWSTR(message.as_ptr()),
             w!("7paws"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+pub fn show_info(detail: &str) {
+    let title = wide(OsStr::new("7paws"));
+    let message = wide(OsStr::new(detail));
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+pub fn show_shortcut_error(language: &str, detail: &str) {
+    let message = match language {
+        "zh-CN" => format!("创建桌面快捷方式失败。\n{detail}"),
+        "zh-TW" => format!("建立桌面捷徑失敗。\n{detail}"),
+        _ => format!("Could not create the desktop shortcut.\n{detail}"),
+    };
+    let title = wide(OsStr::new("7paws"));
+    let message = wide(OsStr::new(&message));
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
             MB_OK | MB_ICONERROR,
         );
     }

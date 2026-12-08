@@ -1,0 +1,44 @@
+name: Test native macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install target for the workspace toolchain
+        working-directory: native
+        run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          key: native-${{ matrix.target }}
+      - name: Test native macOS
+        working-directory: native
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+      - name: Build and verify app and DMG
+        run: bash scripts/package-native-macos.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-${{ matrix.target }}
+          path: |
+            native/target/${{ matrix.target }}/release/bundle/*-native.dmg
+            native/target/${{ matrix.target }}/release/bundle/*-native-app.zip
+          if-no-files-found: error

@@ -23,3 +23,7 @@ gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pr
 
 [target.'cfg(windows)'.dependencies]
 sevenpaws-platform.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sevenpaws-platform.workspace = true
+sevenpaws-input.workspace = true

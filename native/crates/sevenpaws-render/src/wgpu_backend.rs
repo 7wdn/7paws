@@ -3,6 +3,8 @@
 //! is about a sixth of wgpu's DX12 device.
 
 use bytemuck::{Pod, Zeroable};
+use sevenpaws_platform::head_pick::{HeadGeometry, HeadHitTest};
+use std::sync::Arc;
 
 use super::Anim;
 use crate::readback;
@@ -56,12 +58,28 @@ pub struct SceneRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     coat_sampler: wgpu::Sampler,
     normal_scene: Scene,
+    coat_id: &'static str,
+    coat_revision: u64,
     handoff_old: Option<crate::handoff::Snapshot>,
     handoff_new: Option<crate::handoff::Snapshot>,
+    handoff_desk: Option<Scene>,
     handoff_pose: Option<super::HandoffPose>,
+    dynamic: Option<GpuMesh>,
+    static_head: Arc<HeadGeometry>,
+    dynamic_head: Arc<HeadGeometry>,
+    tail_bounds: [f32; 6],
+    mouse_bounds: [f32; 6],
+    composite: crate::wgpu_composite::Composite,
+    #[cfg(target_os = "macos")]
+    labels: Option<Result<crate::wgpu_labels::Labels, String>>,
+    opacity: f32,
+    white_outline: bool,
+    backdrop: Option<[f32; 3]>,
     color_texture: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
+    multisampled: Option<wgpu::TextureView>,
+    samples: u32,
     readback: wgpu::Buffer,
     hit_regions: Vec<[f32; 4]>,
     width: u32,
@@ -71,8 +89,15 @@ pub struct SceneRenderer {
 
 impl SceneRenderer {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("render dimensions must be nonzero".into());
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
+            backends: if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::DX12
+            },
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let force_warp = std::env::var_os("SEVENPAWS_WARP").is_some();
@@ -85,11 +110,32 @@ impl SceneRenderer {
         .map_err(|err| format!("no wgpu adapter: {err}"))?;
         let info = adapter.get_info();
         println!("[7paws] wgpu adapter: {} ({:?})", info.name, info.backend);
+        let samples = if [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Depth32Float,
+        ]
+        .into_iter()
+        .all(|format| {
+            adapter
+                .get_texture_format_features(format)
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+        }) {
+            4
+        } else {
+            1
+        };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|err| format!("no wgpu device: {err}"))?;
         let coat = crate::coat::active();
         let scene = Scene::build(&coat);
+        let static_head = crate::head_pick::geometry(
+            &scene.positions,
+            &scene.groups,
+            &scene.indices,
+            &scene.back_indices,
+        );
         let hit_regions = scene.hit_regions(scene::view_proj(width, height));
         println!(
             "[7paws] scene: {} vertices, {} + {} triangles",
@@ -256,7 +302,7 @@ impl SceneRenderer {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -276,7 +322,10 @@ impl SceneRenderer {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
                 multiview_mask: None,
                 cache: None,
             })
@@ -308,7 +357,7 @@ impl SceneRenderer {
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: samples,
             dimension: wgpu::TextureDimension::D2,
             format: depth_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -324,6 +373,8 @@ impl SceneRenderer {
             mapped_at_creation: false,
         });
 
+        let composite = crate::wgpu_composite::Composite::new(&device, width, height);
+        let multisampled = multisampled_view(&device, width, height, samples);
         Ok(Self {
             device,
             queue,
@@ -339,18 +390,72 @@ impl SceneRenderer {
             bind_group_layout,
             coat_sampler,
             normal_scene: scene,
+            coat_id: coat.id,
+            coat_revision: crate::coat::revision(),
             handoff_old: None,
             handoff_new: None,
+            handoff_desk: None,
             handoff_pose: None,
+            dynamic: None,
+            static_head,
+            dynamic_head: Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
+            tail_bounds: crate::tail::bounds(),
+            mouse_bounds: crate::mouse::bounds(),
+            composite,
+            #[cfg(target_os = "macos")]
+            labels: None,
+            opacity: 1.0,
+            white_outline: false,
+            backdrop: None,
             color_texture,
             color_view,
             depth_view,
+            multisampled,
+            samples,
             readback,
             hit_regions,
             width,
             height,
             padded_row_bytes,
         })
+    }
+
+    pub fn new_for_window(_window: isize, width: u32, height: u32) -> Result<Self, String> {
+        Self::new(width, height)
+    }
+
+    pub fn set_opacity(&mut self, value: f32) -> Result<(), String> {
+        if !value.is_finite() {
+            return Err("opacity must be finite".into());
+        }
+        self.opacity = value.clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    pub fn set_white_outline(&mut self, enabled: bool) -> Result<(), String> {
+        self.white_outline = enabled;
+        Ok(())
+    }
+
+    pub fn set_capture_background(&mut self, color: Option<u32>) {
+        self.backdrop = color.map(crate::coat::rgb);
+    }
+
+    pub fn head_hit_test(&self, anim: Anim) -> HeadHitTest {
+        let (anim, static_head) = if self.handoff_pose.is_some() {
+            (
+                Anim::default(),
+                Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
+            )
+        } else {
+            (anim, Arc::clone(&self.static_head))
+        };
+        crate::head_pick::hit_test(
+            self.width,
+            self.height,
+            anim,
+            [static_head, Arc::clone(&self.dynamic_head)],
+        )
     }
 
     /// Window-normalized hit rectangles, head first.
@@ -363,36 +468,61 @@ impl SceneRenderer {
     }
 
     pub fn set_handoff(&mut self, pose: Option<super::HandoffPose>) {
-        let restore = self.handoff_pose.is_some() && pose.is_none();
+        let restore = (self.handoff_pose.is_some() || self.handoff_old.is_some()) && pose.is_none();
         self.handoff_pose = pose;
         if restore {
             self.handoff_old = None;
             self.handoff_new = None;
+            self.handoff_desk = None;
+            self.dynamic = None;
             self.upload_scene(&self.normal_scene.clone());
             let maps = CoatTexture::new(&crate::coat::active());
             self.bind_maps(maps.size, &maps.layers);
+            self.coat_id = crate::coat::active().id;
+            self.coat_revision = crate::coat::revision();
         }
     }
 
     pub fn reconfigure(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err("render dimensions must be nonzero".into());
+        }
         if (width, height) != (self.width, self.height) {
-            let old = self.handoff_old.take();
-            let pose = self.handoff_pose;
-            *self = Self::new(width, height)?;
-            self.handoff_old = old;
-            self.handoff_pose = pose;
+            let (color, depth, readback, padded_row_bytes) =
+                targets(&self.device, width, height, self.samples);
+            self.color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+            self.color_texture = color;
+            self.depth_view = depth;
+            self.multisampled = multisampled_view(&self.device, width, height, self.samples);
+            self.readback = readback;
+            self.padded_row_bytes = padded_row_bytes;
+            self.composite.resize(&self.device, width, height);
+            self.width = width;
+            self.height = height;
         }
         self.normal_scene = Scene::build(&crate::coat::active());
+        self.static_head = crate::head_pick::geometry(
+            &self.normal_scene.positions,
+            &self.normal_scene.groups,
+            &self.normal_scene.indices,
+            &self.normal_scene.back_indices,
+        );
+        self.dynamic = None;
         self.upload_scene(&self.normal_scene.clone());
         if let Some(old) = &self.handoff_old {
             let new = crate::handoff::Snapshot::capture();
             let (size, layers) = crate::texture::handoff_layers(&new.maps, &old.maps);
             self.handoff_new = Some(new);
+            self.handoff_desk = Some(crate::handoff::desk());
             self.bind_maps(size, &layers);
-        } else {
+        } else if self.coat_id != crate::coat::active().id
+            || self.coat_revision != crate::coat::revision()
+        {
             let maps = CoatTexture::new(&crate::coat::active());
             self.bind_maps(maps.size, &maps.layers);
         }
+        self.coat_id = crate::coat::active().id;
+        self.coat_revision = crate::coat::revision();
         Ok(())
     }
 
@@ -456,21 +586,70 @@ impl SceneRenderer {
         self.hit_regions = scene.hit_regions(scene::view_proj(self.width, self.height));
     }
 
+    fn update_dynamic(&mut self, scene: Scene, handoff: bool) {
+        let head_groups = if handoff {
+            scene
+                .groups
+                .iter()
+                .map(|g| {
+                    if *g == crate::handoff::NEW_HEAD || *g == crate::handoff::OLD_HEAD {
+                        scene::GROUP_HEAD
+                    } else {
+                        scene::GROUP_STATIC
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            scene.groups.clone()
+        };
+        self.dynamic_head = crate::head_pick::geometry(
+            &scene.positions,
+            &head_groups,
+            &scene.indices,
+            &scene.back_indices,
+        );
+        if handoff {
+            self.hit_regions = scene.hit_regions(scene::view_proj(self.width, self.height));
+        }
+        match &mut self.dynamic {
+            Some(mesh) => mesh.update(&self.device, &self.queue, &scene),
+            None => self.dynamic = Some(GpuMesh::new(&self.device, &scene)),
+        }
+    }
+
+    fn update_hit_regions(&mut self, frame: &crate::scene_render::Frame) {
+        use scene::Part;
+        let projection = scene::view_proj(self.width, self.height);
+        self.hit_regions = self
+            .normal_scene
+            .parts
+            .iter()
+            .map(|(part, rest)| match part {
+                Part::Head => self.head_hit_test(frame.anim).bounds,
+                Part::Body => project_bounds(*rest, projection, |p| body_point(p, frame.anim)),
+                Part::Tail => project_bounds(self.tail_bounds, projection, |p| {
+                    let pivot = glam::Vec3::new(0.0, 0.0, 0.08);
+                    glam::Mat4::from_rotation_z(frame.tail.sway).transform_point3(p - pivot) + pivot
+                }),
+                Part::Mouse => project_bounds(self.mouse_bounds, projection, |p| p),
+                Part::Keyboard => project_bounds(*rest, projection, |p| p),
+            })
+            .collect();
+    }
+
     /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
     ///
-    /// The dynamic parts are Windows-only; the wgpu path draws the static
-    /// scene until the macOS pass lands.
     pub fn render(&mut self, frame: &crate::scene_render::Frame) -> Vec<u8> {
         if let (Some(pose), Some(old), Some(new)) =
             (self.handoff_pose, &self.handoff_old, &self.handoff_new)
         {
             let mut posed = crate::handoff::build(old, new, pose);
-            let desk = crate::handoff::desk();
+            let desk = self.handoff_desk.get_or_insert_with(crate::handoff::desk);
             let base = posed.positions.len() as u32;
-            posed.positions.extend(desk.positions);
-            posed.colors.extend(desk.colors);
-            posed.groups.extend(desk.groups);
-            posed.coat_uvs.extend(desk.coat_uvs);
+            posed.positions.extend_from_slice(&desk.positions);
+            posed.colors.extend_from_slice(&desk.colors);
+            posed.groups.extend_from_slice(&desk.groups);
+            posed.coat_uvs.extend_from_slice(&desk.coat_uvs);
             posed.indices.extend(desk.indices.iter().map(|i| base + *i));
             posed
                 .back_indices
@@ -483,7 +662,41 @@ impl SceneRenderer {
                 glam::Mat4::IDENTITY,
                 scene::GROUP_STATIC,
             );
-            self.upload_scene(&posed);
+            self.update_dynamic(posed, true);
+        } else if self.dynamic.is_none() || frame.rebuild {
+            let mut dynamic = crate::face::build(&frame.face, crate::face::head_matrix());
+            dynamic.extend(&crate::keys::build(scene::keys(), &frame.keys));
+            dynamic.extend(&crate::limbs::build(
+                &frame.paws,
+                frame.anim.shear_x,
+                frame.anim.fwd,
+                frame.anim.breath,
+                frame.anim.squat,
+                frame.anim.bounce,
+            ));
+            let tail = crate::tail::build(frame.tail);
+            self.tail_bounds = bounds(&tail.positions);
+            dynamic.extend(&tail);
+            dynamic.extend(&crate::ears::build(frame.ears));
+            let mouse = crate::mouse::build(frame.mouse);
+            self.mouse_bounds = bounds(&mouse.positions);
+            dynamic.extend(&mouse);
+            let count = dynamic.positions.len();
+            self.update_dynamic(
+                Scene {
+                    positions: dynamic.positions,
+                    colors: dynamic.colors,
+                    groups: dynamic.groups,
+                    indices: dynamic.indices,
+                    back_indices: dynamic.back_indices,
+                    coat_uvs: vec![crate::texture::UNTEXTURED; count],
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        if self.handoff_pose.is_none() {
+            self.update_hit_regions(frame);
         }
         // Recompute the projection in case the window size changed.
         self.queue.write_buffer(
@@ -506,9 +719,15 @@ impl SceneRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
+                    view: self
+                        .multisampled
+                        .as_ref()
+                        .unwrap_or(&self.composite.source_view),
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: self
+                        .multisampled
+                        .as_ref()
+                        .map(|_| &self.composite.source_view),
                     ops: wgpu::Operations {
                         // Transparent background: the desktop shows through.
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -527,18 +746,66 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.index_count, 0, 0..1);
+            if self.handoff_pose.is_none() {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.index_count, 0, 0..1);
 
-            if self.back_index_count > 0 {
-                pass.set_pipeline(&self.back_pipeline);
-                pass.draw_indexed(
-                    self.back_index_offset..self.back_index_offset + self.back_index_count,
-                    0,
-                    0..1,
+                if self.back_index_count > 0 {
+                    pass.set_pipeline(&self.back_pipeline);
+                    pass.draw_indexed(
+                        self.back_index_offset..self.back_index_offset + self.back_index_count,
+                        0,
+                        0..1,
+                    );
+                }
+            }
+            if let Some(dynamic) = &self.dynamic {
+                pass.set_vertex_buffer(0, dynamic.vertices.slice(..));
+                pass.set_index_buffer(dynamic.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.pipeline);
+                pass.draw_indexed(0..dynamic.front, 0, 0..1);
+                if dynamic.back > 0 {
+                    pass.set_pipeline(&self.back_pipeline);
+                    pass.draw_indexed(dynamic.front..dynamic.front + dynamic.back, 0, 0..1);
+                }
+            }
+        }
+
+        let opacity = if self.backdrop.is_some() {
+            1.0
+        } else {
+            self.opacity
+        };
+        self.composite.draw(
+            &self.queue,
+            &mut encoder,
+            &self.color_view,
+            if self.white_outline {
+                frame.chip_dpi
+            } else {
+                0.0
+            },
+            opacity,
+            self.backdrop,
+        );
+        #[cfg(target_os = "macos")]
+        if !frame.chips.is_empty() || frame.sleep_z.is_some() {
+            let labels = self.labels.get_or_insert_with(|| {
+                crate::wgpu_labels::Labels::new(&self.device, &self.queue)
+                    .inspect_err(|e| eprintln!("[7paws] {e}"))
+            });
+            if let Ok(labels) = labels {
+                labels.draw(
+                    &self.queue,
+                    &mut encoder,
+                    &self.color_view,
+                    frame,
+                    [self.width, self.height],
+                    opacity,
                 );
             }
         }
@@ -592,6 +859,194 @@ impl SceneRenderer {
         self.readback.unmap();
         pixels
     }
+}
+
+struct GpuMesh {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    front: u32,
+    back: u32,
+}
+
+fn mesh_data(scene: &Scene) -> (Vec<Vertex>, Vec<u32>) {
+    let vertices = scene
+        .positions
+        .iter()
+        .zip(&scene.colors)
+        .zip(&scene.groups)
+        .zip(&scene.coat_uvs)
+        .map(|(((p, c), g), uv)| Vertex {
+            position: *p,
+            color: *c,
+            group: *g,
+            coat_uv: *uv,
+        })
+        .collect();
+    let mut indices = scene.indices.clone();
+    indices.extend_from_slice(&scene.back_indices);
+    (vertices, indices)
+}
+
+impl GpuMesh {
+    fn new(device: &wgpu::Device, scene: &Scene) -> Self {
+        let (vertices, indices) = mesh_data(scene);
+        use wgpu::util::DeviceExt;
+        Self {
+            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dynamic-scene-vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            }),
+            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dynamic-scene-indices"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            }),
+            front: scene.indices.len() as u32,
+            back: scene.back_indices.len() as u32,
+        }
+    }
+
+    fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
+        let (vertices, indices) = mesh_data(scene);
+        let vertex_bytes = bytemuck::cast_slice::<_, u8>(&vertices);
+        let index_bytes = bytemuck::cast_slice::<_, u8>(&indices);
+        if vertex_bytes.len() as u64 > self.vertices.size()
+            || index_bytes.len() as u64 > self.indices.size()
+        {
+            *self = Self::new(device, scene);
+            return;
+        }
+        queue.write_buffer(&self.vertices, 0, vertex_bytes);
+        queue.write_buffer(&self.indices, 0, index_bytes);
+        self.front = scene.indices.len() as u32;
+        self.back = scene.back_indices.len() as u32;
+    }
+}
+
+fn bounds(positions: &[[f32; 3]]) -> [f32; 6] {
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for p in positions {
+        for i in 0..3 {
+            bounds[i] = bounds[i].min(p[i]);
+            bounds[i + 3] = bounds[i + 3].max(p[i]);
+        }
+    }
+    bounds
+}
+
+fn body_point(p: glam::Vec3, a: Anim) -> glam::Vec3 {
+    glam::Vec3::new(
+        p.x * (a.widen + 0.012 * (1.0 + a.loaf) * a.breath - 0.03 * a.bounce) + a.shear_x * p.y,
+        p.y * a.squat * (1.0 - a.fwd * a.fwd * 0.35) * (1.0 + 0.012 * a.breath + 0.05 * a.bounce),
+        p.z * (a.depth + 0.02 * a.breath) + a.fwd * p.y,
+    )
+}
+
+fn project_bounds(
+    bounds: [f32; 6],
+    projection: glam::Mat4,
+    pose: impl Fn(glam::Vec3) -> glam::Vec3,
+) -> [f32; 4] {
+    let mut rect = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for x in [bounds[0], bounds[3]] {
+        for y in [bounds[1], bounds[4]] {
+            for z in [bounds[2], bounds[5]] {
+                let clip = projection * pose(glam::Vec3::new(x, y, z)).extend(1.0);
+                let p = [(clip.x / clip.w + 1.0) * 0.5, (1.0 - clip.y / clip.w) * 0.5];
+                for i in 0..2 {
+                    rect[i] = rect[i].min(p[i]);
+                    rect[i + 2] = rect[i + 2].max(p[i]);
+                }
+            }
+        }
+    }
+    let x = (rect[0] - 0.012).clamp(0.0, 1.0);
+    let y = (rect[1] - 0.012).clamp(0.0, 1.0);
+    [
+        x,
+        y,
+        (rect[2] + 0.012).clamp(0.0, 1.0) - x,
+        (rect[3] + 0.012).clamp(0.0, 1.0) - y,
+    ]
+}
+
+fn targets(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    samples: u32,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::Buffer, u32) {
+    let desc = wgpu::TextureDescriptor {
+        label: Some("scene-color"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    };
+    let color = device.create_texture(&desc);
+    let depth = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene-depth"),
+            format: wgpu::TextureFormat::Depth32Float,
+            sample_count: samples,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..desc
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let padded = (width * 4).div_ceil(256) * 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("scene-readback"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    (color, depth, readback, padded)
+}
+
+fn multisampled_view(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    samples: u32,
+) -> Option<wgpu::TextureView> {
+    (samples > 1).then(|| {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene-multisample"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    })
 }
 
 fn upload_coat(
@@ -678,5 +1133,92 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Uniforms, pivot), 96);
         assert_eq!(std::mem::offset_of!(Uniforms, motion), 112);
         assert_eq!(std::mem::size_of::<Uniforms>(), 128);
+    }
+
+    #[test]
+    fn projected_bounds_follow_body_motion_and_stay_inside_the_window() {
+        let scene = Scene::build(&crate::coat::active());
+        let bounds = scene
+            .parts
+            .iter()
+            .find(|(part, _)| *part == scene::Part::Body)
+            .unwrap()
+            .1;
+        let projection = scene::view_proj(660, 480);
+        let rest = project_bounds(bounds, projection, |p| p);
+        let anim = Anim {
+            shear_x: -0.45,
+            squat: 0.73,
+            widen: 1.1,
+            fwd: 0.2,
+            ..Anim::default()
+        };
+        let moved = project_bounds(bounds, projection, |p| body_point(p, anim));
+        assert_ne!(rest, moved);
+        assert!(
+            moved
+                .iter()
+                .all(|&value| value.is_finite() && (0.0..=1.0).contains(&value))
+        );
+        assert!(moved[0] + moved[2] <= 1.0 && moved[1] + moved[3] <= 1.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a macOS Metal adapter and the system Core Text fonts"]
+    fn metal_offscreen_draws_motion_opacity_capture_and_overlays() {
+        crate::coat::set_active("tuxedo");
+        let mut renderer = SceneRenderer::new(396, 288).unwrap();
+        let mut frame = crate::scene_render::Frame {
+            anim: Anim::default(),
+            face: Default::default(),
+            keys: Default::default(),
+            paws: Default::default(),
+            tail: Default::default(),
+            mouse: Default::default(),
+            ears: Default::default(),
+            chips: &[],
+            chip_dpi: 2.0,
+            sleep_z: None,
+            rebuild: true,
+        };
+        let normal = renderer.render(&frame);
+        assert!(normal.chunks_exact(4).any(|pixel| pixel[3] == 255));
+        assert!(normal.chunks_exact(4).any(|pixel| pixel[3] == 0));
+        let rest_regions = renderer.hit_regions().to_vec();
+        frame.anim.shear_x = -0.35;
+        frame.face.lid = 1.0;
+        frame.tail.down = 1.0;
+        let moved = renderer.render(&frame);
+        assert_ne!(normal, moved);
+        assert_ne!(rest_regions, renderer.hit_regions());
+        assert!(
+            renderer
+                .head_hit_test(frame.anim)
+                .meshes
+                .iter()
+                .all(|mesh| !mesh.indices.is_empty())
+        );
+        renderer.set_white_outline(true).unwrap();
+        renderer.set_opacity(0.4).unwrap();
+        let faded = renderer.render(&frame);
+        assert!(faded.chunks_exact(4).all(|pixel| pixel[3] <= 103));
+        renderer.set_capture_background(Some(0x00ff00));
+        let capture = renderer.render(&frame);
+        assert!(capture.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        renderer.set_capture_background(None);
+        let chips = [super::super::KeyChip {
+            label: "A",
+            anchor: [0.0, 1.0],
+            rise: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+        }];
+        frame.chips = &chips;
+        frame.sleep_z = Some(super::super::SleepZ { elapsed: 1.2 });
+        let text = renderer.render(&frame);
+        assert_ne!(text, faded);
+        renderer.reconfigure(650, 520).unwrap();
+        assert_eq!(renderer.render(&frame).len(), 650 * 520 * 4);
     }
 }

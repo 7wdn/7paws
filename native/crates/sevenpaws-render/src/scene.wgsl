@@ -94,7 +94,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dx = dpdx(in.coat_uv);
     let dy = dpdy(in.coat_uv);
     if (in.layer < 4u) {
-        return textureSampleGrad(coat_maps, coat_sampler, in.coat_uv, i32(in.layer), dx, dy);
+        let color = textureSampleGrad(coat_maps, coat_sampler, in.coat_uv, i32(in.layer), dx, dy);
+        return vec4<f32>(color.rgb * color.a, color.a);
     }
     return vec4<f32>(in.color, 1.0);
 }

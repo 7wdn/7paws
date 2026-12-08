@@ -1,18 +1,18 @@
-//! 7paws native entry point (Phase 0 scaffold).
+//! 7paws native desktop entry point.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod handoff;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod key_chips;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod mouse_motion;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod petting;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod settings;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
 fn main() {
@@ -34,7 +34,7 @@ fn main() {
         return;
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if let Some(path) = parse_value(&args, "--shot") {
             run_shot(path);
@@ -56,14 +56,14 @@ fn main() {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = &args;
 
-    #[cfg(not(windows))]
-    println!("[7paws] the native pet currently runs on Windows only.");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    println!("[7paws] the native pet currently runs on Windows and macOS.");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn render_loop(
     mut window: sevenpaws_platform::OverlayWindow,
     running: &std::sync::atomic::AtomicBool,
@@ -89,6 +89,7 @@ fn render_loop(
         Ok(renderer) => renderer,
         Err(err) => {
             eprintln!("[7paws] renderer init failed: {err}");
+            sevenpaws_platform::close(window);
             return;
         }
     };
@@ -353,11 +354,19 @@ fn render_loop(
             if settings.white_outline || !pose.chips.frame.is_empty() || frame.sleep_z.is_some() {
                 frame.chip_dpi = sevenpaws_platform::window_scale(window);
             }
+            #[cfg(windows)]
             let _ = renderer.render(&frame);
-            sevenpaws_platform::set_head_hit_test(renderer.head_hit_test(anim));
-            if handing_off || force_redraw {
-                sevenpaws_platform::set_hit_regions(renderer.hit_regions());
+            #[cfg(target_os = "macos")]
+            {
+                let pixels = renderer.render(&frame);
+                if let Err(err) = sevenpaws_platform::present_pixels(window, &pixels) {
+                    eprintln!("[7paws] cannot present frame: {err}");
+                    sevenpaws_platform::close(window);
+                    return;
+                }
             }
+            sevenpaws_platform::set_hit_regions(renderer.hit_regions());
+            sevenpaws_platform::set_head_hit_test(renderer.head_hit_test(anim));
             last_presented = Some(drawn_pose(last_presented, &frame));
             last_mouse_drawn = Some(mouse);
             if frame.rebuild {
@@ -396,14 +405,14 @@ fn render_loop(
     println!("[7paws] render loop stopped after {frames} frames");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, PartialEq)]
 struct Appearance {
     id: String,
     custom: Option<sevenpaws_config::cats::CustomCat>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn rebuild_appearance(
     renderer: &mut sevenpaws_render::scene_render::SceneRenderer,
     settings: &sevenpaws_config::AppSettings,
@@ -419,7 +428,7 @@ fn rebuild_appearance(
         .map_err(|err| err.to_string())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn purr_intensity(settings: &sevenpaws_config::AppSettings, happy: bool, sleeping: bool) -> f32 {
     if sleeping {
         if settings.purr_sleep { 0.4 } else { 0.0 }
@@ -430,14 +439,14 @@ fn purr_intensity(settings: &sevenpaws_config::AppSettings, happy: bool, sleepin
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn capture_color(settings: &sevenpaws_config::AppSettings) -> Option<u32> {
     settings
         .stream_green_screen
         .then(|| sevenpaws_config::capture_background_color(&settings.capture_background))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn select_scene(
     settings: &sevenpaws_config::AppSettings,
     cat: Option<&sevenpaws_config::cats::CustomCat>,
@@ -452,7 +461,7 @@ fn select_scene(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn log_rss(stage: &str) {
     let metrics = sevenpaws_platform::ProcessMetrics::sample();
     println!(
@@ -462,7 +471,7 @@ fn log_rss(stage: &str) {
 }
 
 /// Frame-time percentiles plus idle RSS/CPU sampling for the metric run.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct FrameStats {
     frame_times: Vec<Duration>,
     last_metrics_at: std::time::Instant,
@@ -474,7 +483,7 @@ struct FrameStats {
     total_frames: u64,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl FrameStats {
     fn new() -> Self {
         let metrics = sevenpaws_platform::ProcessMetrics::sample();
@@ -562,7 +571,7 @@ impl FrameStats {
 
 /// One forepaw: strikes toward a key, holds while a key of that hand is down,
 /// then eases back to rest (RISE 30 ms / FALL 46 ms, as the reference).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Paw {
     side_left: bool,
     pos: [f64; 3],
@@ -574,7 +583,7 @@ struct Paw {
     pending_key: Option<usize>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Paw {
     fn new(rest: [f64; 3]) -> Self {
         Self {
@@ -655,17 +664,17 @@ impl Paw {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn mix(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn paw_moved(a: [f64; 3], b: [f64; 3]) -> bool {
     (0..3).any(|axis| (a[axis] - b[axis]).abs() > 0.002)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type PresentedPose = (
     sevenpaws_render::scene_render::Anim,
     sevenpaws_render::scene_render::FacePose,
@@ -673,7 +682,7 @@ type PresentedPose = (
     sevenpaws_render::tail::TailPose,
 );
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn pose_changes(
     previous: Option<PresentedPose>,
     frame: &sevenpaws_render::scene_render::Frame<'_>,
@@ -717,7 +726,7 @@ fn pose_changes(
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn drawn_pose(
     previous: Option<PresentedPose>,
     frame: &sevenpaws_render::scene_render::Frame<'_>,
@@ -737,7 +746,7 @@ fn drawn_pose(
 
 /// Turns input events into the pose extras: each hand works its paw, privacy
 /// taps strike without a key, and the cursor leans the body.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Pose {
     privacy: bool,
     held: std::collections::HashMap<&'static str, (bool, std::time::Instant)>,
@@ -793,7 +802,7 @@ struct Pose {
     idle_enabled: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Pose {
     fn new(petting: std::sync::Arc<std::sync::Mutex<petting::Petting>>) -> Self {
         let now = std::time::Instant::now();
@@ -1565,7 +1574,7 @@ impl Pose {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod motion_tests {
     use super::*;
 
@@ -2615,7 +2624,7 @@ mod motion_tests {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn parse_seconds(args: &[String]) -> Option<u64> {
     args.iter()
         .position(|arg| arg == "--seconds")
@@ -2623,7 +2632,7 @@ fn parse_seconds(args: &[String]) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn parse_float(name: &str) -> Option<f32> {
     parse_value(&std::env::args().skip(1).collect::<Vec<_>>(), name)
         .and_then(|value| value.parse().ok())
@@ -2638,7 +2647,7 @@ fn parse_value(args: &[String], name: &str) -> Option<String> {
 
 /// Renders one frame offscreen and writes a 24-bit BMP composited over white,
 /// so the layout can be compared against captures without a desktop.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run_shot(path: String) {
     let shot_args: Vec<String> = std::env::args().skip(1).collect();
     let layout = parse_value(&shot_args, "--layout")

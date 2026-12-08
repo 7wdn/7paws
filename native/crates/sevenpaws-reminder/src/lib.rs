@@ -10,6 +10,14 @@ mod speech;
 #[cfg(windows)]
 pub use speech::Speech;
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_speech;
+#[cfg(target_os = "macos")]
+pub use macos_speech::Speech;
+#[cfg(any(target_os = "macos", test))]
+mod voice_language;
+
 #[derive(Default)]
 pub struct Scheduler {
     enabled: bool,
