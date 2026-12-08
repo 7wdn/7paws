@@ -1,0 +1,26 @@
+[package]
+name = "sevenpaws-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "7paws"
+path = "src/main.rs"
+
+[dependencies]
+sevenpaws-config.workspace = true
+sevenpaws-input.workspace = true
+sevenpaws-integrations.workspace = true
+sevenpaws-platform.workspace = true
+sevenpaws-render.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sevenpaws-audio.workspace = true
+sevenpaws-reminder.workspace = true
+sevenpaws-ui-protocol.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

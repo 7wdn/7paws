@@ -57,6 +57,7 @@
 - **滾輪反應** — 滾動滑鼠滾輪時，桌面小滑鼠跟著滾動，中間按鍵縫閃一下目前毛色的眼睛色。
 - **定時語音提醒** — 設定裡可按分鐘間隔開啟語音提醒，時間到用系統本機語音朗讀自訂內容，同時在小貓上方彈出文字氣泡，約 10 秒後自動消失；氣泡不搶焦點、點擊穿透，可在設定裡單獨關閉「文字提醒」。提醒後自動重新計時，提醒內容留空時跳過朗讀。
 - **3D 小貓** — 圓潤的程序化模型，提供十三種毛色；可以新增任意多隻「我的貓」，用自家貓咪的照片取色、手調色槽（含異瞳）和花紋，或直接讓 AI 透過內建 MCP 產生配色與斑紋；會敲鍵、看游標、伸爪搆滑鼠，閒置後睡覺。
+- **小貓換班** — 切換內建毛色或「我的貓」時，新貓以短腿撐地的站姿入場，與舊貓側身拱背、歪頭瞪眼，對峙時完整播放爭吵音效，播完後舊貓再壓耳縮身、怯怯退場，新貓接管鍵盤；編輯目前小貓的配色不會觸發換班。原生版設定中的「切換小貓時對峙」預設開啟，關閉後直接切換，不播放對峙動畫和音效。
 - **閒置自由動作** — 短暫無操作後隨機舔爪、舔毛、揣手或蜷縮，也會伸懶腰、打哈欠和甩尾巴；動作平滑銜接，按鍵、滑鼠、摸貓或拖曳時立即結束，可在設定裡關閉。
 - **摸貓與拖曳** — 按住頭部是撫摸，按住身體拖曳視窗；頭部判定由渲染器射線偵測。
 - **呼嚕聲** — 內建呼嚕錄音，WebAudio 循環播放並平滑淡入淡出；按住呼嚕和睡眠呼嚕可獨立開關。
@@ -81,11 +82,17 @@
 | --- | --- | --- |
 | Windows x64 | `*-x64-setup.exe` | Windows 10/11 x64 |
 | Windows ARM64 | `*-arm64-setup.exe` | Windows ARM64；安裝程式為 x86，應用程式為原生 ARM64 |
+| Windows x64 原生安裝版 | `*-x64-native-setup.exe` | 使用者層級原生安裝；包含主程式與設定程式，不需要 WebView2 |
+| Windows ARM64 原生安裝版 | `*-arm64-native-setup.exe` | Windows ARM64 使用者層級原生安裝；安裝程式為 x86 |
 | Windows x64 可攜版 | `*-x64-portable.zip` | 解壓後雙擊執行，無需安裝；需要系統已安裝 WebView2 Runtime |
 | Windows ARM64 可攜版 | `*-arm64-portable.zip` | 同上 |
+| Windows x64 原生可攜版 | `*-x64-native-portable.zip` | 原生 Win32/D3D11 版；同一壓縮包包含 `7paws.exe` 與 `7paws-settings.exe`，不需要 WebView2 |
+| Windows ARM64 原生可攜版 | `*-arm64-native-portable.zip` | 原生 ARM64 版；同上 |
 | Windows 7 SP1 x64 相容可攜版 | `*-win7-x64-portable.zip` | 非官方相容建置；內建 WebView2 109 固定執行階段，解壓後本機執行 |
 | macOS Intel | `*-x64.dmg` | Intel Mac |
 | macOS Apple Silicon | `*-aarch64.dmg` | Apple Silicon |
+| macOS Intel 原生版 | `*-x86_64-native.dmg` / `*-x86_64-native-app.zip` | AppKit/Metal 原生版，需要 macOS 12+ |
+| macOS Apple Silicon 原生版 | `*-arm64-native.dmg` / `*-arm64-native-app.zip` | AppKit/Metal 原生版，需要 macOS 12+ |
 
 每個 Release 附帶 `SHA256SUMS.txt`，正文是該版本的更新日誌。Windows 安裝程式跟隨系統語言，內建 English、简体中文和繁體中文。歷史改動見 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -122,11 +129,12 @@ tccutil reset All com.qoder.7paws
 
 ## Windows 安裝
 
-- 需要 Microsoft Edge WebView2 Runtime；安裝檔內建引導程式，安裝時會自動嘗試補齊。
+- 舊版 Tauri 安裝檔需要 Microsoft Edge WebView2 Runtime，並會在安裝時自動嘗試補齊；原生 `*-native-setup.exe` 不依賴 WebView2。
 - 如果提示 **Could not find the WebView2 Runtime**，常見於 Windows 10 LTSC、精簡版或移除了 Edge 的系統。可安裝微軟官方的 [Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，安裝後重新開啟 7paws。離線環境請先在可上網的機器下載安裝程式，再複製到目標機器。
 - 未簽章安裝檔可能顯示「未知的發行者」；確認檔案來自本儲存庫的 Releases 後，可以選擇「更多資訊 → 仍要執行」。
-- Windows ARM64 版需要 ARM64 WebView2 Runtime，安裝檔會自動嘗試安裝。
-- Windows 可攜版可在設定頁建立桌面捷徑；捷徑指向目前的 `7paws.exe`，不會複製檔案或執行階段。NSIS 安裝版不顯示該入口。
+- 舊版 Windows ARM64 Tauri 安裝檔需要 ARM64 WebView2 Runtime；原生 ARM64 安裝檔不需要。
+- 原生安裝版按目前使用者安裝到 `%LOCALAPPDATA%\Programs\7paws Native`，可與舊版 Tauri 安裝並存；它會建立開始功能表捷徑，可在完成頁選擇桌面捷徑，並從系統「已安裝的應用程式」解除安裝。設定與自訂貓保存在 `%APPDATA%\7paws`，解除安裝時保留。
+- Windows 原生可攜版可在設定頁建立桌面捷徑；捷徑指向目前的 `7paws.exe`，不會複製檔案或執行階段。安裝版不顯示該入口。
 - Windows 7 SP1 x64 相容版的安裝與限制見下文。
 
 ## 全螢幕遊戲
@@ -254,6 +262,7 @@ tccutil reset All com.qoder.7paws
 | 我的貓 | 無（設定裡點「＋ 新增」，或讓 AI 透過 MCP 建立） |
 | 睡眠時間 | 5 分鐘 |
 | 閒置自由動作 | 開啟 |
+| 切換小貓時對峙（原生版） | 開啟 |
 | 按住呼嚕聲 | 開啟 |
 | 自動睡眠呼嚕聲 | 關閉 |
 | 顯示按鍵字母 | 開啟 |
@@ -279,12 +288,44 @@ macOS 的開機自動啟動透過 `~/Library/LaunchAgents/com.qoder.7paws.plist`
 
 ## 技術棧
 
-- **桌面外殼** — Tauri 2 + Rust；全域鍵鼠鉤子、視窗、托盤、點擊穿透和設定持久化。
-- **前端** — TypeScript + Vite，無 UI 框架；three.js + WebGL 渲染 3D 小貓。
+- **Windows 原生版（本分支）** — `native/` Rust 工作區；Win32 + D3D11 繪製桌寵，GPUI 設定視窗，Media Foundation + WASAPI 播放本機音訊，無 WebView。
+- **舊版桌面外殼** — Tauri 2 + Rust；全域鍵鼠鉤子、視窗、托盤、點擊穿透和設定持久化。
+- **舊版前端** — TypeScript + Vite，無 UI 框架；three.js + WebGL 渲染 3D 小貓。
 - **輸入** — Windows 低階鍵鼠鉤子；macOS CGEventTap（輔助使用 + 輸入監控）。
-- **音訊** — WebAudio 播放內建呼嚕錄音，無網路音訊資源；沒有網路請求、帳號或遙測。
+- **舊版音訊** — WebAudio 播放內建呼嚕錄音，無網路音訊資源；沒有網路請求、帳號或遙測。
 
 ## 從原始碼建置
+
+本分支的 Windows 原生版，在 `native/` 中使用其指定的 Rust 工具鏈建置：
+
+```powershell
+cd native
+cargo build --release --locked -p sevenpaws-app -p sevenpaws-ui
+.\target\release\7paws.exe
+```
+
+原生桌寵與 GPUI 設定程式分別為 `native/target/release/7paws.exe` 和同目錄的 `7paws-settings.exe`；兩者都不使用 WebView。
+
+安裝 NSIS 後，可從儲存庫根目錄產生目前使用者層級的安裝檔；`-Arch arm64` 用於 ARM64：
+
+```powershell
+pwsh .\scripts\package-native-windows.ps1 -Arch x64
+```
+
+產物為 `native/target/native-bundle/7paws_<version>_x64-native-setup.exe`。CI 會對 x64 包執行靜默安裝、執行中 MCP 處理程序鎖偵測、檔案與解除安裝登錄項目檢查，再執行解除安裝。
+
+需要提供測試人員下載構建包時，可在 GitHub Actions 手動執行 **Build native test bundles**。工作流程只上傳測試 artifact，不建立 Release：Windows 會提供 x64/ARM64 安裝程式與同時包含兩個執行檔的 portable 壓縮包，macOS 會提供 Intel/Apple Silicon 的 DMG 與 app zip。ARM64 包需要在 ARM64 Windows 裝置上安裝驗證；macOS 包需要在 macOS 真機驗證權限、輸入與視窗行為。
+
+macOS 原生版正在對齊，使用 AppKit 視窗、Metal 繪製與本機音訊，不依賴 WebView。目前原生測試包需要 macOS 12+（設定 UI 相依套件的最低要求）；macOS 10.15/11 暫時繼續使用 Tauri 版。在 macOS 安裝 Xcode Command Line Tools 後建置測試包：
+
+```bash
+bash scripts/package-native-macos.sh aarch64-apple-darwin
+# Intel: bash scripts/package-native-macos.sh x86_64-apple-darwin
+```
+
+產物在 `native/target/<target>/release/bundle/`，包含同一應用程式內的桌寵與設定程式。將 `7paws.app` 放到 `/Applications` 後開啟，並開啟「輔助使用」與「輸入監控」；缺少權限時小貓會顯示提示。可手動執行 Actions 的 **Test native macOS** 建置兩種架構的測試包，不發佈 Release。原生版仍需在 macOS 真機驗證權限、摸貓、拖曳、穿透、睡眠、音訊、提醒與 OBS 擷取；目前保留 Tauri 版作為對照。
+
+舊版 Tauri 建置：
 
 ```bash
 pnpm install
@@ -324,9 +365,10 @@ cargo check
 ```text
 .
 ├─ .github/workflows/   CI、手動建置與 tag 發佈
+├─ native/              Windows 原生 Rust 工作區（Win32 / D3D11 / GPUI / WASAPI）
 ├─ src/                 前端入口、轉接層、毛色、音訊與樣式
 ├─ public/vendor/       three.js 與 3D 渲染器
-├─ public/audio/        內建呼嚕錄音
+├─ public/audio/        內建呼嚕與換班音訊（原生版於編譯時嵌入）
 ├─ src-tauri/           Tauri 視窗、全域輸入、設定、托盤與平台設定
 ├─ assets/              應用程式圖示源、備選圖示與 README logo
 ├─ index.html           小貓視窗骨架與啟動錯誤提示
@@ -367,9 +409,9 @@ pnpm dev
 
 ## 發佈
 
-1. 同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 與 `src-tauri/Cargo.lock` 的版本號。
+1. 同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`native/Cargo.toml` 與 `native/Cargo.lock` 的版本號。
 2. 推送 `vX.Y.Z` tag。
-3. GitHub Actions 的 Release 工作流程建置 Windows x64/ARM64 NSIS 與 macOS Intel/Apple Silicon DMG，並發佈 Release，附 `SHA256SUMS.txt`。
+3. GitHub Actions 的 Release 工作流程同時建置舊版 Tauri 包、原生 Windows x64/ARM64 安裝檔與可攜包，以及原生 macOS Intel/Apple Silicon DMG/app zip，並發佈 Release，附 `SHA256SUMS.txt`。
 
 發版只走 tag 觸發的一次建置；不要先手動執行 “Build bundles” 再打 tag。手動建置工作流程只用於排障。
 

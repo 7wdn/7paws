@@ -1,0 +1,85 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/sevenpaws-app",
+  "crates/sevenpaws-core",
+  "crates/sevenpaws-ui-protocol",
+  "crates/sevenpaws-ui",
+  "crates/sevenpaws-config",
+  "crates/sevenpaws-input",
+  "crates/sevenpaws-render",
+  "crates/sevenpaws-platform",
+  "crates/sevenpaws-audio",
+  "crates/sevenpaws-reminder",
+  "crates/sevenpaws-integrations",
+]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/7wdn/7paws"
+publish = false
+
+[workspace.dependencies]
+sevenpaws-core = { path = "crates/sevenpaws-core" }
+sevenpaws-ui-protocol = { path = "crates/sevenpaws-ui-protocol" }
+sevenpaws-ui = { path = "crates/sevenpaws-ui" }
+sevenpaws-config = { path = "crates/sevenpaws-config" }
+sevenpaws-input = { path = "crates/sevenpaws-input" }
+sevenpaws-render = { path = "crates/sevenpaws-render" }
+sevenpaws-platform = { path = "crates/sevenpaws-platform" }
+sevenpaws-audio = { path = "crates/sevenpaws-audio" }
+sevenpaws-reminder = { path = "crates/sevenpaws-reminder" }
+sevenpaws-integrations = { path = "crates/sevenpaws-integrations" }
+
+# External deps are pinned exactly; upgrade commits must include a lockfile diff.
+# wgpu 30 / pollster 1.0 resolved at scaffold time (2026-12-01).
+# windows is pinned to the known-good API baseline; upgrades are tracked separately.
+# wgpu is the non-Windows backend; Windows renders through D3D11.
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "dx12", "metal", "wgsl"] }
+pollster = "=1.0.3"
+glam = "=0.34.3"
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.154"
+sys-locale = "=0.3.2"
+tempfile = "=3.27.0"
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std"] }
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_Shell",
+  "Win32_System_LibraryLoader",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+
+# Internal crates below are reserved for later phases (see the rewrite plan);
+# they stay declared here so the workspace manifest reads as the crate map.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+unused_workspace_package_fields = "allow"
+
+# Use SDK-compiled shaders instead of recompiling them on every settings open.
+[profile.dev.package.gpui-pre-windows]
+debug-assertions = false
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

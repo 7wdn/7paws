@@ -1,0 +1,173 @@
+name: Build native test bundles
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_installer_smoke:
+        description: Run the Windows x64 installer smoke test
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: Windows native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          key: native-test-${{ matrix.target }}
+
+      - name: Install target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis --no-progress -y
+          }
+
+      - name: Test native workspace (x64)
+        if: matrix.arch == 'x64'
+        working-directory: native
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Check native workspace (ARM64)
+        if: matrix.arch == 'arm64'
+        working-directory: native
+        run: cargo check --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build native binaries
+        working-directory: native
+        run: cargo build --release --locked --target ${{ matrix.target }} -p sevenpaws-app -p sevenpaws-ui
+
+      - name: Verify executable architecture
+        shell: pwsh
+        run: |
+          $expected = if ('${{ matrix.arch }}' -eq 'x64') { 0x8664 } else { 0xAA64 }
+          $release = Join-Path $env:GITHUB_WORKSPACE 'native/target/${{ matrix.target }}/release'
+          foreach ($name in @('7paws.exe', '7paws-settings.exe')) {
+            $path = Join-Path $release $name
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+            if ($machine -ne $expected) {
+              throw ("Unexpected PE machine 0x{0:X4} in {1}" -f $machine, $path)
+            }
+          }
+
+      - name: Package native portable and installer
+        shell: pwsh
+        run: |
+          $release = Join-Path $env:GITHUB_WORKSPACE 'native/target/${{ matrix.target }}/release'
+          $version = (Select-String -Path 'native/Cargo.toml' -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+          $portableDir = Join-Path $env:GITHUB_WORKSPACE 'native/target/native-test-bundle'
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          $stage = Join-Path $portableDir '${{ matrix.arch }}-portable'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item (Join-Path $release '7paws.exe') $stage
+          Copy-Item (Join-Path $release '7paws-settings.exe') $stage
+          $portable = Join-Path $portableDir "7paws_${version}_${{ matrix.arch }}-native-portable.zip"
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $portable -Force
+          & "$env:GITHUB_WORKSPACE/scripts/package-native-windows.ps1" -Arch '${{ matrix.arch }}' -Target '${{ matrix.target }}'
+          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_${{ matrix.arch }}-native-setup.exe"
+          Copy-Item $installer $portableDir -Force
+          Get-FileHash $portable, (Join-Path $portableDir (Split-Path $installer -Leaf)) -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
+            Set-Content (Join-Path $portableDir "SHA256SUMS_${{ matrix.arch }}.txt")
+
+      - name: Smoke test Windows x64 installer
+        if: matrix.arch == 'x64' && inputs.run_installer_smoke
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path 'native/Cargo.toml' -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-native-setup.exe"
+          ./scripts/test-native-windows-installer.ps1 -Installer $installer -Version $version -Arch x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 7paws-native-windows-${{ matrix.arch }}-${{ github.run_id }}
+          path: |
+            native/target/native-test-bundle/*-native-portable.zip
+            native/target/native-test-bundle/*-native-setup.exe
+            native/target/native-test-bundle/SHA256SUMS_${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  macos:
+    name: macOS native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            arch: x86_64
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            arch: arm64
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          key: native-test-${{ matrix.target }}
+
+      - name: Install target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Test native workspace
+        working-directory: native
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build and package native app and DMG
+        run: bash scripts/package-native-macos.sh ${{ matrix.target }}
+
+      - name: Verify bundle outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="native/target/${{ matrix.target }}/release/bundle"
+          test -f "$bundle/7paws_${{ matrix.arch }}-native.dmg" || test -f "$bundle"/*-native.dmg
+          test -f "$bundle/7paws_${{ matrix.arch }}-native-app.zip" || test -f "$bundle"/*-native-app.zip
+          (
+            cd "$bundle"
+            shasum -a 256 *-native.dmg *-native-app.zip > "SHA256SUMS_${{ matrix.arch }}.txt"
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 7paws-native-macos-${{ matrix.arch }}-${{ github.run_id }}
+          path: |
+            native/target/${{ matrix.target }}/release/bundle/*-native.dmg
+            native/target/${{ matrix.target }}/release/bundle/*-native-app.zip
+            native/target/${{ matrix.target }}/release/bundle/SHA256SUMS_${{ matrix.arch }}.txt
+          if-no-files-found: error
