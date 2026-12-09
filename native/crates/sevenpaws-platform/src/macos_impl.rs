@@ -90,6 +90,14 @@ impl MetalLayer {
     pub fn as_ptr(&self) -> *mut c_void {
         Retained::as_ptr(&self.layer).cast_mut().cast()
     }
+
+    /// Bounds drawable acquisition when a hosted layer is hidden or occluded.
+    /// Call after surface configuration, which disables this timeout in wgpu.
+    pub fn enable_drawable_timeout(&self) {
+        unsafe {
+            let _: () = msg_send![&self.layer, setAllowsNextDrawableTimeout: true];
+        }
+    }
 }
 
 /// Acquires a render-thread handle while the overlay is on the AppKit main thread.

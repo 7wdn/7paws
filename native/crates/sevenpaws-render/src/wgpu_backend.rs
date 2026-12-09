@@ -101,6 +101,16 @@ struct MetalSurface {
     layer: sevenpaws_platform::MetalLayer,
 }
 
+#[cfg(target_os = "macos")]
+impl MetalSurface {
+    fn configure(&self, device: &wgpu::Device) {
+        self.surface.configure(device, &self.config);
+        // wgpu disables this on configure. Bound nextDrawable while the window
+        // is hidden/occluded so the render worker can still stop on shutdown.
+        self.layer.enable_drawable_timeout();
+    }
+}
+
 impl SceneRenderer {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         Self::new_inner(
@@ -214,16 +224,17 @@ impl SceneRenderer {
                     alpha_mode: wgpu::CompositeAlphaMode::PostMultiplied,
                     view_formats: vec![],
                 };
-                surface.configure(&device, &config);
-                println!(
-                    "[7paws] Metal direct presentation ({width}x{height}, two drawables, no CPU readback)"
-                );
-                Some(MetalSurface {
+                let output = MetalSurface {
                     surface,
                     config,
                     instance,
                     layer,
-                })
+                };
+                output.configure(&device);
+                println!(
+                    "[7paws] Metal direct presentation ({width}x{height}, two drawables, no CPU readback)"
+                );
+                Some(output)
             }
             _ => None,
         };
@@ -587,7 +598,7 @@ impl SceneRenderer {
             if let Some(output) = &mut self.surface {
                 output.config.width = width;
                 output.config.height = height;
-                output.surface.configure(&self.device, &output.config);
+                output.configure(&self.device);
                 println!("[7paws] Metal surface resized ({width}x{height})");
             }
         }
@@ -803,11 +814,11 @@ impl SceneRenderer {
             wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
                 // Release the acquired drawable before reconfiguring the surface.
                 drop(texture);
-                output.surface.configure(&self.device, &output.config);
+                output.configure(&self.device);
                 return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                output.surface.configure(&self.device, &output.config);
+                output.configure(&self.device);
                 return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -821,7 +832,7 @@ impl SceneRenderer {
                     )
                 }
                 .map_err(|err| format!("cannot restore Metal surface: {err}"))?;
-                output.surface.configure(&self.device, &output.config);
+                output.configure(&self.device);
                 return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
