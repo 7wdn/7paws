@@ -1,4 +1,4 @@
-//! AppKit lives on the main thread; rendering publishes owned pixel buffers.
+//! AppKit lives on the main thread; Metal presents directly to the overlay layer.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -29,6 +29,8 @@ unsafe impl objc2::RefEncode for ImageRef {
 }
 
 #[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+#[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
 unsafe extern "C" {
     static mach_task_self_: libc::mach_port_t;
@@ -68,10 +70,43 @@ pub struct OverlayWindow {
 }
 
 impl OverlayWindow {
-    /// Rendering is offscreen on macOS; AppKit handles remain on the main thread.
+    /// AppKit handles remain on the main thread; Metal uses a separate layer handle.
     pub fn hwnd_raw(&self) -> isize {
         0
     }
+}
+
+/// Retains the overlay's CAMetalLayer independently of its main-thread NSView.
+pub struct MetalLayer {
+    layer: Retained<AnyObject>,
+}
+
+// CAMetalLayer supports drawable access from the render thread. This handle
+// never exposes the NSView, and view geometry is changed only on the main thread.
+unsafe impl Send for MetalLayer {}
+unsafe impl Sync for MetalLayer {}
+
+impl MetalLayer {
+    pub fn as_ptr(&self) -> *mut c_void {
+        Retained::as_ptr(&self.layer).cast_mut().cast()
+    }
+}
+
+/// Acquires a render-thread handle while the overlay is on the AppKit main thread.
+pub fn metal_layer(_window: OverlayWindow) -> Result<MetalLayer, String> {
+    MainThreadMarker::new().ok_or("the Metal layer must be acquired on the AppKit main thread")?;
+    DESKTOP.with(|state| {
+        let state = state.borrow();
+        let desktop = state.as_ref().ok_or("the pet window is closed")?;
+        Ok(MetalLayer {
+            layer: desktop.metal_layer.clone(),
+        })
+    })
+}
+
+/// Reclaims autoreleased Metal drawables after each render-thread frame.
+pub fn with_metal_autorelease_pool<T>(work: impl FnOnce() -> T) -> T {
+    autoreleasepool(|_| work())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,7 +160,6 @@ static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot {
     visible: false,
 });
 static CLOSING: AtomicBool = AtomicBool::new(false);
-static PIXELS: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
 static REGIONS: Mutex<Vec<[f32; 4]>> = Mutex::new(Vec::new());
 static HEAD: Mutex<Option<HeadHitTest>> = Mutex::new(None);
 static SINK: Mutex<Option<mpsc::Sender<OverlayEvent>>> = Mutex::new(None);
@@ -154,7 +188,8 @@ struct Gesture {
 
 struct Desktop {
     window: Retained<AnyObject>,
-    image_view: Retained<AnyObject>,
+    content_view: Retained<AnyObject>,
+    metal_layer: Retained<AnyObject>,
     coordinates: DesktopCoordinates,
     always_on_top: bool,
     locked: bool,
@@ -295,14 +330,22 @@ pub fn create_overlay(
     let (cx, cy) = coordinates.cocoa_origin(x, y, height);
     let size = NSSize::new(f64::from(width) / scale, f64::from(height) / scale);
     let window = panel(NSRect::new(NSPoint::new(cx, cy), size));
-    let image_view: Retained<AnyObject> = unsafe {
-        let allocated: Allocated<AnyObject> = msg_send![class!(NSImageView), alloc];
+    let content_view: Retained<AnyObject> = unsafe {
+        let allocated: Allocated<AnyObject> = msg_send![class!(NSView), alloc];
         msg_send![allocated, initWithFrame: NSRect::new(NSPoint::new(0., 0.), size)]
     };
+    let metal_layer: Retained<AnyObject> = unsafe { msg_send![class!(CAMetalLayer), new] };
     unsafe {
-        let _: () = msg_send![&image_view, setImageScaling: 1usize];
+        let _: () = msg_send![&metal_layer, setOpaque: false];
+        let _: () = msg_send![&metal_layer, setPresentsWithTransaction: false];
+        let _: () = msg_send![&metal_layer, setContentsScale: scale];
+        let _: () = msg_send![&metal_layer, setFrame: NSRect::new(NSPoint::new(0., 0.), size)];
+        let _: () =
+            msg_send![&metal_layer, setDrawableSize: NSSize::new(width as f64, height as f64)];
+        let _: () = msg_send![&content_view, setLayer: &*metal_layer];
+        let _: () = msg_send![&content_view, setWantsLayer: true];
         let _: () = msg_send![&window, setTitle: &*NSString::from_str("7paws")];
-        let _: () = msg_send![&window, setContentView: &*image_view];
+        let _: () = msg_send![&window, setContentView: &*content_view];
         let _: () = msg_send![&window, setIgnoresMouseEvents: true];
         let _: () = msg_send![&window, orderFrontRegardless];
     }
@@ -318,7 +361,8 @@ pub fn create_overlay(
     DESKTOP.with(|state| {
         *state.borrow_mut() = Some(Desktop {
             window,
-            image_view,
+            content_view,
+            metal_layer,
             coordinates,
             always_on_top: true,
             locked: false,
@@ -375,15 +419,6 @@ pub fn set_head_hit_test(head: HeadHitTest) {
 
 pub fn set_event_sink(sender: mpsc::Sender<OverlayEvent>) {
     *SINK.lock().unwrap() = Some(sender);
-}
-
-pub fn present_pixels(window: OverlayWindow, pixels: &[u8]) -> Result<(), String> {
-    let expected = window.width as usize * window.height as usize * 4;
-    if pixels.len() != expected {
-        return Err("the rendered frame has the wrong byte count".into());
-    }
-    *PIXELS.lock().unwrap() = Some((window.width, window.height, pixels.to_vec()));
-    Ok(())
 }
 
 pub fn show(_window: OverlayWindow) {
@@ -470,7 +505,8 @@ pub fn resize_overlay(_window: OverlayWindow, width: u32, height: u32) {
             let size = NSSize::new(width as f64 / s.scale, height as f64 / s.scale);
             unsafe {
                 let _: () = msg_send![&state.window, setFrame: NSRect::new(NSPoint::new(cx, cy), size), display: true];
-                let _: () = msg_send![&state.image_view, setFrameSize: size];
+                let _: () = msg_send![&state.content_view, setFrameSize: size];
+                let _: () = msg_send![&state.metal_layer, setFrame: NSRect::new(NSPoint::new(0., 0.), size)];
             }
             *SNAPSHOT.lock().unwrap() = Snapshot { x, y, width, height, ..s };
         }
@@ -746,26 +782,6 @@ fn image(pixels: Vec<u8>, width: u32, height: u32, size: NSSize) -> Option<Retai
             msg_send![allocated, initWithCGImage: cgimage, size: size];
         CGImageRelease(cgimage);
         image
-    }
-}
-
-fn present(state: &Desktop) {
-    let next = PIXELS.lock().unwrap().take();
-    if let Some((width, height, pixels)) = next {
-        let s = *SNAPSHOT.lock().unwrap();
-        if (width, height) != (s.width, s.height) {
-            return;
-        }
-        if let Some(image) = image(
-            pixels,
-            width,
-            height,
-            NSSize::new(width as f64 / s.scale, height as f64 / s.scale),
-        ) {
-            unsafe {
-                let _: () = msg_send![&state.image_view, setImage: &*image];
-            }
-        }
     }
 }
 
@@ -1072,7 +1088,6 @@ pub fn run_desktop_loop(
             }
             DESKTOP.with(|desktop| {
                 if let Some(state) = desktop.borrow_mut().as_mut() {
-                    present(state);
                     update_pointer(state);
                     if let Some(hint) = &state.permission
                         && SNAPSHOT.lock().unwrap().visible
@@ -1127,6 +1142,12 @@ pub fn run_desktop_loop(
             }
         }
     }
+    Ok(())
+}
+
+/// Releases AppKit objects after the render worker has dropped its Metal surface.
+pub fn finish_desktop() {
+    assert!(MainThreadMarker::new().is_some());
     DESKTOP.with(|desktop| {
         if let Some(mut state) = desktop.borrow_mut().take() {
             unsafe {
@@ -1144,8 +1165,6 @@ pub fn run_desktop_loop(
             }
         }
     });
-    *PIXELS.lock().unwrap() = None;
-    Ok(())
 }
 
 pub fn show_alert(title: &str, detail: &str) {
@@ -1164,6 +1183,7 @@ pub fn show_alert(title: &str, detail: &str) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessMetrics {
     pub working_set_bytes: u64,
+    pub physical_footprint_bytes: Option<u64>,
     pub cpu_time_100ns: u64,
 }
 
@@ -1187,9 +1207,17 @@ impl ProcessMetrics {
             } else {
                 0
             };
+            let mut footprint: libc::rusage_info_v2 = std::mem::zeroed();
+            let physical_footprint_bytes = (libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                std::ptr::from_mut(&mut footprint).cast(),
+            ) == 0)
+                .then_some(footprint.ri_phys_footprint);
             let micros = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
             Self {
                 working_set_bytes: resident,
+                physical_footprint_bytes,
                 cpu_time_100ns: (micros(usage.ru_utime) + micros(usage.ru_stime)) * 10,
             }
         }

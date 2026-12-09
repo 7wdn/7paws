@@ -66,6 +66,7 @@ fn main() {
 #[cfg(any(windows, target_os = "macos"))]
 fn render_loop(
     mut window: sevenpaws_platform::OverlayWindow,
+    #[cfg(target_os = "macos")] layer: sevenpaws_platform::MetalLayer,
     running: &std::sync::atomic::AtomicBool,
     input: std::sync::mpsc::Receiver<sevenpaws_input::InputSample>,
     petting: std::sync::Arc<std::sync::Mutex<petting::Petting>>,
@@ -81,11 +82,19 @@ fn render_loop(
         custom: scene.cat,
     };
     select_scene(&settings, displayed.custom.as_ref());
-    let mut renderer = match sevenpaws_render::scene_render::SceneRenderer::new_for_window(
+    #[cfg(windows)]
+    let renderer = sevenpaws_render::scene_render::SceneRenderer::new_for_window(
         window.hwnd_raw(),
         window.width,
         window.height,
-    ) {
+    );
+    #[cfg(target_os = "macos")]
+    let renderer = sevenpaws_render::scene_render::SceneRenderer::new_for_metal_layer(
+        layer,
+        window.width,
+        window.height,
+    );
+    let mut renderer = match renderer {
         Ok(renderer) => renderer,
         Err(err) => {
             eprintln!("[7paws] renderer init failed: {err}");
@@ -343,7 +352,12 @@ fn render_loop(
             || ears_changed
             || mouse_moved
             || chips_changed;
-        if meshes_moved {
+        let visible = sevenpaws_platform::is_visible(window);
+        if !visible {
+            // Redraw on show even when the last visible pose did not change.
+            last_presented = None;
+        }
+        if visible && meshes_moved {
             frame.rebuild = handing_off
                 || force_redraw
                 || pose_rebuild
@@ -357,31 +371,37 @@ fn render_loop(
             #[cfg(windows)]
             let _ = renderer.render(&frame);
             #[cfg(target_os = "macos")]
-            {
-                let pixels = renderer.render(&frame);
-                if let Err(err) = sevenpaws_platform::present_pixels(window, &pixels) {
+            let presented = match renderer.present(&frame) {
+                Ok(presented) => presented,
+                Err(err) => {
                     eprintln!("[7paws] cannot present frame: {err}");
                     sevenpaws_platform::close(window);
                     return;
                 }
+            };
+            #[cfg(windows)]
+            let presented = true;
+            if presented {
+                sevenpaws_platform::set_hit_regions(renderer.hit_regions());
+                sevenpaws_platform::set_head_hit_test(renderer.head_hit_test(anim));
+                last_presented = Some(drawn_pose(last_presented, &frame));
+                last_mouse_drawn = Some(mouse);
+                if frame.rebuild {
+                    last_ears_drawn = Some(ears);
+                }
+                frames += 1;
+                if frames == 1 {
+                    log_rss("after first frame");
+                }
+                stats.record(frame_start.elapsed(), busy);
             }
-            sevenpaws_platform::set_hit_regions(renderer.hit_regions());
-            sevenpaws_platform::set_head_hit_test(renderer.head_hit_test(anim));
-            last_presented = Some(drawn_pose(last_presented, &frame));
-            last_mouse_drawn = Some(mouse);
-            if frame.rebuild {
-                last_ears_drawn = Some(ears);
-            }
-            frames += 1;
-            if frames == 1 {
-                log_rss("after first frame");
-            }
-            stats.record(frame_start.elapsed(), busy);
         }
 
         // Busy frames run at 60 fps; a resting cat idles at ~18 fps and a
         // sleeping one at ~12 fps, as the reference schedules them.
-        let budget = if busy {
+        let budget = if !visible {
+            Duration::from_millis(120)
+        } else if busy {
             Duration::from_millis(16)
         } else if pose.is_asleep() {
             Duration::from_millis(85)
@@ -470,7 +490,7 @@ fn log_rss(stage: &str) {
     );
 }
 
-/// Frame-time percentiles plus idle RSS/CPU sampling for the metric run.
+/// Frame-time percentiles plus RSS, macOS physical footprint and CPU sampling.
 #[cfg(any(windows, target_os = "macos"))]
 struct FrameStats {
     frame_times: Vec<Duration>,
@@ -542,6 +562,13 @@ impl FrameStats {
             0.0
         };
         let rss_mb = metrics.working_set_bytes as f64 / (1024.0 * 1024.0);
+        #[cfg(target_os = "macos")]
+        let footprint = metrics.physical_footprint_bytes.map_or_else(
+            || " footprint=n/a".to_owned(),
+            |bytes| format!(" footprint={:.1}MB", bytes as f64 / (1024.0 * 1024.0)),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let footprint = "";
         let busy_share = if self.busy_frames + self.idle_frames > 0 {
             self.busy_frames as f64 / (self.busy_frames + self.idle_frames) as f64 * 100.0
         } else {
@@ -549,7 +576,7 @@ impl FrameStats {
         };
 
         println!(
-            "[7paws] metrics frames={frames} rss={rss_mb:.1}MB cpu={cpu_percent:.2}%              frame p50={:.1}ms p95={:.1}ms max={:.1}ms busy={busy_share:.0}%",
+            "[7paws] metrics frames={frames} rss={rss_mb:.1}MB{footprint} cpu={cpu_percent:.2}%              frame p50={:.1}ms p95={:.1}ms max={:.1}ms busy={busy_share:.0}%",
             percentile(0.50),
             percentile(0.95),
             percentile(1.0),

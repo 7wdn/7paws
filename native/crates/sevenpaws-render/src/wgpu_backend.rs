@@ -1,6 +1,5 @@
-//! wgpu backend (non-Windows for now): draws the scene offscreen and returns
-//! premultiplied BGRA pixels. Windows uses the D3D11 backend, whose fixed cost
-//! is about a sixth of wgpu's DX12 device.
+//! Metal presents directly to the overlay layer. Offscreen BGRA readback is
+//! reserved for screenshots and rendering probes.
 
 use bytemuck::{Pod, Zeroable};
 use sevenpaws_platform::head_pick::{HeadGeometry, HeadHitTest};
@@ -75,20 +74,59 @@ pub struct SceneRenderer {
     opacity: f32,
     white_outline: bool,
     backdrop: Option<[f32; 3]>,
-    color_texture: wgpu::Texture,
-    color_view: wgpu::TextureView,
+    offscreen: Option<Offscreen>,
+    #[cfg(target_os = "macos")]
+    surface: Option<MetalSurface>,
     depth_view: wgpu::TextureView,
     multisampled: Option<wgpu::TextureView>,
     samples: u32,
-    readback: wgpu::Buffer,
     hit_regions: Vec<[f32; 4]>,
     width: u32,
     height: u32,
+}
+
+struct Offscreen {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    readback: wgpu::Buffer,
     padded_row_bytes: u32,
+}
+
+#[cfg(target_os = "macos")]
+struct MetalSurface {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    instance: wgpu::Instance,
+    // Drop the surface before releasing its native layer.
+    layer: sevenpaws_platform::MetalLayer,
 }
 
 impl SceneRenderer {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        Self::new_inner(
+            width,
+            height,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn new_for_metal_layer(
+        layer: sevenpaws_platform::MetalLayer,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        sevenpaws_platform::with_metal_autorelease_pool(|| {
+            Self::new_inner(width, height, Some(layer))
+        })
+    }
+
+    fn new_inner(
+        width: u32,
+        height: u32,
+        #[cfg(target_os = "macos")] layer: Option<sevenpaws_platform::MetalLayer>,
+    ) -> Result<Self, String> {
         if width == 0 || height == 0 {
             return Err("render dimensions must be nonzero".into());
         }
@@ -101,10 +139,32 @@ impl SceneRenderer {
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let force_warp = std::env::var_os("SEVENPAWS_WARP").is_some();
+        #[cfg(target_os = "macos")]
+        let surface = layer
+            .as_ref()
+            .map(|layer| {
+                // The owned layer outlives this surface, including during shutdown.
+                unsafe {
+                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+                        layer.as_ptr(),
+                    ))
+                }
+                .map_err(|err| format!("cannot create Metal surface: {err}"))
+            })
+            .transpose()?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::default(),
+            power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: force_warp,
-            compatible_surface: None,
+            compatible_surface: {
+                #[cfg(target_os = "macos")]
+                {
+                    surface.as_ref()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            },
             apply_limit_buckets: false,
         }))
         .map_err(|err| format!("no wgpu adapter: {err}"))?;
@@ -128,6 +188,45 @@ impl SceneRenderer {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|err| format!("no wgpu device: {err}"))?;
+        #[cfg(target_os = "macos")]
+        let surface = match (surface, layer) {
+            (Some(surface), Some(layer)) => {
+                let caps = surface.get_capabilities(&adapter);
+                if !caps.formats.contains(&wgpu::TextureFormat::Bgra8Unorm)
+                    || !caps
+                        .alpha_modes
+                        .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+                {
+                    return Err(
+                        "the Metal surface does not support transparent BGRA presentation".into(),
+                    );
+                }
+                // Metal exposes transparency as PostMultiplied (opaque=false).
+                // Core Animation consumes the shader's premultiplied pixels.
+                let config = wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    color_space: wgpu::SurfaceColorSpace::Srgb,
+                    width,
+                    height,
+                    present_mode: wgpu::PresentMode::Fifo,
+                    desired_maximum_frame_latency: 1,
+                    alpha_mode: wgpu::CompositeAlphaMode::PostMultiplied,
+                    view_formats: vec![],
+                };
+                surface.configure(&device, &config);
+                println!(
+                    "[7paws] Metal direct presentation ({width}x{height}, two drawables, no CPU readback)"
+                );
+                Some(MetalSurface {
+                    surface,
+                    config,
+                    instance,
+                    layer,
+                })
+            }
+            _ => None,
+        };
         let coat = crate::coat::active();
         let scene = Scene::build(&coat);
         let static_head = crate::head_pick::geometry(
@@ -333,22 +432,6 @@ impl SceneRenderer {
         let pipeline = make_pipeline("scene-pipeline", None);
         let back_pipeline = make_pipeline("scene-back-pipeline", Some(wgpu::Face::Front));
 
-        let color_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scene-color"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: color_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
         let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("scene-depth"),
             size: wgpu::Extent3d {
@@ -365,13 +448,17 @@ impl SceneRenderer {
         });
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let padded_row_bytes = (width * 4).div_ceil(256) * 256;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene-readback"),
-            size: u64::from(padded_row_bytes) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let needs_readback = {
+            #[cfg(target_os = "macos")]
+            {
+                surface.is_none()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                true
+            }
+        };
+        let offscreen = needs_readback.then(|| Offscreen::new(&device, width, height));
 
         let composite = crate::wgpu_composite::Composite::new(&device, width, height);
         let multisampled = multisampled_view(&device, width, height, samples);
@@ -407,19 +494,19 @@ impl SceneRenderer {
             opacity: 1.0,
             white_outline: false,
             backdrop: None,
-            color_texture,
-            color_view,
+            offscreen,
+            #[cfg(target_os = "macos")]
+            surface,
             depth_view,
             multisampled,
             samples,
-            readback,
             hit_regions,
             width,
             height,
-            padded_row_bytes,
         })
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn new_for_window(_window: isize, width: u32, height: u32) -> Result<Self, String> {
         Self::new(width, height)
     }
@@ -488,17 +575,21 @@ impl SceneRenderer {
             return Err("render dimensions must be nonzero".into());
         }
         if (width, height) != (self.width, self.height) {
-            let (color, depth, readback, padded_row_bytes) =
-                targets(&self.device, width, height, self.samples);
-            self.color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
-            self.color_texture = color;
-            self.depth_view = depth;
+            if self.offscreen.is_some() {
+                self.offscreen = Some(Offscreen::new(&self.device, width, height));
+            }
+            self.depth_view = depth_view(&self.device, width, height, self.samples);
             self.multisampled = multisampled_view(&self.device, width, height, self.samples);
-            self.readback = readback;
-            self.padded_row_bytes = padded_row_bytes;
             self.composite.resize(&self.device, width, height);
             self.width = width;
             self.height = height;
+            #[cfg(target_os = "macos")]
+            if let Some(output) = &mut self.surface {
+                output.config.width = width;
+                output.config.height = height;
+                output.surface.configure(&self.device, &output.config);
+                println!("[7paws] Metal surface resized ({width}x{height})");
+            }
         }
         self.normal_scene = Scene::build(&crate::coat::active());
         self.static_head = crate::head_pick::geometry(
@@ -637,9 +728,120 @@ impl SceneRenderer {
             .collect();
     }
 
-    /// Renders one frame and returns tightly packed premultiplied BGRA pixels.
-    ///
+    /// Renders an offscreen screenshot with tightly packed premultiplied BGRA pixels.
     pub fn render(&mut self, frame: &crate::scene_render::Frame) -> Vec<u8> {
+        let output = self
+            .offscreen
+            .as_ref()
+            .expect("readback requires an offscreen renderer")
+            .view
+            .clone();
+        let mut encoder = self.draw(frame, &output);
+        let target = self.offscreen.as_ref().unwrap();
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &target.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(target.padded_row_bytes),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = target.readback.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        if !matches!(receiver.recv(), Ok(Ok(()))) {
+            eprintln!("[7paws] readback map failed");
+            return vec![0; (self.width * self.height * 4) as usize];
+        }
+        let data = match slice.get_mapped_range() {
+            Ok(data) => data,
+            Err(err) => {
+                eprintln!("[7paws] readback range unavailable: {err}");
+                return vec![0; (self.width * self.height * 4) as usize];
+            }
+        };
+        let pixels = readback::tight_rows(&data, self.width, self.height, target.padded_row_bytes);
+        drop(data);
+        target.readback.unmap();
+        pixels
+    }
+
+    /// Draws straight into the layer's drawable, without mapping pixels to the CPU.
+    #[cfg(target_os = "macos")]
+    pub fn present(&mut self, frame: &crate::scene_render::Frame) -> Result<bool, String> {
+        sevenpaws_platform::with_metal_autorelease_pool(|| self.present_inner(frame))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn present_inner(&mut self, frame: &crate::scene_render::Frame) -> Result<bool, String> {
+        let output = self
+            .surface
+            .as_mut()
+            .ok_or("presentation requires a Metal layer")?;
+        let drawable = match output.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
+                // Release the acquired drawable before reconfiguring the surface.
+                drop(texture);
+                output.surface.configure(&self.device, &output.config);
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                output.surface.configure(&self.device, &output.config);
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                // Keep the retained native layer alive through surface replacement.
+                output.surface = unsafe {
+                    output.instance.create_surface_unsafe(
+                        wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(output.layer.as_ptr()),
+                    )
+                }
+                .map_err(|err| format!("cannot restore Metal surface: {err}"))?;
+                output.surface.configure(&self.device, &output.config);
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err("Metal drawable validation failed".into());
+            }
+        };
+        let view = drawable
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let encoder = self.draw(frame, &view);
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(drawable);
+        Ok(true)
+    }
+
+    fn draw(
+        &mut self,
+        frame: &crate::scene_render::Frame,
+        output: &wgpu::TextureView,
+    ) -> wgpu::CommandEncoder {
         if let (Some(pose), Some(old), Some(new)) =
             (self.handoff_pose, &self.handoff_old, &self.handoff_new)
         {
@@ -783,7 +985,7 @@ impl SceneRenderer {
         self.composite.draw(
             &self.queue,
             &mut encoder,
-            &self.color_view,
+            output,
             if self.white_outline {
                 frame.chip_dpi
             } else {
@@ -802,7 +1004,7 @@ impl SceneRenderer {
                 labels.draw(
                     &self.queue,
                     &mut encoder,
-                    &self.color_view,
+                    output,
                     frame,
                     [self.width, self.height],
                     opacity,
@@ -810,54 +1012,7 @@ impl SceneRenderer {
             }
         }
 
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.color_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded_row_bytes),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit([encoder.finish()]);
-
-        let slice = self.readback.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
-        if !matches!(receiver.recv(), Ok(Ok(()))) {
-            eprintln!("[7paws] readback map failed");
-            return vec![0; (self.width * self.height * 4) as usize];
-        }
-
-        let data = match slice.get_mapped_range() {
-            Ok(data) => data,
-            Err(err) => {
-                eprintln!("[7paws] readback range unavailable: {err}");
-                return vec![0; (self.width * self.height * 4) as usize];
-            }
-        };
-        let pixels = readback::tight_rows(&data, self.width, self.height, self.padded_row_bytes);
-        drop(data);
-        self.readback.unmap();
-        pixels
+        encoder
     }
 }
 
@@ -983,44 +1138,56 @@ fn project_bounds(
     ]
 }
 
-fn targets(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    samples: u32,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::Buffer, u32) {
-    let desc = wgpu::TextureDescriptor {
-        label: Some("scene-color"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    };
-    let color = device.create_texture(&desc);
-    let depth = device
+impl Offscreen {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("screenshot-color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let padded_row_bytes = (width * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screenshot-readback"),
+            size: u64::from(padded_row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self {
+            texture,
+            view,
+            readback,
+            padded_row_bytes,
+        }
+    }
+}
+
+fn depth_view(device: &wgpu::Device, width: u32, height: u32, samples: u32) -> wgpu::TextureView {
+    device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("scene-depth"),
-            format: wgpu::TextureFormat::Depth32Float,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
             sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            ..desc
+            view_formats: &[],
         })
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let padded = (width * 4).div_ceil(256) * 256;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scene-readback"),
-        size: u64::from(padded) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    (color, depth, readback, padded)
+        .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 fn multisampled_view(
@@ -1183,8 +1350,14 @@ mod tests {
             rebuild: true,
         };
         let normal = renderer.render(&frame);
-        assert!(normal.chunks_exact(4).any(|pixel| pixel[3] == 255));
-        assert!(normal.chunks_exact(4).any(|pixel| pixel[3] == 0));
+        assert!(
+            normal
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] == 255)
+        );
+        assert!(normal.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 0));
         let rest_regions = renderer.hit_regions().to_vec();
         frame.anim.shear_x = -0.35;
         frame.face.lid = 1.0;
@@ -1202,10 +1375,16 @@ mod tests {
         renderer.set_white_outline(true).unwrap();
         renderer.set_opacity(0.4).unwrap();
         let faded = renderer.render(&frame);
-        assert!(faded.chunks_exact(4).all(|pixel| pixel[3] <= 103));
+        assert!(faded.as_chunks::<4>().0.iter().all(|pixel| pixel[3] <= 103));
         renderer.set_capture_background(Some(0x00ff00));
         let capture = renderer.render(&frame);
-        assert!(capture.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(
+            capture
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
         renderer.set_capture_background(None);
         let chips = [super::super::KeyChip {
             label: "A",

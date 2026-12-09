@@ -1,8 +1,5 @@
-//! Scene renderer: draws the static 65% keyboard + cat geometry offscreen and
-//! returns premultiplied BGRA pixels for the layered presenter.
-//!
-//! Windows uses the D3D11 backend (its fixed device cost is ~30 MB against
-//! D3D12's ~150 MB); other platforms use wgpu, which is where macOS will land.
+//! Scene renderer: native GPU presentation and offscreen screenshot support.
+//! Windows uses D3D11/DirectComposition; macOS uses a Metal layer via wgpu.
 
 #[cfg(windows)]
 #[path = "d3d11.rs"]

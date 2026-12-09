@@ -35,6 +35,14 @@ jobs:
         run: cargo test --workspace --locked --target ${{ matrix.target }}
       - name: Build and verify app and DMG
         run: bash scripts/package-native-macos.sh ${{ matrix.target }}
+      - name: Smoke test Metal presentation
+        run: bash scripts/test-native-macos-render.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-macos-render-smoke-${{ matrix.target }}
+          path: native/target/${{ matrix.target }}/render-smoke/
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: native-macos-${{ matrix.target }}

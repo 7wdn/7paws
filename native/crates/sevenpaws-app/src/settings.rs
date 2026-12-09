@@ -415,9 +415,20 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     super::log_rss("after overlay");
     let live = Arc::clone(&running);
     let touching = Arc::clone(&petting);
+    #[cfg(target_os = "macos")]
+    let layer = platform::metal_layer(window)?;
     let renderer = std::thread::spawn(move || {
         if std::env::var_os("SEVENPAWS_NO_RENDER").is_none() {
-            super::render_loop(window, &live, input, touching, scene, changes);
+            super::render_loop(
+                window,
+                #[cfg(target_os = "macos")]
+                layer,
+                &live,
+                input,
+                touching,
+                scene,
+                changes,
+            );
         }
     });
     let result = platform::run_desktop_loop(window, |tick| {
@@ -487,9 +498,10 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     });
     running.store(false, Ordering::Release);
     platform::close_reminder_bubble();
-    renderer
-        .join()
-        .map_err(|_| "render thread panicked".to_string())?;
+    let joined = renderer.join();
+    #[cfg(target_os = "macos")]
+    platform::finish_desktop();
+    joined.map_err(|_| "render thread panicked".to_string())?;
     drop(desktop.panel);
     println!("[7paws] pet closed");
     result
