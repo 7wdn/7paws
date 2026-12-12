@@ -11,7 +11,7 @@ use crate::scene::{self, Scene};
 use crate::texture::CoatTexture;
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct Vertex {
     position: [f32; 3],
     color: [f32; 3],
@@ -64,11 +64,12 @@ pub struct SceneRenderer {
     handoff_desk: Option<Scene>,
     handoff_pose: Option<super::HandoffPose>,
     dynamic: Option<GpuMesh>,
+    dynamic_cache: crate::dynamic_cache::DynamicCache,
     static_head: Arc<HeadGeometry>,
     dynamic_head: Arc<HeadGeometry>,
     tail_bounds: [f32; 6],
     mouse_bounds: [f32; 6],
-    composite: crate::wgpu_composite::Composite,
+    composite: Option<crate::wgpu_composite::Composite>,
     #[cfg(target_os = "macos")]
     labels: Option<Result<crate::wgpu_labels::Labels, String>>,
     opacity: f32,
@@ -180,21 +181,29 @@ impl SceneRenderer {
         .map_err(|err| format!("no wgpu adapter: {err}"))?;
         let info = adapter.get_info();
         println!("[7paws] wgpu adapter: {} ({:?})", info.name, info.backend);
-        let samples = if [
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureFormat::Depth32Float,
-        ]
-        .into_iter()
-        .all(|format| {
-            adapter
-                .get_texture_format_features(format)
-                .flags
-                .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
-        }) {
-            4
-        } else {
-            1
-        };
+        let requested_samples = crate::dynamic_cache::requested_samples();
+        let samples = [4, 2, 1]
+            .into_iter()
+            .find(|&count| {
+                count <= requested_samples
+                    && (count == 1
+                        || [
+                            wgpu::TextureFormat::Bgra8Unorm,
+                            wgpu::TextureFormat::Depth32Float,
+                        ]
+                        .into_iter()
+                        .all(|format| {
+                            adapter.get_texture_format_features(format).flags.contains(
+                                if count == 4 {
+                                    wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+                                } else {
+                                    wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2
+                                },
+                            )
+                        }))
+            })
+            .unwrap_or(1);
+        println!("[7paws] MSAA samples: {samples}");
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|err| format!("no wgpu device: {err}"))?;
@@ -471,7 +480,7 @@ impl SceneRenderer {
         };
         let offscreen = needs_readback.then(|| Offscreen::new(&device, width, height));
 
-        let composite = crate::wgpu_composite::Composite::new(&device, width, height);
+        let composite = None;
         let multisampled = multisampled_view(&device, width, height, samples);
         Ok(Self {
             device,
@@ -495,6 +504,7 @@ impl SceneRenderer {
             handoff_desk: None,
             handoff_pose: None,
             dynamic: None,
+            dynamic_cache: crate::dynamic_cache::DynamicCache::default(),
             static_head,
             dynamic_head: Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
             tail_bounds: crate::tail::bounds(),
@@ -573,6 +583,7 @@ impl SceneRenderer {
             self.handoff_new = None;
             self.handoff_desk = None;
             self.dynamic = None;
+            self.dynamic_cache = crate::dynamic_cache::DynamicCache::default();
             self.upload_scene(&self.normal_scene.clone());
             let maps = CoatTexture::new(&crate::coat::active());
             self.bind_maps(maps.size, &maps.layers);
@@ -591,7 +602,9 @@ impl SceneRenderer {
             }
             self.depth_view = depth_view(&self.device, width, height, self.samples);
             self.multisampled = multisampled_view(&self.device, width, height, self.samples);
-            self.composite.resize(&self.device, width, height);
+            if let Some(composite) = &mut self.composite {
+                composite.resize(&self.device, width, height);
+            }
             self.width = width;
             self.height = height;
             #[cfg(target_os = "macos")]
@@ -610,6 +623,7 @@ impl SceneRenderer {
             &self.normal_scene.back_indices,
         );
         self.dynamic = None;
+        self.dynamic_cache = crate::dynamic_cache::DynamicCache::default();
         self.upload_scene(&self.normal_scene.clone());
         if let Some(old) = &self.handoff_old {
             let new = crate::handoff::Snapshot::capture();
@@ -688,34 +702,38 @@ impl SceneRenderer {
         self.hit_regions = scene.hit_regions(scene::view_proj(self.width, self.height));
     }
 
-    fn update_dynamic(&mut self, scene: Scene, handoff: bool) {
-        let head_groups = if handoff {
-            scene
-                .groups
-                .iter()
-                .map(|g| {
-                    if *g == crate::handoff::NEW_HEAD || *g == crate::handoff::OLD_HEAD {
-                        scene::GROUP_HEAD
-                    } else {
-                        scene::GROUP_STATIC
-                    }
-                })
-                .collect::<Vec<_>>()
-        } else {
-            scene.groups.clone()
-        };
-        self.dynamic_head = crate::head_pick::geometry(
-            &scene.positions,
-            &head_groups,
-            &scene.indices,
-            &scene.back_indices,
-        );
+    fn update_dynamic(&mut self, scene: &Scene, handoff: bool, head_changed: bool) {
+        if head_changed {
+            let head_groups;
+            let groups = if handoff {
+                head_groups = scene
+                    .groups
+                    .iter()
+                    .map(|g| {
+                        if *g == crate::handoff::NEW_HEAD || *g == crate::handoff::OLD_HEAD {
+                            scene::GROUP_HEAD
+                        } else {
+                            scene::GROUP_STATIC
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                &head_groups
+            } else {
+                &scene.groups
+            };
+            self.dynamic_head = crate::head_pick::geometry(
+                &scene.positions,
+                groups,
+                &scene.indices,
+                &scene.back_indices,
+            );
+        }
         if handoff {
             self.hit_regions = scene.hit_regions(scene::view_proj(self.width, self.height));
         }
         match &mut self.dynamic {
-            Some(mesh) => mesh.update(&self.device, &self.queue, &scene),
-            None => self.dynamic = Some(GpuMesh::new(&self.device, &scene)),
+            Some(mesh) => mesh.update(&self.device, &self.queue, scene),
+            None => self.dynamic = Some(GpuMesh::new(&self.device, scene)),
         }
     }
 
@@ -875,38 +893,15 @@ impl SceneRenderer {
                 glam::Mat4::IDENTITY,
                 scene::GROUP_STATIC,
             );
-            self.update_dynamic(posed, true);
+            self.update_dynamic(&posed, true, true);
         } else if self.dynamic.is_none() || frame.rebuild {
-            let mut dynamic = crate::face::build(&frame.face, crate::face::head_matrix());
-            dynamic.extend(&crate::keys::build(scene::keys(), &frame.keys));
-            dynamic.extend(&crate::limbs::build(
-                &frame.paws,
-                frame.anim.shear_x,
-                frame.anim.fwd,
-                frame.anim.breath,
-                frame.anim.squat,
-                frame.anim.bounce,
-            ));
-            let tail = crate::tail::build(frame.tail);
-            self.tail_bounds = bounds(&tail.positions);
-            dynamic.extend(&tail);
-            dynamic.extend(&crate::ears::build(frame.ears));
-            let mouse = crate::mouse::build(frame.mouse);
-            self.mouse_bounds = bounds(&mouse.positions);
-            dynamic.extend(&mouse);
-            let count = dynamic.positions.len();
-            self.update_dynamic(
-                Scene {
-                    positions: dynamic.positions,
-                    colors: dynamic.colors,
-                    groups: dynamic.groups,
-                    indices: dynamic.indices,
-                    back_indices: dynamic.back_indices,
-                    coat_uvs: vec![crate::texture::UNTEXTURED; count],
-                    ..Default::default()
-                },
-                false,
-            );
+            let mut cache = std::mem::take(&mut self.dynamic_cache);
+            if cache.update(frame) || self.dynamic.is_none() {
+                self.tail_bounds = cache.tail_bounds();
+                self.mouse_bounds = cache.mouse_bounds();
+                self.update_dynamic(cache.scene(), false, cache.head_changed);
+            }
+            self.dynamic_cache = cache;
         }
         if self.handoff_pose.is_none() {
             self.update_hit_regions(frame);
@@ -923,6 +918,17 @@ impl SceneRenderer {
             )),
         );
 
+        let needs_composite = self.white_outline || self.opacity != 1.0 || self.backdrop.is_some();
+        if needs_composite && self.composite.is_none() {
+            self.composite = Some(crate::wgpu_composite::Composite::new(
+                &self.device,
+                self.width,
+                self.height,
+            ));
+        } else if !needs_composite {
+            self.composite = None;
+        }
+        let scene_output = self.composite.as_ref().map_or(output, |c| &c.source_view);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -932,26 +938,24 @@ impl SceneRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self
-                        .multisampled
-                        .as_ref()
-                        .unwrap_or(&self.composite.source_view),
+                    view: self.multisampled.as_ref().unwrap_or(scene_output),
                     depth_slice: None,
-                    resolve_target: self
-                        .multisampled
-                        .as_ref()
-                        .map(|_| &self.composite.source_view),
+                    resolve_target: self.multisampled.as_ref().map(|_| scene_output),
                     ops: wgpu::Operations {
                         // Transparent background: the desktop shows through.
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                        store: if self.multisampled.is_some() {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -993,18 +997,20 @@ impl SceneRenderer {
         } else {
             self.opacity
         };
-        self.composite.draw(
-            &self.queue,
-            &mut encoder,
-            output,
-            if self.white_outline {
-                frame.chip_dpi
-            } else {
-                0.0
-            },
-            opacity,
-            self.backdrop,
-        );
+        if let Some(composite) = &self.composite {
+            composite.draw(
+                &self.queue,
+                &mut encoder,
+                output,
+                if self.white_outline {
+                    frame.chip_dpi
+                } else {
+                    0.0
+                },
+                opacity,
+                self.backdrop,
+            );
+        }
         #[cfg(target_os = "macos")]
         if !frame.chips.is_empty() || frame.sleep_z.is_some() {
             let labels = self.labels.get_or_insert_with(|| {
@@ -1032,6 +1038,10 @@ struct GpuMesh {
     indices: wgpu::Buffer,
     front: u32,
     back: u32,
+    uploaded_vertices: Vec<Vertex>,
+    uploaded_indices: Vec<u32>,
+    vertices_scratch: Vec<Vertex>,
+    indices_scratch: Vec<u32>,
 }
 
 fn mesh_data(scene: &Scene) -> (Vec<Vertex>, Vec<u32>) {
@@ -1070,42 +1080,60 @@ impl GpuMesh {
             }),
             front: scene.indices.len() as u32,
             back: scene.back_indices.len() as u32,
+            uploaded_vertices: vertices,
+            uploaded_indices: indices,
+            vertices_scratch: Vec::new(),
+            indices_scratch: Vec::new(),
         }
     }
 
     fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
-        let (vertices, indices) = mesh_data(scene);
-        let vertex_bytes = bytemuck::cast_slice::<_, u8>(&vertices);
-        let index_bytes = bytemuck::cast_slice::<_, u8>(&indices);
+        let vertices = &mut self.vertices_scratch;
+        vertices.clear();
+        vertices.extend(
+            scene
+                .positions
+                .iter()
+                .zip(&scene.colors)
+                .zip(&scene.groups)
+                .zip(&scene.coat_uvs)
+                .map(|(((p, c), g), uv)| Vertex {
+                    position: *p,
+                    color: *c,
+                    group: *g,
+                    coat_uv: *uv,
+                }),
+        );
+        let indices = &mut self.indices_scratch;
+        indices.clear();
+        indices.extend_from_slice(&scene.indices);
+        indices.extend_from_slice(&scene.back_indices);
+        let vertex_bytes = bytemuck::cast_slice::<_, u8>(vertices);
+        let index_bytes = bytemuck::cast_slice::<_, u8>(indices);
         if vertex_bytes.len() as u64 > self.vertices.size()
             || index_bytes.len() as u64 > self.indices.size()
         {
             *self = Self::new(device, scene);
             return;
         }
-        queue.write_buffer(&self.vertices, 0, vertex_bytes);
-        queue.write_buffer(&self.indices, 0, index_bytes);
+        let changed = |i: usize| self.uploaded_vertices.get(i) != vertices.get(i);
+        if let Some(first) = (0..vertices.len()).find(|&i| changed(i)) {
+            let last = (first..vertices.len()).rfind(|&i| changed(i)).unwrap() + 1;
+            let stride = std::mem::size_of::<Vertex>();
+            queue.write_buffer(
+                &self.vertices,
+                (first * stride) as u64,
+                &vertex_bytes[first * stride..last * stride],
+            );
+        }
+        if *indices != self.uploaded_indices {
+            queue.write_buffer(&self.indices, 0, index_bytes);
+        }
+        std::mem::swap(&mut self.uploaded_vertices, &mut self.vertices_scratch);
+        std::mem::swap(&mut self.uploaded_indices, &mut self.indices_scratch);
         self.front = scene.indices.len() as u32;
         self.back = scene.back_indices.len() as u32;
     }
-}
-
-fn bounds(positions: &[[f32; 3]]) -> [f32; 6] {
-    let mut bounds = [
-        f32::INFINITY,
-        f32::INFINITY,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-    ];
-    for p in positions {
-        for i in 0..3 {
-            bounds[i] = bounds[i].min(p[i]);
-            bounds[i + 3] = bounds[i + 3].max(p[i]);
-        }
-    }
-    bounds
 }
 
 fn body_point(p: glam::Vec3, a: Anim) -> glam::Vec3 {
@@ -1361,6 +1389,7 @@ mod tests {
             rebuild: true,
         };
         let normal = renderer.render(&frame);
+        assert!(renderer.composite.is_none());
         assert!(
             normal
                 .as_chunks::<4>()
@@ -1386,6 +1415,7 @@ mod tests {
         renderer.set_white_outline(true).unwrap();
         renderer.set_opacity(0.4).unwrap();
         let faded = renderer.render(&frame);
+        assert!(renderer.composite.is_some());
         assert!(faded.as_chunks::<4>().0.iter().all(|pixel| pixel[3] <= 103));
         renderer.set_capture_background(Some(0x00ff00));
         let capture = renderer.render(&frame);
@@ -1410,5 +1440,9 @@ mod tests {
         assert_ne!(text, faded);
         renderer.reconfigure(650, 520).unwrap();
         assert_eq!(renderer.render(&frame).len(), 650 * 520 * 4);
+        renderer.set_white_outline(false).unwrap();
+        renderer.set_opacity(1.0).unwrap();
+        let _ = renderer.render(&frame);
+        assert!(renderer.composite.is_none());
     }
 }

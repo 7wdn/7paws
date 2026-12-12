@@ -10,6 +10,8 @@ mod key_chips;
 mod mouse_motion;
 #[cfg(any(windows, target_os = "macos", test))]
 mod petting;
+#[cfg(any(windows, target_os = "macos", test))]
+mod render_quality;
 #[cfg(any(windows, target_os = "macos"))]
 mod settings;
 #[cfg(any(windows, target_os = "macos"))]
@@ -77,6 +79,8 @@ fn render_loop(
     use std::time::{Duration, Instant};
 
     let mut settings = scene.settings;
+    let render_scale = render_quality::RenderScale::from_environment();
+    let (render_width, render_height) = render_scale.dimensions(window.width, window.height);
     let mut displayed = Appearance {
         id: settings.coat.clone(),
         custom: scene.cat,
@@ -91,8 +95,8 @@ fn render_loop(
     #[cfg(target_os = "macos")]
     let renderer = sevenpaws_render::scene_render::SceneRenderer::new_for_metal_layer(
         layer,
-        window.width,
-        window.height,
+        render_width,
+        render_height,
     );
     let mut renderer = match renderer {
         Ok(renderer) => renderer,
@@ -102,6 +106,12 @@ fn render_loop(
             return;
         }
     };
+    println!(
+        "[7paws] render size {render_width}x{render_height}, overlay {}x{}, render scale {}",
+        window.width,
+        window.height,
+        render_scale.factor(),
+    );
     log_rss("after renderer init");
     sevenpaws_platform::set_hit_regions(renderer.hit_regions());
     println!(
@@ -137,6 +147,7 @@ fn render_loop(
         pose.set_simulating(true);
     }
     let mut sim_tick: u64 = 0;
+    let mut next_sim = Instant::now();
     let mut purr = sevenpaws_audio::Purr::default();
     let mut handoff_sound = sevenpaws_audio::HandoffSound::default();
     let mut handoff = handoff::Handoff::<Appearance>::default();
@@ -182,7 +193,9 @@ fn render_loop(
             let desk_changed = layout_changed || settings.left_mouse != next.left_mouse;
             let (w, h) = settings::dimensions(&next);
             if desk_changed || cat_changed || (window.width, window.height) != (w, h) {
-                if let Err(err) = rebuild_appearance(&mut renderer, &next, &displayed, w, h) {
+                if let Err(err) =
+                    rebuild_appearance(&mut renderer, &next, &displayed, w, h, render_scale)
+                {
                     eprintln!("[7paws] scene reconfiguration failed: {err}");
                     sevenpaws_platform::close(window);
                     return;
@@ -238,6 +251,7 @@ fn render_loop(
                     &displayed,
                     window.width,
                     window.height,
+                    render_scale,
                 ) {
                     eprintln!("[7paws] hidden scene update failed: {err}");
                     sevenpaws_platform::close(window);
@@ -266,6 +280,7 @@ fn render_loop(
                             &displayed,
                             window.width,
                             window.height,
+                            render_scale,
                         ) {
                             eprintln!("[7paws] queued scene update failed: {err}");
                             sevenpaws_platform::close(window);
@@ -290,14 +305,15 @@ fn render_loop(
         if handing_off {
             pose.hold_handoff(frame_start);
         }
-        if simulate {
-            // ~6 keys/s alternating hands: the reference's steady typing load.
+        if simulate && frame_start >= next_sim {
+            // Keep the diagnostic typing cadence independent of rendered frames.
+            pose.simulate_key(
+                (sim_tick / 2).is_multiple_of(2),
+                sim_tick.is_multiple_of(2),
+                frame_start,
+            );
             sim_tick += 1;
-            if sim_tick.is_multiple_of(6) {
-                pose.simulate_key((sim_tick / 6).is_multiple_of(2), true, frame_start);
-            } else if sim_tick % 6 == 3 {
-                pose.simulate_key((sim_tick / 6).is_multiple_of(2), false, frame_start);
-            }
+            next_sim = frame_start + Duration::from_millis(80);
         }
         let got_input = pose.advance(window, &input, &mut anim, frame_start);
         if handing_off {
@@ -366,7 +382,7 @@ fn render_loop(
                 || got_input
                 || pose.keys_animating();
             if settings.white_outline || !pose.chips.frame.is_empty() || frame.sleep_z.is_some() {
-                frame.chip_dpi = sevenpaws_platform::window_scale(window);
+                frame.chip_dpi = sevenpaws_platform::window_scale(window) * render_scale.factor();
             }
             #[cfg(windows)]
             let _ = renderer.render(&frame);
@@ -410,7 +426,7 @@ fn render_loop(
         };
         let wait = budget.saturating_sub(frame_start.elapsed());
         if !wait.is_zero() {
-            if busy {
+            if !visible || busy {
                 std::thread::sleep(wait);
             } else {
                 // Idle: block until an event arrives or the slow tick elapses,
@@ -439,10 +455,12 @@ fn rebuild_appearance(
     appearance: &Appearance,
     width: u32,
     height: u32,
+    render_scale: render_quality::RenderScale,
 ) -> Result<(), String> {
     let mut displayed = settings.clone();
     displayed.coat = appearance.id.clone();
     select_scene(&displayed, appearance.custom.as_ref());
+    let (width, height) = render_scale.dimensions(width, height);
     renderer
         .reconfigure(width, height)
         .map_err(|err| err.to_string())
@@ -576,7 +594,7 @@ impl FrameStats {
         };
 
         println!(
-            "[7paws] metrics frames={frames} rss={rss_mb:.1}MB{footprint} cpu={cpu_percent:.2}%              frame p50={:.1}ms p95={:.1}ms max={:.1}ms busy={busy_share:.0}%",
+            "[7paws] metrics frames={frames} rss={rss_mb:.1}MB{footprint} cpu={cpu_percent:.2}%              frame p50={:.1}ms p95={:.1}ms max={:.1}ms busy={busy_share:.0}% interval={wall:.3}s",
             percentile(0.50),
             percentile(0.95),
             percentile(1.0),

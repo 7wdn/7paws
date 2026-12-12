@@ -15,6 +15,7 @@ use objc2_foundation::{
 
 use super::head_pick::HeadHitTest;
 use super::macos_geometry::DesktopCoordinates;
+use super::macos_schedule::{Activity, OUTSIDE_CLICK_DELAY, Schedule, pointer_interval};
 use sevenpaws_ui_protocol::{SETTINGS_SIZE, SettingsPlacement};
 
 #[repr(C)]
@@ -178,6 +179,7 @@ struct Card {
     label: Retained<AnyObject>,
     height: Cell<f64>,
     deadline: Option<Instant>,
+    position: Cell<Option<(f64, f64)>>,
 }
 
 struct Tray {
@@ -203,12 +205,30 @@ struct Desktop {
     locked: bool,
     retry: bool,
     buttons: [bool; 3],
+    ignores_mouse: bool,
+    pointer_dirty: bool,
+    cards_dirty: bool,
     gesture: Option<Gesture>,
     settings_pid: Option<u32>,
     outside_click: Option<Instant>,
     tray: Option<Tray>,
     reminder: Option<Card>,
     permission: Option<Card>,
+}
+
+impl Desktop {
+    fn activity(&self) -> Activity {
+        let visible = SNAPSHOT.lock().unwrap().visible;
+        Activity {
+            pointer_dirty: self.pointer_dirty,
+            cards_dirty: self.cards_dirty,
+            cards: visible && (self.permission.is_some() || self.reminder.is_some()),
+            topmost: visible && self.always_on_top,
+            retry: self.retry,
+            outside_click: self.outside_click,
+            reminder: self.reminder.as_ref().and_then(|card| card.deadline),
+        }
+    }
 }
 
 thread_local! {
@@ -376,6 +396,9 @@ pub fn create_overlay(
             locked: false,
             retry: false,
             buttons: [false; 3],
+            ignores_mouse: true,
+            pointer_dirty: true,
+            cards_dirty: true,
             gesture: None,
             settings_pid: None,
             outside_click: None,
@@ -436,6 +459,8 @@ pub fn show(_window: OverlayWindow) {
                 let _: () = msg_send![&state.window, orderFrontRegardless];
             }
             SNAPSHOT.lock().unwrap().visible = true;
+            state.pointer_dirty = true;
+            state.cards_dirty = true;
         }
     });
 }
@@ -453,6 +478,7 @@ pub fn hide(_window: OverlayWindow) {
             }
             state.gesture = None;
             SNAPSHOT.lock().unwrap().visible = false;
+            state.pointer_dirty = true;
         }
     });
     emit(OverlayEvent::Pet {
@@ -477,18 +503,25 @@ pub fn set_click_through_locked(_window: OverlayWindow, locked: bool) {
     DESKTOP.with(|state| {
         if let Some(state) = state.borrow_mut().as_mut() {
             state.locked = locked;
+            state.pointer_dirty = true;
         }
     });
 }
 
-fn move_window(state: &mut Desktop, x: i32, y: i32) {
+fn move_window(state: &mut Desktop, x: i32, y: i32) -> bool {
     let mut s = SNAPSHOT.lock().unwrap();
+    if (s.x, s.y) == (x, y) {
+        return false;
+    }
     let (cx, cy) = state.coordinates.cocoa_origin(x, y, s.height);
     unsafe {
         let _: () = msg_send![&state.window, setFrameOrigin: NSPoint::new(cx, cy)];
     }
     s.x = x;
     s.y = y;
+    state.pointer_dirty = true;
+    state.cards_dirty = true;
+    true
 }
 
 pub fn reset_overlay_position(_window: OverlayWindow) -> Result<(i32, i32), String> {
@@ -517,6 +550,8 @@ pub fn resize_overlay(_window: OverlayWindow, width: u32, height: u32) {
                 let _: () = msg_send![&state.metal_layer, setFrame: NSRect::new(NSPoint::new(0., 0.), size)];
             }
             *SNAPSHOT.lock().unwrap() = Snapshot { x, y, width, height, ..s };
+            state.pointer_dirty = true;
+            state.cards_dirty = true;
         }
     });
 }
@@ -533,7 +568,7 @@ pub fn close_after(window: OverlayWindow, seconds: u64) {
 }
 
 pub fn wake_desktop(_window: OverlayWindow) {
-    // The event loop checks worker messages at most 16 ms apart while visible.
+    // Worker messages are checked at the next adaptive pointer deadline.
 }
 
 pub fn set_panel_retry(_window: OverlayWindow, enabled: bool) {
@@ -823,6 +858,7 @@ fn card(text: &str) -> Card {
             label,
             height: Cell::new(240.),
             deadline: None,
+            position: Cell::new(None),
         };
         layout_card(&card);
         card
@@ -839,11 +875,11 @@ fn layout_card(card: &Card) {
     }
 }
 
-fn position_card(state: &Desktop, card: &Card) {
+fn position_card(state: &Desktop, card: &Card) -> bool {
     let pet: NSRect = unsafe { msg_send![&state.window, frame] };
     let screen: Option<Retained<AnyObject>> = unsafe { msg_send![&state.window, screen] };
     let Some(screen) = screen else {
-        return;
+        return false;
     };
     let work: NSRect = unsafe { msg_send![&screen, visibleFrame] };
     let height = card.height.get();
@@ -859,12 +895,19 @@ fn position_card(state: &Desktop, card: &Card) {
         work.origin.x,
         (work.origin.x + work.size.width - 248.).max(work.origin.x),
     );
+    let position = (x, y + height - 240.);
+    let moved = card.position.get() != Some(position);
     unsafe {
-        let _: () = msg_send![&card.window, setFrameOrigin: NSPoint::new(x, y + height - 240.)];
+        if moved {
+            let _: () =
+                msg_send![&card.window, setFrameOrigin: NSPoint::new(position.0, position.1)];
+            card.position.set(Some(position));
+        }
         let shown: bool = msg_send![&card.window, isVisible];
         if !shown {
             let _: () = msg_send![&card.window, orderFrontRegardless];
         }
+        moved || !shown
     }
 }
 
@@ -882,6 +925,7 @@ pub fn show_reminder_bubble(window: OverlayWindow, text: &str) -> Result<(), Str
             }
             position_card(state, &bubble);
             state.reminder = Some(bubble);
+            state.cards_dirty = true;
         }
     });
     Ok(())
@@ -906,10 +950,12 @@ pub fn set_input_permission_hint(_window: OverlayWindow, text: Option<&str>) {
                     let _: () = msg_send![&hint.label, setStringValue: &*NSString::from_str(text)];
                 }
                 layout_card(hint);
+                state.cards_dirty = true;
             } else if let Some(hint) = state.permission.take() {
                 unsafe {
                     let _: () = msg_send![&hint.window, close];
                 }
+                state.cards_dirty = true;
             }
         }
     });
@@ -930,38 +976,57 @@ fn pointer_target(u: f32, v: f32) -> Option<i8> {
         .then_some(0)
 }
 
-fn update_pointer(state: &mut Desktop) {
+fn update_pointer(state: &mut Desktop) -> (Duration, bool) {
     let cursor: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
     let (cx, cy) = state.coordinates.point(cursor.x, cursor.y);
     let s = *SNAPSHOT.lock().unwrap();
     let u = ((cx - s.x as f64) / s.width as f64) as f32;
     let v = ((cy - s.y as f64) / s.height as f64) as f32;
-    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
-    let unlocked = !state.locked || flags & (1 << 19) != 0;
-    let target = s.visible.then(|| pointer_target(u, v)).flatten();
-    let accepts = state.gesture.is_some() || (unlocked && target.is_some());
-    unsafe {
-        let _: () = msg_send![&state.window, setIgnoresMouseEvents: !accepts];
-    }
+    let unlocked = !state.locked || {
+        let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+        flags & (1 << 19) != 0
+    };
+    let target = (s.visible && unlocked)
+        .then(|| pointer_target(u, v))
+        .flatten();
+    let mut changed = false;
     let buttons: [bool; 3] =
         std::array::from_fn(|index| unsafe { CGEventSourceButtonState(0, index as u32) });
     for (index, pressed) in buttons.into_iter().enumerate() {
         if pressed != state.buttons[index] {
-            button(state, index, pressed, (cx, cy), target.filter(|_| unlocked));
+            button(state, index, pressed, (cx, cy), target);
+            changed = true;
         }
     }
     if let Some(gesture) = state.gesture
         && gesture.side == 0
         && state.buttons[0]
     {
-        move_window(
+        changed |= move_window(
             state,
             gesture.origin.0 + (cx - gesture.cursor.0).round() as i32,
             gesture.origin.1 + (cy - gesture.cursor.1).round() as i32,
         );
     }
+    let ignores = !(state.gesture.is_some() || target.is_some());
+    if state.ignores_mouse != ignores {
+        unsafe {
+            let _: () = msg_send![&state.window, setIgnoresMouseEvents: ignores];
+        }
+        state.ignores_mouse = ignores;
+        changed = true;
+    }
+    state.pointer_dirty = false;
+    let near = (-0.15..=1.15).contains(&u) && (-0.15..=1.15).contains(&v);
+    (
+        pointer_interval(s.visible, near, state.gesture.is_some()),
+        changed,
+    )
+}
+
+fn close_settings_after_outside_click(state: &mut Desktop, now: Instant) {
     if let Some(at) = state.outside_click
-        && at.elapsed() >= Duration::from_millis(160)
+        && now.duration_since(at) >= OUTSIDE_CLICK_DELAY
     {
         state.outside_click = None;
         if state.settings_pid.is_some_and(|pid| {
@@ -1062,6 +1127,7 @@ fn handle_event(state: &mut Desktop, event: &AnyObject) {
             )
             .filter(|_| unlocked);
             button(state, index, pressed, cursor, target);
+            state.pointer_dirty = true;
         }
     }
 }
@@ -1072,18 +1138,26 @@ pub fn run_desktop_loop(
 ) -> Result<(), String> {
     MainThreadMarker::new().ok_or("the AppKit event loop requires the main thread")?;
     let app = application();
-    let now = Instant::now();
-    let (mut settings, mut position, mut retry) = (now, now, now);
+    let mode = NSString::from_str("kCFRunLoopDefaultMode");
+    let mut schedule = Schedule::new(Instant::now());
     while !CLOSING.load(Ordering::Acquire) {
-        autoreleasepool(|_| {
-            let date: Retained<AnyObject> = unsafe {
-                msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: if SNAPSHOT.lock().unwrap().visible { 0.016f64 } else { 0.12f64 }]
-            };
+        let due = autoreleasepool(|_| {
+            let activity = DESKTOP.with(|desktop| {
+                desktop
+                    .borrow()
+                    .as_ref()
+                    .map(Desktop::activity)
+                    .unwrap_or_default()
+            });
+            let wait = schedule.wait(Instant::now(), activity).as_secs_f64();
+            let date: Retained<AnyObject> =
+                unsafe { msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: wait] };
             let event: Option<Retained<AnyObject>> = unsafe {
                 msg_send![&app,
                 nextEventMatchingMask: usize::MAX, untilDate: &*date,
-                inMode: &*NSString::from_str("kCFRunLoopDefaultMode"), dequeue: true]
+                inMode: &*mode, dequeue: true]
             };
+            let mut windows_changed = event.is_some();
             if let Some(event) = event {
                 DESKTOP.with(|desktop| {
                     if let Some(state) = desktop.borrow_mut().as_mut() {
@@ -1094,60 +1168,77 @@ pub fn run_desktop_loop(
                     let _: () = msg_send![&app, sendEvent: &*event];
                 }
             }
+            let now = Instant::now();
+            let activity = DESKTOP.with(|desktop| {
+                desktop
+                    .borrow()
+                    .as_ref()
+                    .map(Desktop::activity)
+                    .unwrap_or_default()
+            });
+            let due = schedule.take_due(now, activity);
             DESKTOP.with(|desktop| {
                 if let Some(state) = desktop.borrow_mut().as_mut() {
-                    update_pointer(state);
-                    if let Some(hint) = &state.permission
-                        && SNAPSHOT.lock().unwrap().visible
-                    {
-                        position_card(state, hint);
+                    if due.pointer {
+                        let (interval, changed) = update_pointer(state);
+                        schedule.pointer_after(now, interval);
+                        windows_changed |= changed;
                     }
-                    if let Some(reminder) = &state.reminder {
-                        position_card(state, reminder);
+                    close_settings_after_outside_click(state, now);
+                    if activity.cards && (due.cards || state.cards_dirty) {
+                        windows_changed |= state.cards_dirty;
+                        if let Some(hint) = &state.permission {
+                            windows_changed |= position_card(state, hint);
+                        }
+                        if let Some(reminder) = &state.reminder {
+                            windows_changed |= position_card(state, reminder);
+                        }
+                        state.cards_dirty = false;
                     }
-                    if state.always_on_top && SNAPSHOT.lock().unwrap().visible {
+                    if due.topmost {
                         unsafe {
                             let minimized: bool = msg_send![&state.window, isMiniaturized];
                             if minimized {
                                 let _: () =
                                     msg_send![&state.window, deminiaturize: None::<&AnyObject>];
+                                windows_changed = true;
                             }
                             let level: isize = msg_send![&state.window, level];
                             if level != 3 {
                                 let _: () = msg_send![&state.window, setLevel: 3isize];
+                                windows_changed = true;
                             }
                         }
                     }
                     if state
                         .reminder
                         .as_ref()
-                        .is_some_and(|r| r.deadline.is_some_and(|at| Instant::now() >= at))
+                        .is_some_and(|r| r.deadline.is_some_and(|at| now >= at))
                         && let Some(card) = state.reminder.take()
                     {
                         unsafe {
                             let _: () = msg_send![&card.window, close];
                         }
+                        windows_changed = true;
                     }
                 }
             });
-            unsafe {
-                let _: () = msg_send![&app, updateWindows];
+            if windows_changed {
+                unsafe {
+                    let _: () = msg_send![&app, updateWindows];
+                }
             }
+            due
         });
         step(LoopTick::Message);
-        if settings.elapsed() >= Duration::from_millis(400) {
-            settings = Instant::now();
+        if due.settings {
             step(LoopTick::Settings);
         }
-        if position.elapsed() >= Duration::from_millis(700) {
-            position = Instant::now();
+        if due.position {
             step(LoopTick::Position);
         }
-        if retry.elapsed() >= Duration::from_millis(20) {
-            retry = Instant::now();
-            if DESKTOP.with(|s| s.borrow().as_ref().is_some_and(|s| s.retry)) {
-                step(LoopTick::PanelRetry);
-            }
+        if due.retry {
+            step(LoopTick::PanelRetry);
         }
     }
     Ok(())

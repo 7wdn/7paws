@@ -3,6 +3,8 @@
 //! Everything is unlit flat colour; the shapes carry no normals or UVs yet.
 //! Index winding follows the reference geometry so front/back culling agrees.
 
+use std::sync::OnceLock;
+
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
@@ -282,6 +284,12 @@ pub fn sample_curve(
 pub fn tube(samples: &CurveSamples, ref_axis: [f64; 3], sides: usize, cap: usize) -> Mesh {
     let seg = samples.points.len() - 1;
     let rings = seg + 1 + cap;
+    static ANGLES: OnceLock<[(f64, f64); 14]> = OnceLock::new();
+    let common_angles = (sides == 14).then(|| {
+        ANGLES.get_or_init(|| {
+            std::array::from_fn(|k| (k as f64 / 14.0 * std::f64::consts::TAU).sin_cos())
+        })
+    });
     let mut positions = Vec::with_capacity(rings * sides);
     for r in 0..rings {
         let (point, tangent, radius) = if r <= seg {
@@ -317,8 +325,10 @@ pub fn tube(samples: &CurveSamples, ref_axis: [f64; 3], sides: usize, cap: usize
             tangent[0] * normal[1] - tangent[1] * normal[0],
         ];
         for k in 0..sides {
-            let angle = k as f64 / sides as f64 * std::f64::consts::TAU;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = common_angles.map_or_else(
+                || (k as f64 / sides as f64 * std::f64::consts::TAU).sin_cos(),
+                |angles| angles[k],
+            );
             let c = cos * radius;
             let d = sin * radius;
             positions.push([
@@ -329,6 +339,16 @@ pub fn tube(samples: &CurveSamples, ref_axis: [f64; 3], sides: usize, cap: usize
         }
     }
 
+    static INDICES: OnceLock<Vec<u32>> = OnceLock::new();
+    let indices = if rings == 54 && sides == 14 {
+        INDICES.get_or_init(|| tube_indices(rings, sides)).clone()
+    } else {
+        tube_indices(rings, sides)
+    };
+    Mesh { positions, indices }
+}
+
+fn tube_indices(rings: usize, sides: usize) -> Vec<u32> {
     let mut indices = Vec::with_capacity((rings - 1) * sides * 6);
     for r in 0..rings - 1 {
         for k in 0..sides {
@@ -339,7 +359,7 @@ pub fn tube(samples: &CurveSamples, ref_axis: [f64; 3], sides: usize, cap: usize
             indices.extend_from_slice(&[a, b, c, b, d, c]);
         }
     }
-    Mesh { positions, indices }
+    indices
 }
 
 /// Axis-aligned box centred on the origin, as `THREE.BoxGeometry`.

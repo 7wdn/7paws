@@ -5,6 +5,7 @@
 //! the dynamic mesh drawn after the static scene.
 
 use glam::{Mat4, Vec3};
+use std::sync::OnceLock;
 
 use crate::DynamicMesh;
 use crate::scene;
@@ -59,7 +60,7 @@ fn on_head(x: f64, y: f64, z: f64, lift: f64) -> [f32; 3] {
 
 struct Patch {
     points: Vec<[f32; 3]>,
-    indices: Vec<u32>,
+    indices: &'static [u32],
 }
 
 /// An ellipse wrapped onto the head surface, fanning out from a centre point.
@@ -86,9 +87,9 @@ fn fill_patch(cx: f64, cy: f64, rx: f64, ry: f64, turn: f64, lift: f64) -> Patch
     points.push(on_head(cx, cy, cz, lift));
     for r in 1..=RINGS {
         for k in 0..SEGMENTS {
-            let a = k as f64 / SEGMENTS as f64 * std::f64::consts::TAU;
-            let u = a.cos() * rx * r as f64 / RINGS as f64;
-            let v = a.sin() * ry * r as f64 / RINGS as f64;
+            let (circle_cos, circle_sin) = patch_angles()[k];
+            let u = circle_cos * rx * r as f64 / RINGS as f64;
+            let v = circle_sin * ry * r as f64 / RINGS as f64;
             let lx = u * cos - v * sin;
             let ly = u * sin + v * cos;
             points.push(on_head(
@@ -100,20 +101,40 @@ fn fill_patch(cx: f64, cy: f64, rx: f64, ry: f64, turn: f64, lift: f64) -> Patch
         }
     }
 
-    let mut indices = Vec::with_capacity(SEGMENTS * 3 + (RINGS - 1) * SEGMENTS * 6);
-    for k in 0..SEGMENTS {
-        indices.extend_from_slice(&[0, 1 + k as u32, 1 + ((k + 1) % SEGMENTS) as u32]);
+    Patch {
+        points,
+        indices: patch_indices(),
     }
-    for r in 0..RINGS - 1 {
+}
+
+fn patch_angles() -> &'static [(f64, f64); SEGMENTS] {
+    static ANGLES: OnceLock<[(f64, f64); SEGMENTS]> = OnceLock::new();
+    ANGLES.get_or_init(|| {
+        std::array::from_fn(|k| {
+            let angle = k as f64 / SEGMENTS as f64 * std::f64::consts::TAU;
+            (angle.cos(), angle.sin())
+        })
+    })
+}
+
+fn patch_indices() -> &'static [u32] {
+    static INDICES: OnceLock<Vec<u32>> = OnceLock::new();
+    INDICES.get_or_init(|| {
+        let mut indices = Vec::with_capacity(SEGMENTS * 3 + (RINGS - 1) * SEGMENTS * 6);
         for k in 0..SEGMENTS {
-            let a = 1 + (r * SEGMENTS + k) as u32;
-            let b = 1 + (r * SEGMENTS + (k + 1) % SEGMENTS) as u32;
-            let c = a + SEGMENTS as u32;
-            let d = b + SEGMENTS as u32;
-            indices.extend_from_slice(&[a, c, b, b, c, d]);
+            indices.extend_from_slice(&[0, 1 + k as u32, 1 + ((k + 1) % SEGMENTS) as u32]);
         }
-    }
-    Patch { points, indices }
+        for r in 0..RINGS - 1 {
+            for k in 0..SEGMENTS {
+                let a = 1 + (r * SEGMENTS + k) as u32;
+                let b = 1 + (r * SEGMENTS + (k + 1) % SEGMENTS) as u32;
+                let c = a + SEGMENTS as u32;
+                let d = b + SEGMENTS as u32;
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        indices
+    })
 }
 
 fn mix(a: f64, b: f64, t: f64) -> f64 {
@@ -134,7 +155,7 @@ fn push_patch(mesh: &mut DynamicMesh, patch: Patch, color: [f32; 3], head: Mat4)
         mesh.groups.push(scene::GROUP_HEAD);
     }
     for i in patch.indices {
-        mesh.indices.push(base + i);
+        mesh.indices.push(base + *i);
     }
 }
 
@@ -237,12 +258,13 @@ pub fn build(pose: &FacePose, head: Mat4) -> DynamicMesh {
 
     if pose.tongue > 0.01 {
         let k = pose.tongue as f64;
-        let ball = crate::geometry::uv_sphere(24, 16);
+        static BALL: OnceLock<crate::geometry::Mesh> = OnceLock::new();
+        let ball = BALL.get_or_init(|| crate::geometry::uv_sphere(24, 16));
         let wobble = (k * 6.0).sin() * 0.05;
         let at = head
             * Mat4::from_translation(Vec3::new(0.02, (-0.36 - 0.05 * k + wobble) as f32, 0.6))
             * Mat4::from_scale(Vec3::new(0.06, (0.085 + 0.03 * k) as f32, 0.04));
-        mesh.push(&ball, at, TONGUE, scene::GROUP_HEAD);
+        mesh.push(ball, at, TONGUE, scene::GROUP_HEAD);
     }
 
     mesh

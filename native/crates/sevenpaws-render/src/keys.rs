@@ -2,6 +2,7 @@
 //! colour, exactly like the reference's key animation.
 
 use glam::{Mat4, Vec3};
+use std::sync::OnceLock;
 
 use crate::DynamicMesh;
 use crate::geometry;
@@ -31,24 +32,62 @@ impl KeyPose<'_> {
 /// Builds every keycap for the current key state.
 pub fn build(keys: &[KeyDef], pose: &KeyPose) -> DynamicMesh {
     let mut mesh = DynamicMesh::default();
+    build_into(&mut mesh, keys, pose);
+    mesh
+}
+
+pub(crate) fn build_into(mesh: &mut DynamicMesh, keys: &[KeyDef], pose: &KeyPose) {
+    mesh.clear();
     let layout = crate::layout::active();
     let left_mouse = crate::layout::left_mouse();
     let hit_color = crate::coat::active().eye;
     for (index, key) in keys.iter().enumerate() {
         let down = pose.down.get(index).copied().unwrap_or(false);
         let glow = pose.glow.get(index).copied().unwrap_or(0.0);
-        let mut cap =
-            geometry::rounded_slab(key.width * 0.18 - 0.03, 1.0 * 0.18 - 0.03, 0.035, 0.09, 6);
-        for position in &mut cap.positions {
-            position[1] -= 0.045;
-        }
+        let uncached;
+        let cap = if let Some(cap) = keycap(key.width) {
+            cap
+        } else {
+            uncached = make_keycap(key.width);
+            &uncached
+        };
         let y = 0.145 - if down { PRESS_DEPTH } else { 0.0 };
         let x = layout.key_x(key.wx, left_mouse);
         let transform = Mat4::from_translation(Vec3::new(x as f32, y as f32, key.wz as f32));
         let color = lerp(key.base, hit_color, glow);
-        mesh.push(&cap, transform, color, scene::GROUP_STATIC);
+        mesh.push(cap, transform, color, scene::GROUP_STATIC);
     }
-    mesh
+}
+
+fn make_keycap(width: f64) -> geometry::Mesh {
+    let mut cap = geometry::rounded_slab(width * 0.18 - 0.03, 1.0 * 0.18 - 0.03, 0.035, 0.09, 6);
+    for position in &mut cap.positions {
+        position[1] -= 0.045;
+    }
+    cap
+}
+
+fn keycap(width: f64) -> Option<&'static geometry::Mesh> {
+    static CAPS: OnceLock<Vec<(f64, geometry::Mesh)>> = OnceLock::new();
+    let caps = CAPS.get_or_init(|| {
+        let mut widths: Vec<f64> = Vec::new();
+        for layout in [
+            crate::layout::LayoutId::K65,
+            crate::layout::LayoutId::K98,
+            crate::layout::LayoutId::K104,
+        ] {
+            for key in layout.keys() {
+                if !widths.contains(&key.width) {
+                    widths.push(key.width);
+                }
+            }
+        }
+        widths
+            .into_iter()
+            .map(|width| (width, make_keycap(width)))
+            .collect()
+    });
+    caps.iter().find(|(w, _)| *w == width).map(|(_, cap)| cap)
 }
 
 fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {

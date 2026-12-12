@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,8 @@ use core_foundation::{
     base::TCFType, boolean::CFBoolean, dictionary::CFDictionary, string::CFString,
 };
 
-use crate::macos_filter::{Filter, Raw};
+use crate::macos_capture::{self, CaptureSender};
+use crate::macos_filter::{Raw, physical_cursor};
 use crate::{InputSample, MouseButton};
 
 static STARTED: OnceLock<()> = OnceLock::new();
@@ -92,23 +93,14 @@ pub fn start(privacy: Arc<AtomicBool>) -> Result<Receiver<InputSample>, String> 
     STARTED
         .set(())
         .map_err(|_| "input already started".to_owned())?;
-    let (raw_tx, raw_rx) = mpsc::sync_channel(1024);
-    let (event_tx, event_rx) = mpsc::channel();
+    let (raw_tx, raw_rx) = macos_capture::channel();
+    let (event_tx, event_rx) = mpsc::sync_channel(1024);
     let alive = Arc::new(AtomicBool::new(true));
     let consumer_alive = Arc::clone(&alive);
     std::thread::Builder::new()
         .name("7paws-input-filter".into())
         .spawn(move || {
-            let mut filter = Filter::default();
-            while let Ok(raw) = raw_rx.recv() {
-                let now = Instant::now();
-                let scale = f64::from_bits(CURSOR_SCALE.load(Ordering::Relaxed));
-                if let Some(event) = filter.apply(raw, privacy.load(Ordering::Relaxed), scale, now)
-                    && event_tx.send(InputSample { event, at: now }).is_err()
-                {
-                    break;
-                }
-            }
+            macos_capture::filter_events(raw_rx, event_tx, &privacy);
             consumer_alive.store(false, Ordering::Release);
         })
         .map_err(|error| error.to_string())?;
@@ -123,11 +115,11 @@ pub fn start(privacy: Arc<AtomicBool>) -> Result<Receiver<InputSample>, String> 
 }
 
 struct Context {
-    sender: SyncSender<Raw>,
+    sender: CaptureSender,
     disabled: Cell<bool>,
 }
 
-fn run_tap(sender: SyncSender<Raw>, alive: &AtomicBool) {
+fn run_tap(sender: CaptureSender, alive: &AtomicBool) {
     let context = Context {
         sender,
         disabled: Cell::new(false),
@@ -227,10 +219,8 @@ unsafe extern "C" fn callback(
         }
         5 | 6 | 7 | 27 => {
             let point = unsafe { CGEventGetLocation(event) };
-            Some(Raw::Mouse {
-                x: point.x,
-                y: point.y,
-            })
+            let scale = f64::from_bits(CURSOR_SCALE.load(Ordering::Relaxed));
+            physical_cursor(point.x, point.y, scale).map(|(x, y)| Raw::Mouse { x, y })
         }
         1 | 2 => Some(Raw::Button(MouseButton::Left, kind == 1)),
         3 | 4 => Some(Raw::Button(MouseButton::Right, kind == 3)),
@@ -243,7 +233,7 @@ unsafe extern "C" fn callback(
         _ => None,
     };
     if let Some(raw) = raw {
-        let _ = context.sender.try_send(raw);
+        context.sender.push(raw, Instant::now());
     }
     event
 }

@@ -2,6 +2,7 @@
 //! flashes when its button is pressed.
 
 use glam::{Mat4, Vec3};
+use std::sync::OnceLock;
 
 use crate::DynamicMesh;
 use crate::geometry;
@@ -80,9 +81,10 @@ pub fn build(pose: MousePose) -> DynamicMesh {
     let roll = pose.wheel.abs();
     let mut mesh = DynamicMesh::default();
 
-    let ball = geometry::uv_sphere(24, 16);
+    static BALL: OnceLock<geometry::Mesh> = OnceLock::new();
+    let ball = BALL.get_or_init(|| geometry::uv_sphere(24, 16));
     mesh.push(
-        &ball,
+        ball,
         at * Mat4::from_translation(Vec3::new(0.0, 0.1, 0.0))
             * Mat4::from_scale(Vec3::new(0.21, 0.126, 0.36)),
         if pose.pressed {
@@ -93,7 +95,7 @@ pub fn build(pose: MousePose) -> DynamicMesh {
         GROUP_STATIC,
     );
     mesh.push_back(
-        &ball,
+        ball,
         at * Mat4::from_translation(Vec3::new(0.0, 0.1, 0.0))
             * Mat4::from_scale(Vec3::new(0.231, 0.141, 0.381)),
         INK,

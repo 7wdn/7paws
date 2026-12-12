@@ -20,16 +20,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
 
 use super::Anim;
 use crate::coat::Coat;
-use crate::ears;
-use crate::face;
 use crate::key_chip_draw::KeyChipDraw;
 use crate::keys;
-use crate::limbs;
 use crate::mouse;
 use crate::readback;
 use crate::scene::{self, Scene};
+#[cfg(test)]
 use crate::tail;
-use crate::texture::{CoatTexture, UNTEXTURED};
+use crate::texture::CoatTexture;
+#[cfg(test)]
+use crate::texture::UNTEXTURED;
 use crate::white_outline::{OutlineSource, WhiteOutline};
 
 const SHADER: &str = r#"
@@ -181,6 +181,10 @@ pub struct SceneRenderer {
     face_index_capacity: u32,
     dyn_front_count: u32,
     dyn_back_count: u32,
+    dynamic_cache: crate::dynamic_cache::DynamicCache,
+    vertices_scratch: Vec<Vertex>,
+    indices_scratch: Vec<u32>,
+    uploaded_indices: Vec<u32>,
     dynamic_head: Arc<HeadGeometry>,
     handoff_old: Option<crate::handoff::Snapshot>,
     handoff_new: Option<crate::handoff::Snapshot>,
@@ -228,9 +232,15 @@ fn sample_count(device: &ID3D11Device) -> u32 {
         if support & required != required {
             return 1;
         }
-        [4, 2]
+        [4, 2, 1]
             .into_iter()
             .find(|&count| {
+                if count > crate::dynamic_cache::requested_samples() {
+                    return false;
+                }
+                if count == 1 {
+                    return true;
+                }
                 [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT]
                     .into_iter()
                     .all(|format| {
@@ -531,6 +541,7 @@ impl SceneRenderer {
             );
 
             let samples = sample_count(&device);
+            println!("[7paws] MSAA samples: {samples}");
             let multisampled = (samples > 1)
                 .then(|| ColorTarget::new(&device, width, height, samples))
                 .transpose()?;
@@ -683,6 +694,10 @@ impl SceneRenderer {
                 face_index_capacity: 0,
                 dyn_front_count: 0,
                 dyn_back_count: 0,
+                dynamic_cache: crate::dynamic_cache::DynamicCache::default(),
+                vertices_scratch: Vec::new(),
+                indices_scratch: Vec::new(),
+                uploaded_indices: Vec::new(),
                 dynamic_head: Arc::new(HeadGeometry::new(Vec::new(), Vec::new())),
                 handoff_old: None,
                 handoff_new: None,
@@ -781,6 +796,7 @@ impl SceneRenderer {
         // Reuse dynamic buffer capacity, but force an upload on the next frame.
         self.dyn_front_count = 0;
         self.dyn_back_count = 0;
+        self.dynamic_cache = crate::dynamic_cache::DynamicCache::default();
         Ok(())
     }
 
@@ -798,6 +814,7 @@ impl SceneRenderer {
             self.handoff_regions.clear();
             self.dyn_front_count = 0;
             self.dyn_back_count = 0;
+            self.dynamic_cache = crate::dynamic_cache::DynamicCache::default();
             if let Err(err) = bind_coat(&self.device, &self.context, &crate::coat::active()) {
                 eprintln!("[7paws] cannot restore coat: {err}");
             }
@@ -1051,33 +1068,29 @@ impl SceneRenderer {
     /// (group CAT, lean) and keycaps (static group). `false` when there is
     /// nothing to draw.
     unsafe fn upload_dynamic(&mut self, frame: &crate::scene_render::Frame) -> bool {
+        let mut cache = std::mem::take(&mut self.dynamic_cache);
+        let uploaded = unsafe { self.upload_dynamic_cached(frame, &mut cache) };
+        self.dynamic_cache = cache;
+        uploaded
+    }
+
+    unsafe fn upload_dynamic_cached(
+        &mut self,
+        frame: &crate::scene_render::Frame,
+        cache: &mut crate::dynamic_cache::DynamicCache,
+    ) -> bool {
         use windows::Win32::Graphics::Direct3D11::*;
         let active = self.handoff_pose.is_some();
-        let mut dynamic = if active {
-            crate::DynamicMesh::default()
-        } else {
-            face::build(&frame.face, face::head_matrix())
-        };
-        dynamic.extend(&keys::build(scene::keys(), &frame.keys));
-        if !active {
-            dynamic.extend(&limbs::build(
-                &frame.paws,
-                frame.anim.shear_x,
-                frame.anim.fwd,
-                frame.anim.breath,
-                frame.anim.squat,
-                frame.anim.bounce,
-            ));
-            dynamic.extend(&tail::build(frame.tail));
-            dynamic.extend(&ears::build(frame.ears));
+        if !active && !cache.update(frame) && (self.dyn_front_count > 0 || self.dyn_back_count > 0)
+        {
+            return true;
         }
-        dynamic.extend(&mouse::build(frame.mouse));
-        if dynamic.is_empty() {
-            return false;
-        }
+        let handoff_scene;
         let dynamic = if let (Some(pose), Some(old), Some(new)) =
             (self.handoff_pose, &self.handoff_old, &self.handoff_new)
         {
+            let mut dynamic = keys::build(scene::keys(), &frame.keys);
+            dynamic.extend(&mouse::build(frame.mouse));
             let mut posed = crate::handoff::build(old, new, pose);
             self.handoff_regions = posed.hit_regions(scene::view_proj(self.width, self.height));
             crate::handoff::append_dynamic(
@@ -1086,33 +1099,30 @@ impl SceneRenderer {
                 glam::Mat4::IDENTITY,
                 scene::GROUP_STATIC,
             );
-            posed
+            handoff_scene = posed;
+            &handoff_scene
         } else {
-            let count = dynamic.positions.len();
-            Scene {
-                positions: dynamic.positions,
-                colors: dynamic.colors,
-                groups: dynamic.groups,
-                indices: dynamic.indices,
-                back_indices: dynamic.back_indices,
-                coat_uvs: vec![UNTEXTURED; count],
-                ..Default::default()
-            }
+            cache.scene()
         };
-        let vertices: Vec<Vertex> = dynamic
-            .positions
-            .iter()
-            .zip(&dynamic.colors)
-            .zip(&dynamic.groups)
-            .zip(&dynamic.coat_uvs)
-            .map(|(((position, color), group), uv)| Vertex {
-                position: *position,
-                color: *color,
-                group: *group,
-                coat_uv: *uv,
-            })
-            .collect();
-        let mut indices = dynamic.indices.clone();
+        let vertices = &mut self.vertices_scratch;
+        vertices.clear();
+        vertices.extend(
+            dynamic
+                .positions
+                .iter()
+                .zip(&dynamic.colors)
+                .zip(&dynamic.groups)
+                .zip(&dynamic.coat_uvs)
+                .map(|(((position, color), group), uv)| Vertex {
+                    position: *position,
+                    color: *color,
+                    group: *group,
+                    coat_uv: *uv,
+                }),
+        );
+        let indices = &mut self.indices_scratch;
+        indices.clear();
+        indices.extend_from_slice(&dynamic.indices);
         let front_count = indices.len() as u32;
         indices.extend_from_slice(&dynamic.back_indices);
         let vertex_bytes = std::mem::size_of_val(vertices.as_slice()) as u32;
@@ -1177,43 +1187,51 @@ impl SceneRenderer {
             );
             self.context.Unmap(vb, 0);
 
-            if self
-                .context
-                .Map(ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .is_err()
-            {
-                return false;
+            if recreate || *indices != self.uploaded_indices {
+                if self
+                    .context
+                    .Map(ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .is_err()
+                {
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(
+                    indices.as_ptr() as *const u8,
+                    mapped.pData as *mut u8,
+                    index_bytes as usize,
+                );
+                self.context.Unmap(ib, 0);
+                self.uploaded_indices.clear();
+                self.uploaded_indices.extend_from_slice(indices);
             }
-            std::ptr::copy_nonoverlapping(
-                indices.as_ptr() as *const u8,
-                mapped.pData as *mut u8,
-                index_bytes as usize,
-            );
-            self.context.Unmap(ib, 0);
             self.dyn_front_count = front_count;
             self.dyn_back_count = indices.len() as u32 - front_count;
         }
-        let groups = if active {
-            dynamic
-                .groups
-                .iter()
-                .map(|g| {
-                    if *g == crate::handoff::NEW_HEAD || *g == crate::handoff::OLD_HEAD {
-                        scene::GROUP_HEAD
-                    } else {
-                        scene::GROUP_STATIC
-                    }
-                })
-                .collect()
-        } else {
-            dynamic.groups
-        };
-        self.dynamic_head = crate::head_pick::geometry(
-            &dynamic.positions,
-            &groups,
-            &dynamic.indices,
-            &dynamic.back_indices,
-        );
+        if active || cache.head_changed {
+            let handoff_groups;
+            let groups = if active {
+                handoff_groups = dynamic
+                    .groups
+                    .iter()
+                    .map(|g| {
+                        if *g == crate::handoff::NEW_HEAD || *g == crate::handoff::OLD_HEAD {
+                            scene::GROUP_HEAD
+                        } else {
+                            scene::GROUP_STATIC
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                &handoff_groups
+            } else {
+                &dynamic.groups
+            };
+            self.dynamic_head = crate::head_pick::geometry(
+                &dynamic.positions,
+                groups,
+                &dynamic.indices,
+                &dynamic.back_indices,
+            );
+        }
         true
     }
 }

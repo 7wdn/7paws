@@ -6,6 +6,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod coat;
+mod dynamic_cache;
 pub mod ears;
 pub mod face;
 mod geometry;
@@ -89,6 +90,14 @@ pub struct DynamicMesh {
 }
 
 impl DynamicMesh {
+    pub(crate) fn clear(&mut self) {
+        self.positions.clear();
+        self.colors.clear();
+        self.groups.clear();
+        self.indices.clear();
+        self.back_indices.clear();
+    }
+
     pub fn push(&mut self, mesh: &geometry::Mesh, transform: Mat4, color: [f32; 3], group: u32) {
         let base = self.positions.len() as u32;
         for p in &mesh.positions {

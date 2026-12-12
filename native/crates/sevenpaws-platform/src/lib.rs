@@ -35,6 +35,8 @@ pub mod startup;
 
 #[cfg(any(target_os = "macos", test))]
 mod macos_geometry;
+#[cfg(any(target_os = "macos", test))]
+mod macos_schedule;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod stub;

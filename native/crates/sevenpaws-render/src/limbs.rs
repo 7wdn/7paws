@@ -6,6 +6,7 @@
 //! paw inside a dark rim.
 
 use glam::{Mat4, Vec3};
+use std::sync::OnceLock;
 
 use crate::DynamicMesh;
 use crate::geometry;
@@ -53,7 +54,22 @@ pub fn build(
     bounce: f32,
 ) -> DynamicMesh {
     let mut mesh = DynamicMesh::default();
-    let ball = geometry::uv_sphere(40, 28);
+    build_into(&mut mesh, pose, shear_x, fwd, breath, squat, bounce);
+    mesh
+}
+
+pub(crate) fn build_into(
+    mesh: &mut DynamicMesh,
+    pose: &PawPose,
+    shear_x: f32,
+    fwd: f32,
+    breath: f32,
+    squat: f32,
+    bounce: f32,
+) {
+    mesh.clear();
+    static BALL: OnceLock<geometry::Mesh> = OnceLock::new();
+    let ball = BALL.get_or_init(|| geometry::uv_sphere(40, 28));
     for (side, paw) in [(-1.0f64, pose.left), (1.0, pose.right)] {
         let shoulder = shoulder_of(
             side,
@@ -63,9 +79,8 @@ pub fn build(
             squat as f64,
             bounce as f64,
         );
-        draw_limb(&mut mesh, &ball, side, shoulder, paw);
+        draw_limb(mesh, ball, side, shoulder, paw);
     }
-    mesh
 }
 
 /// Shoulder after the body shear (the reference's `shoulderW`).

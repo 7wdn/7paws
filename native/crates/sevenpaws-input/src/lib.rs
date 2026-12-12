@@ -5,6 +5,8 @@ pub mod keymap;
 #[cfg(any(target_os = "macos", test))]
 mod keymap_macos;
 #[cfg(any(target_os = "macos", test))]
+mod macos_capture;
+#[cfg(any(target_os = "macos", test))]
 mod macos_filter;
 
 #[cfg(target_os = "macos")]
