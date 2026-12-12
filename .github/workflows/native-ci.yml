@@ -2,9 +2,9 @@ name: Native CI
 
 on:
   push:
-    branches: [main, feat-native-rewrite]
+    branches: [main]
   pull_request:
-    branches: [main, feat-native-rewrite]
+    branches: [main]
   workflow_dispatch:
 
 jobs:
