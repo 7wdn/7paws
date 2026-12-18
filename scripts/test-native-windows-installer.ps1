@@ -18,8 +18,8 @@ $ErrorActionPreference = "Stop"
 $installer = (Resolve-Path -LiteralPath $Installer).Path
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\7paws Native"
 $appKey = "HKCU:\Software\7paws Native"
-$startMenuLink = Join-Path ([Environment]::GetFolderPath("Programs")) "7paws Native.lnk"
-$desktopLink = Join-Path ([Environment]::GetFolderPath("Desktop")) "7paws Native.lnk"
+$startMenuLink = Join-Path ([Environment]::GetFolderPath("Programs")) "7paws.lnk"
+$desktopLink = Join-Path ([Environment]::GetFolderPath("Desktop")) "7paws.lnk"
 
 if (Test-Path -LiteralPath $uninstallKey) {
     throw "A 7paws uninstall entry already exists; refusing to overwrite a real installation during the smoke test."
@@ -113,7 +113,7 @@ try {
     Assert-PeMachine -Path (Join-Path $installDir "7paws-settings.exe") -Expected $expectedMachine
 
     $registration = Get-ItemProperty -LiteralPath $uninstallKey
-    if ($registration.DisplayName -ne "7paws Native") {
+    if ($registration.DisplayName -ne "7paws") {
         throw "Unexpected DisplayName: $($registration.DisplayName)"
     }
     if ($registration.DisplayVersion -ne $Version) {

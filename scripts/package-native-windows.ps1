@@ -106,7 +106,7 @@ if (-not (Test-Path -LiteralPath $Makensis -PathType Leaf)) {
     throw "makensis.exe was not found. Install NSIS or pass -Makensis <path>."
 }
 
-$output = Join-Path $outputDir "7paws_${version}_${Arch}-native-setup.exe"
+$output = Join-Path $outputDir "7paws_${version}_${Arch}-gpui-setup.exe"
 $versionParts = $version.Split(".")
 $versionQuad = "$($versionParts[0]).$($versionParts[1]).$($versionParts[2]).0"
 

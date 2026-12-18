@@ -66,7 +66,7 @@ fn latest_native(value: &Value) -> Result<String, CheckError> {
                 asset
                     .get("name")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| name.contains("-native"))
+                    .is_some_and(|name| name.contains("-gpui") || name.contains("-native"))
             });
             has_native_asset.then_some(tag)
         })
@@ -207,6 +207,23 @@ mod tests {
         })
         .unwrap();
         assert!(!status.newer);
+    }
+
+    #[test]
+    fn gpui_installers_and_portable_bundles_are_selected_over_tauri_releases() {
+        for asset in [
+            "7paws_0.6.0_x64-gpui-setup.exe",
+            "7paws_0.6.0_arm64-gpui-portable.zip",
+        ] {
+            let releases = json!([
+                {"tag_name":"v0.5.0","assets":[{"name":"7paws_0.5.0_x64-native-setup.exe"}]},
+                {"tag_name":"v0.6.0-gpui.1","assets":[{"name":asset}]},
+                {"tag_name":"v0.9.0","assets":[{"name":"7paws_0.9.0_x64-setup.exe"}]}
+            ]);
+            let status = check_with("0.5.0", TIMEOUT, |_| Ok(releases)).unwrap();
+            assert_eq!(status.latest, "v0.6.0-gpui.1");
+            assert!(status.newer);
+        }
     }
 
     #[test]

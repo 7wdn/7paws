@@ -5,6 +5,7 @@ ManifestDPIAwareness PerMonitorV2
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "Win\COM.nsh"
 !include "Win\RestartManager.nsh"
 
 !ifndef VERSION
@@ -29,10 +30,11 @@ ManifestDPIAwareness PerMonitorV2
   !error "LICENSE_PATH is required"
 !endif
 
-!define APP_NAME "7paws Native"
+!define APP_NAME "7paws"
 !define PUBLISHER "7wdn"
 !define MAIN_EXE "7paws.exe"
 !define SETTINGS_EXE "7paws-settings.exe"
+; Keep the installer registry keys stable for upgrades.
 !define APP_REG_KEY "Software\7paws Native"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\7paws Native"
 
@@ -41,6 +43,7 @@ Var NoShortcuts
 Name "${APP_NAME}"
 OutFile "${OUTPUT_PATH}"
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
+InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
@@ -64,7 +67,6 @@ VIAddVersionKey "CompanyName" "${PUBLISHER}"
 !define MUI_FINISHPAGE_RUN_FUNCTION RunApplication
 !define MUI_FINISHPAGE_SHOWREADME
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "$(DesktopShortcut)"
-!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "$(UninstallConfirmText)"
 
@@ -144,6 +146,50 @@ FunctionEnd
 !insertmacro EnsureApplicationsClosed install EnsureApplicationsClosed "$(AppRunning)"
 !insertmacro EnsureApplicationsClosed uninstall un.EnsureApplicationsClosed "$(AppRunningUninstall)"
 
+!macro IsApplicationShortcut shortcut result
+  Push $0
+  Push $1
+  Push $2
+  Push $4
+  StrCpy ${result} 0
+  StrCpy $0 0
+  StrCpy $1 0
+  StrCpy $2 ""
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ".r4"
+  ${If} $4 == 0
+  ${AndIf} $0 P<> 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}", .r1).r4'
+    ${If} $4 == 0
+    ${AndIf} $1 P<> 0
+      ${IPersistFile::Load} $1 '("${shortcut}", ${STGM_READ}).r4'
+      ${If} $4 == 0
+        ${IShellLink::GetPath} $0 '(.r2, ${NSIS_MAX_STRLEN}, 0, 4).r4'
+        ${If} $4 == 0
+        ${AndIf} $2 == "$INSTDIR\${MAIN_EXE}"
+          StrCpy ${result} 1
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ${If} $1 P<> 0
+    ${IUnknown::Release} $1 ""
+  ${EndIf}
+  ${If} $0 P<> 0
+    ${IUnknown::Release} $0 ""
+  ${EndIf}
+  Pop $4
+  Pop $2
+  Pop $1
+  Pop $0
+!macroend
+
+!macro DeleteApplicationShortcut shortcut
+  !insertmacro IsApplicationShortcut "${shortcut}" $R8
+  ${If} $R8 == 1
+    Delete "${shortcut}"
+  ${EndIf}
+!macroend
+
 Function .onInit
   SetShellVarContext current
   ${GetOptions} $CMDLINE "/NO_SHORTCUTS" $R0
@@ -201,7 +247,7 @@ FunctionEnd
 
 Function CreateDesktopShortcut
   ${If} $NoShortcuts != 1
-    CreateShortcut "$DESKTOP\7paws Native.lnk" "$INSTDIR\${MAIN_EXE}" "" "$INSTDIR\${MAIN_EXE}" 0 SW_SHOWNORMAL "" "7paws Native desktop pet"
+    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${MAIN_EXE}" "" "$INSTDIR\${MAIN_EXE}" 0 SW_SHOWNORMAL "" "7paws desktop pet"
   ${EndIf}
 FunctionEnd
 
@@ -210,8 +256,7 @@ Section "Install"
   SetShellVarContext current
   Call EnsureApplicationsClosed
 
-  ; This is a separate native product, so a stale or half-removed native
-  ; installation can be replaced without touching the legacy package.
+  ; Replace stale files from the previous installation.
   RMDir /r "$INSTDIR"
   CreateDirectory "$INSTDIR"
   SetOutPath "$INSTDIR"
@@ -223,7 +268,13 @@ Section "Install"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ${If} $NoShortcuts != 1
-    CreateShortcut "$SMPROGRAMS\7paws Native.lnk" "$INSTDIR\${MAIN_EXE}" "" "$INSTDIR\${MAIN_EXE}" 0 SW_SHOWNORMAL "" "7paws Native desktop pet"
+    !insertmacro DeleteApplicationShortcut "$SMPROGRAMS\7paws Native.lnk"
+    CreateShortcut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${MAIN_EXE}" "" "$INSTDIR\${MAIN_EXE}" 0 SW_SHOWNORMAL "" "7paws desktop pet"
+    !insertmacro IsApplicationShortcut "$DESKTOP\7paws Native.lnk" $R8
+    ${If} $R8 == 1
+      Call CreateDesktopShortcut
+      Delete "$DESKTOP\7paws Native.lnk"
+    ${EndIf}
   ${EndIf}
 
   WriteRegStr HKCU "${APP_REG_KEY}" "InstallLocation" "$INSTDIR"
@@ -249,8 +300,10 @@ Section "Uninstall"
   Call un.EnsureApplicationsClosed
 
   ${If} $NoShortcuts != 1
-    Delete "$DESKTOP\7paws Native.lnk"
-    Delete "$SMPROGRAMS\7paws Native.lnk"
+    !insertmacro DeleteApplicationShortcut "$DESKTOP\${APP_NAME}.lnk"
+    !insertmacro DeleteApplicationShortcut "$SMPROGRAMS\${APP_NAME}.lnk"
+    !insertmacro DeleteApplicationShortcut "$DESKTOP\7paws Native.lnk"
+    !insertmacro DeleteApplicationShortcut "$SMPROGRAMS\7paws Native.lnk"
   ${EndIf}
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "7paws"
   ${If} $0 == "$\"$INSTDIR\${MAIN_EXE}$\""

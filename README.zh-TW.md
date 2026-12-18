@@ -78,16 +78,18 @@
 
 安裝檔發佈在 [GitHub Releases](https://github.com/7wdn/7paws/releases)。
 
+本分支的 [v0.6.0 GPUI（Windows）](https://github.com/7wdn/7paws/releases/tag/v0.6.0-gpui.1) 是獨立預發佈，僅提供 Windows x64/ARM64 安裝版與可攜版。macOS 與舊版 Tauri 包繼續從 [正式版 v0.6.0](https://github.com/7wdn/7paws/releases/tag/v0.6.0) 下載；macOS 原生包仍為測試建置，不包含在本次 GPUI Release 中。
+
 | 平台 | 安裝檔 | 說明 |
 | --- | --- | --- |
 | Windows x64 | `*-x64-setup.exe` | Windows 10/11 x64 |
 | Windows ARM64 | `*-arm64-setup.exe` | Windows ARM64；安裝程式為 x86，應用程式為原生 ARM64 |
-| Windows x64 原生安裝版 | `*-x64-native-setup.exe` | 使用者層級原生安裝；包含主程式與設定程式，不需要 WebView2 |
-| Windows ARM64 原生安裝版 | `*-arm64-native-setup.exe` | Windows ARM64 使用者層級原生安裝；安裝程式為 x86 |
+| Windows x64 GPUI 安裝版 | `*_x64-gpui-setup.exe` | 使用者層級安裝；包含主程式與 GPUI 設定程式，不需要 WebView2 |
+| Windows ARM64 GPUI 安裝版 | `*_arm64-gpui-setup.exe` | Windows ARM64 使用者層級安裝；安裝程式為 x86 |
 | Windows x64 可攜版 | `*-x64-portable.zip` | 解壓後雙擊執行，無需安裝；需要系統已安裝 WebView2 Runtime |
 | Windows ARM64 可攜版 | `*-arm64-portable.zip` | 同上 |
-| Windows x64 原生可攜版 | `*-x64-native-portable.zip` | 原生 Win32/D3D11 版；同一壓縮包包含 `7paws.exe` 與 `7paws-settings.exe`，不需要 WebView2 |
-| Windows ARM64 原生可攜版 | `*-arm64-native-portable.zip` | 原生 ARM64 版；同上 |
+| Windows x64 GPUI 可攜版 | `*_x64-gpui-portable.zip` | Win32/D3D11 版；同一壓縮包包含 `7paws.exe` 與 `7paws-settings.exe`，不需要 WebView2 |
+| Windows ARM64 GPUI 可攜版 | `*_arm64-gpui-portable.zip` | 原生 ARM64 版；同上 |
 | Windows 7 SP1 x64 相容可攜版 | `*-win7-x64-portable.zip` | 非官方相容建置；內建 WebView2 109 固定執行階段，解壓後本機執行 |
 | macOS Intel | `*-x64.dmg` | Intel Mac |
 | macOS Apple Silicon | `*-aarch64.dmg` | Apple Silicon |
@@ -129,11 +131,11 @@ tccutil reset All com.qoder.7paws
 
 ## Windows 安裝
 
-- 舊版 Tauri 安裝檔需要 Microsoft Edge WebView2 Runtime，並會在安裝時自動嘗試補齊；原生 `*-native-setup.exe` 不依賴 WebView2。
+- 舊版 Tauri 安裝檔需要 Microsoft Edge WebView2 Runtime，並會在安裝時自動嘗試補齊；GPUI `*-gpui-setup.exe` 不依賴 WebView2。
 - 如果提示 **Could not find the WebView2 Runtime**，常見於 Windows 10 LTSC、精簡版或移除了 Edge 的系統。可安裝微軟官方的 [Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，安裝後重新開啟 7paws。離線環境請先在可上網的機器下載安裝程式，再複製到目標機器。
 - 未簽章安裝檔可能顯示「未知的發行者」；確認檔案來自本儲存庫的 Releases 後，可以選擇「更多資訊 → 仍要執行」。
 - 舊版 Windows ARM64 Tauri 安裝檔需要 ARM64 WebView2 Runtime；原生 ARM64 安裝檔不需要。
-- 原生安裝版按目前使用者安裝到 `%LOCALAPPDATA%\Programs\7paws Native`，可與舊版 Tauri 安裝並存；它會建立開始功能表捷徑，可在完成頁選擇桌面捷徑，並從系統「已安裝的應用程式」解除安裝。設定與自訂貓保存在 `%APPDATA%\7paws`，解除安裝時保留。
+- GPUI 安裝版首次按目前使用者安裝到 `%LOCALAPPDATA%\Programs\7paws`，安裝程式、捷徑和系統「已安裝的應用程式」中的名稱均為 `7paws`。它會建立開始功能表捷徑，完成頁預設勾選「建立桌面捷徑」，可取消；升級舊的原生安裝時沿用原目錄，並遷移舊的 `7paws Native` 捷徑。設定與自訂貓保存在 `%APPDATA%\7paws`，解除安裝時保留。
 - Windows 原生可攜版可在設定頁建立桌面捷徑；捷徑指向目前的 `7paws.exe`，不會複製檔案或執行階段。安裝版不顯示該入口。
 - Windows 7 SP1 x64 相容版的安裝與限制見下文。
 
@@ -296,15 +298,15 @@ macOS 的開機自動啟動透過 `~/Library/LaunchAgents/com.qoder.7paws.plist`
 
 ## 從原始碼建置
 
-本分支的 Windows 原生版，在 `native/` 中使用其指定的 Rust 工具鏈建置：
+本分支的 Windows 原生版，在 `native/` 中使用其指定的 Rust 工具鏈建置。以下為 x64 指令；ARM64 使用 `aarch64-pc-windows-msvc` 目標：
 
 ```powershell
 cd native
-cargo build --release --locked -p sevenpaws-app -p sevenpaws-ui
-.\target\release\7paws.exe
+cargo build --release --locked --target x86_64-pc-windows-msvc -p sevenpaws-app -p sevenpaws-ui
+.\target\x86_64-pc-windows-msvc\release\7paws.exe
 ```
 
-原生桌寵與 GPUI 設定程式分別為 `native/target/release/7paws.exe` 和同目錄的 `7paws-settings.exe`；兩者都不使用 WebView。
+原生桌寵與 GPUI 設定程式分別為 `native/target/x86_64-pc-windows-msvc/release/7paws.exe` 和同目錄的 `7paws-settings.exe`；兩者都不使用 WebView。
 
 安裝 NSIS 後，可從儲存庫根目錄產生目前使用者層級的安裝檔；`-Arch arm64` 用於 ARM64：
 
@@ -312,7 +314,7 @@ cargo build --release --locked -p sevenpaws-app -p sevenpaws-ui
 pwsh .\scripts\package-native-windows.ps1 -Arch x64
 ```
 
-產物為 `native/target/native-bundle/7paws_<version>_x64-native-setup.exe`。CI 會對 x64 包執行靜默安裝、執行中 MCP 處理程序鎖偵測、檔案與解除安裝登錄項目檢查，再執行解除安裝。
+產物為 `native/target/native-bundle/7paws_<version>_x64-gpui-setup.exe`。CI 會對 x64 包執行靜默安裝、執行中 MCP 處理程序鎖偵測、檔案與解除安裝登錄項目檢查，再執行解除安裝。
 
 需要提供測試人員下載構建包時，可在 GitHub Actions 手動執行 **Build native test bundles**。工作流程只上傳測試 artifact，不建立 Release：Windows 會提供 x64/ARM64 安裝程式與同時包含兩個執行檔的 portable 壓縮包，macOS 會提供 Intel/Apple Silicon 的 DMG 與 app zip。ARM64 包需要在 ARM64 Windows 裝置上安裝驗證；macOS 包需要在 macOS 真機驗證權限、輸入與視窗行為。
 
@@ -323,7 +325,7 @@ bash scripts/package-native-macos.sh aarch64-apple-darwin
 # Intel: bash scripts/package-native-macos.sh x86_64-apple-darwin
 ```
 
-產物在 `native/target/<target>/release/bundle/`，包含同一應用程式內的桌寵與設定程式。將 `7paws.app` 放到 `/Applications` 後開啟，並開啟「輔助使用」與「輸入監控」；缺少權限時小貓會顯示提示。可手動執行 Actions 的 **Test native macOS** 建置兩種架構的測試包，不發佈 Release。原生版仍需在 macOS 真機驗證權限、摸貓、拖曳、穿透、睡眠、音訊、提醒與 OBS 擷取；目前保留 Tauri 版作為對照。
+產物在 `native/target/<target>/release/bundle/`，包含同一應用程式內的桌寵與設定程式。將 `7paws.app` 放到 `/Applications` 後開啟，並開啟「輔助使用」與「輸入監控」；缺少權限時小貓會顯示提示。可手動執行 Actions 的 **Build native test bundles** 建置兩種架構的測試包，不發佈 Release。原生版仍需在 macOS 真機驗證權限、摸貓、拖曳、穿透、睡眠、音訊、提醒與 OBS 擷取；目前保留 Tauri 版作為對照。
 
 舊版 Tauri 建置：
 
@@ -409,9 +411,13 @@ pnpm dev
 
 ## 發佈
 
+正式版本繼續按以下流程發佈：
+
 1. 同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`native/Cargo.toml` 與 `native/Cargo.lock` 的版本號。
 2. 推送 `vX.Y.Z` tag。
 3. GitHub Actions 的 Release 工作流程同時建置舊版 Tauri 包、原生 Windows x64/ARM64 安裝檔與可攜包，以及原生 macOS Intel/Apple Silicon DMG/app zip，並發佈 Release，附 `SHA256SUMS.txt`。
+
+獨立 GPUI 版本從本分支推送 `vX.Y.Z-gpui.N` 標籤，例如 `v0.6.0-gpui.1`；程式與各版本檔案保留數字版本 `X.Y.Z`，並在 `CHANGELOG.md` 新增完整標籤對應的小節。同一個 `release.yml` 只建置 Windows x64/ARM64 的 GPUI 安裝檔與可攜包，共四個包及 `SHA256SUMS.txt`，發佈為預發佈，不取代正式版的 Latest。
 
 發版只走 tag 觸發的一次建置；不要先手動執行 “Build bundles” 再打 tag。手動建置工作流程只用於排障。
 

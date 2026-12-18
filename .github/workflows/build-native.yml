@@ -18,7 +18,7 @@ env:
 
 jobs:
   windows:
-    name: Windows native ${{ matrix.arch }}
+    name: Windows GPUI ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
@@ -50,17 +50,17 @@ jobs:
             choco install nsis --no-progress -y
           }
 
-      - name: Test native workspace (x64)
+      - name: Test GPUI workspace (x64)
         if: matrix.arch == 'x64'
         working-directory: native
         run: cargo test --workspace --locked --target ${{ matrix.target }}
 
-      - name: Check native workspace (ARM64)
+      - name: Check GPUI workspace (ARM64)
         if: matrix.arch == 'arm64'
         working-directory: native
         run: cargo check --workspace --locked --target ${{ matrix.target }}
 
-      - name: Build native binaries
+      - name: Build GPUI binaries
         working-directory: native
         run: cargo build --release --locked --target ${{ matrix.target }} -p sevenpaws-app -p sevenpaws-ui
 
@@ -79,7 +79,7 @@ jobs:
             }
           }
 
-      - name: Package native portable and installer
+      - name: Package GPUI portable and installer
         shell: pwsh
         run: |
           $release = Join-Path $env:GITHUB_WORKSPACE 'native/target/${{ matrix.target }}/release'
@@ -90,10 +90,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item (Join-Path $release '7paws.exe') $stage
           Copy-Item (Join-Path $release '7paws-settings.exe') $stage
-          $portable = Join-Path $portableDir "7paws_${version}_${{ matrix.arch }}-native-portable.zip"
+          $portable = Join-Path $portableDir "7paws_${version}_${{ matrix.arch }}-gpui-portable.zip"
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $portable -Force
           & "$env:GITHUB_WORKSPACE/scripts/package-native-windows.ps1" -Arch '${{ matrix.arch }}' -Target '${{ matrix.target }}'
-          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_${{ matrix.arch }}-native-setup.exe"
+          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_${{ matrix.arch }}-gpui-setup.exe"
           Copy-Item $installer $portableDir -Force
           Get-FileHash $portable, (Join-Path $portableDir (Split-Path $installer -Leaf)) -Algorithm SHA256 |
             ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
@@ -104,15 +104,15 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path 'native/Cargo.toml' -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
-          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-native-setup.exe"
+          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-gpui-setup.exe"
           ./scripts/test-native-windows-installer.ps1 -Installer $installer -Version $version -Arch x64
 
       - uses: actions/upload-artifact@v4
         with:
-          name: 7paws-native-windows-${{ matrix.arch }}-${{ github.run_id }}
+          name: 7paws-gpui-windows-${{ matrix.arch }}-${{ github.run_id }}
           path: |
-            native/target/native-test-bundle/*-native-portable.zip
-            native/target/native-test-bundle/*-native-setup.exe
+            native/target/native-test-bundle/*-gpui-portable.zip
+            native/target/native-test-bundle/*-gpui-setup.exe
             native/target/native-test-bundle/SHA256SUMS_${{ matrix.arch }}.txt
           if-no-files-found: error
 

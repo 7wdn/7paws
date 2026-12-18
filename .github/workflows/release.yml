@@ -20,14 +20,26 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      base_version: ${{ steps.version.outputs.base_version }}
+      gpui: ${{ steps.version.outputs.gpui }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Check tag and versions
+        id: version
         shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-gpui\.([1-9][0-9]*))?$ ]]; then
+            echo "Expected vX.Y.Z or vX.Y.Z-gpui.N (N starts at 1)" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          gpui=false
+          if [[ -n "${BASH_REMATCH[2]}" ]]; then
+            gpui=true
+          fi
           pkg="$(node -p "require('./package.json').version")"
           lock="$(node -p "require('./package-lock.json').version")"
           tauri="$(node -p "require('./src-tauri/tauri.conf.json').version")"
@@ -35,17 +47,19 @@ jobs:
           cargo_lock="$(awk '/^name = "seven-paws"$/{f=1; next} f && /^version = /{gsub(/version = |"/, ""); print; exit}' src-tauri/Cargo.lock)"
           native_cargo="$(sed -n 's/^version = "\(.*\)"/\1/p' native/Cargo.toml | head -n1)"
           native_lock="$(awk '/^name = "sevenpaws-app"$/{f=1; next} f && /^version = /{gsub(/version = |\"/, ""); print; exit}' native/Cargo.lock)"
-          echo "tag=${tag} package=${pkg} package-lock=${lock} tauri=${tauri} cargo=${cargo} cargo-lock=${cargo_lock} native=${native_cargo} native-lock=${native_lock}"
-          test "${tag}" = "${pkg}"
-          test "${tag}" = "${lock}"
-          test "${tag}" = "${tauri}"
-          test "${tag}" = "${cargo}"
-          test "${tag}" = "${cargo_lock}"
-          test "${tag}" = "${native_cargo}"
-          test "${tag}" = "${native_lock}"
+          echo "tag=${GITHUB_REF_NAME} base=${version} gpui=${gpui} package=${pkg} package-lock=${lock} tauri=${tauri} cargo=${cargo} cargo-lock=${cargo_lock} native=${native_cargo} native-lock=${native_lock}"
+          test "${version}" = "${pkg}"
+          test "${version}" = "${lock}"
+          test "${version}" = "${tauri}"
+          test "${version}" = "${cargo}"
+          test "${version}" = "${cargo_lock}"
+          test "${version}" = "${native_cargo}"
+          test "${version}" = "${native_lock}"
+          printf 'base_version=%s\ngpui=%s\n' "$version" "$gpui" >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: verify
+    if: needs.verify.outputs.gpui == 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -113,6 +127,7 @@ jobs:
 
   build-windows-7:
     needs: verify
+    if: needs.verify.outputs.gpui == 'false'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -152,6 +167,7 @@ jobs:
 
   build-macos:
     needs: verify
+    if: needs.verify.outputs.gpui == 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -242,6 +258,14 @@ jobs:
 
       - run: rustup target add ${{ matrix.target }}
 
+      - name: Test GPUI workspace (x64)
+        if: matrix.arch == 'x64'
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Check GPUI workspace (ARM64)
+        if: matrix.arch == 'arm64'
+        run: cargo check --workspace --locked --target ${{ matrix.target }}
+
       - name: Ensure NSIS
         shell: pwsh
         run: |
@@ -249,58 +273,67 @@ jobs:
             choco install nsis --no-progress -y
           }
 
-      - name: Build native binaries (${{ matrix.arch }})
+      - name: Build GPUI binaries (${{ matrix.arch }})
         run: cargo build --release --locked --target ${{ matrix.target }} -p sevenpaws-app -p sevenpaws-ui
 
-      - name: Package native portable zip (${{ matrix.arch }})
+      - name: Verify GPUI executable architectures
+        shell: pwsh
+        run: |
+          $release = "target/${{ matrix.target }}/release"
+          $expected = if ("${{ matrix.arch }}" -eq "x64") { 0x8664 } else { 0xAA64 }
+          foreach ($name in @('7paws.exe', '7paws-settings.exe')) {
+            $exe = Join-Path $release $name
+            $bytes = [System.IO.File]::ReadAllBytes($exe)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+            if ($machine -ne $expected) {
+              throw ("Unexpected GPUI PE machine 0x{0:X4} in {1}" -f $machine, $exe)
+            }
+          }
+
+      - name: Package GPUI portable zip (${{ matrix.arch }})
         shell: pwsh
         run: |
           $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
           $release = "target/${{ matrix.target }}/release"
           $exe = Join-Path $release "7paws.exe"
-          $bytes = [System.IO.File]::ReadAllBytes($exe)
-          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
-          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
-          $expected = if ("${{ matrix.arch }}" -eq "x64") { 0x8664 } else { 0xAA64 }
-          if ($machine -ne $expected) {
-            throw ("Unexpected native PE machine 0x{0:X4}" -f $machine)
-          }
           $stage = "target/native-stage-${{ matrix.arch }}"
           $out = "target/native-bundle"
           New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
           Copy-Item $exe $stage
           Copy-Item (Join-Path $release "7paws-settings.exe") $stage
-          $archive = Join-Path $out "7paws_${version}_${{ matrix.arch }}-native-portable.zip"
+          $archive = Join-Path $out "7paws_${version}_${{ matrix.arch }}-gpui-portable.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
           $verify = "target/native-verify-${{ matrix.arch }}"
           Expand-Archive -Path $archive -DestinationPath $verify -Force
           if (-not (Test-Path (Join-Path $verify "7paws.exe")) -or -not (Test-Path (Join-Path $verify "7paws-settings.exe"))) {
-            throw "Native portable archive is missing an executable"
+            throw "GPUI portable archive is missing an executable"
           }
 
-      - name: Package native installer (${{ matrix.arch }})
+      - name: Package GPUI installer (${{ matrix.arch }})
         shell: pwsh
         run: |
           & "$env:GITHUB_WORKSPACE/scripts/package-native-windows.ps1" -Arch "${{ matrix.arch }}"
 
-      - name: Smoke test native x64 installer
+      - name: Smoke test GPUI x64 installer
         if: matrix.arch == 'x64'
         shell: pwsh
         run: |
           $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
-          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-native-setup.exe"
+          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-gpui-setup.exe"
           & "$env:GITHUB_WORKSPACE/scripts/test-native-windows-installer.ps1" -Installer $installer -Version $version -Arch x64
 
       - uses: actions/upload-artifact@v7
         with:
-          name: native-windows-${{ matrix.arch }}-bundle
+          name: gpui-windows-${{ matrix.arch }}-bundle
           path: |
-            native/target/native-bundle/*-native-portable.zip
-            native/target/native-bundle/*-native-setup.exe
+            native/target/native-bundle/*-gpui-portable.zip
+            native/target/native-bundle/*-gpui-setup.exe
           if-no-files-found: error
 
   build-native-macos:
     needs: verify
+    if: needs.verify.outputs.gpui == 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -342,7 +375,29 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build-windows, build-windows-7, build-macos, build-native-windows, build-native-macos]
+    needs: [verify, build-windows, build-windows-7, build-macos, build-native-windows, build-native-macos]
+    if: >-
+      ${{
+        always() && !cancelled() &&
+        needs.verify.result == 'success' &&
+        needs.build-native-windows.result == 'success' &&
+        (
+          (
+            needs.verify.outputs.gpui == 'true' &&
+            needs.build-windows.result == 'skipped' &&
+            needs.build-windows-7.result == 'skipped' &&
+            needs.build-macos.result == 'skipped' &&
+            needs.build-native-macos.result == 'skipped'
+          ) ||
+          (
+            needs.verify.outputs.gpui == 'false' &&
+            needs.build-windows.result == 'success' &&
+            needs.build-windows-7.result == 'success' &&
+            needs.build-macos.result == 'success' &&
+            needs.build-native-macos.result == 'success'
+          )
+        )
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -352,7 +407,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v8
+      - name: Download GPUI Windows assets
+        if: needs.verify.outputs.gpui == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: gpui-windows-*-bundle
+          path: release
+          merge-multiple: true
+
+      - name: Download stable assets
+        if: needs.verify.outputs.gpui == 'false'
+        uses: actions/download-artifact@v8
         with:
           path: release
           merge-multiple: true
@@ -367,17 +432,30 @@ jobs:
 
       - name: Verify assets
         shell: bash
+        env:
+          GPUI: ${{ needs.verify.outputs.gpui }}
+          BASE_VERSION: ${{ needs.verify.outputs.base_version }}
         run: |
           set -euo pipefail
           ls -l release
-          test "$(find release -maxdepth 1 -name '*-setup.exe' ! -name '*-native-setup.exe' | wc -l)" -eq 2
-          test "$(find release -maxdepth 1 -name '*-native-setup.exe' | wc -l)" -eq 2
-          test "$(find release -maxdepth 1 -name '*.dmg' ! -name '*-native.dmg' | wc -l)" -eq 2
-          test "$(find release -maxdepth 1 -name '*-native.dmg' | wc -l)" -eq 2
-          test "$(find release -maxdepth 1 -name '*-native-app.zip' | wc -l)" -eq 2
-          test "$(find release -maxdepth 1 -name '*-portable.zip' ! -name '*-native-portable.zip' | wc -l)" -eq 3
-          test "$(find release -maxdepth 1 -name '*-native-portable.zip' | wc -l)" -eq 2
-          test "$(find release -name '*-win7-x64-portable.zip' | wc -l)" -eq 1
+          if [[ "$GPUI" == "true" ]]; then
+            for arch in x64 arm64; do
+              test -f "release/7paws_${BASE_VERSION}_${arch}-gpui-setup.exe"
+              test -f "release/7paws_${BASE_VERSION}_${arch}-gpui-portable.zip"
+            done
+            test "$(find release -type f | wc -l)" -eq 4
+            test "$(find release -maxdepth 1 -type f -name '*-gpui-setup.exe' | wc -l)" -eq 2
+            test "$(find release -maxdepth 1 -type f -name '*-gpui-portable.zip' | wc -l)" -eq 2
+          else
+            test "$(find release -maxdepth 1 -name '*-setup.exe' ! -name '*-gpui-setup.exe' | wc -l)" -eq 2
+            test "$(find release -maxdepth 1 -name '*-gpui-setup.exe' | wc -l)" -eq 2
+            test "$(find release -maxdepth 1 -name '*.dmg' ! -name '*-native.dmg' | wc -l)" -eq 2
+            test "$(find release -maxdepth 1 -name '*-native.dmg' | wc -l)" -eq 2
+            test "$(find release -maxdepth 1 -name '*-native-app.zip' | wc -l)" -eq 2
+            test "$(find release -maxdepth 1 -name '*-portable.zip' ! -name '*-gpui-portable.zip' | wc -l)" -eq 3
+            test "$(find release -maxdepth 1 -name '*-gpui-portable.zip' | wc -l)" -eq 2
+            test "$(find release -name '*-win7-x64-portable.zip' | wc -l)" -eq 1
+          fi
 
       - name: Create checksums
         shell: bash
@@ -385,6 +463,7 @@ jobs:
           set -euo pipefail
           cd release
           sha256sum * > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
 
       - name: Extract release notes
         shell: bash
@@ -408,7 +487,9 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
-          name: 7paws ${{ github.ref_name }}
+          name: ${{ needs.verify.outputs.gpui == 'true' && format('7paws v{0} GPUI（Windows）', needs.verify.outputs.base_version) || format('7paws {0}', github.ref_name) }}
+          prerelease: ${{ needs.verify.outputs.gpui == 'true' }}
+          make_latest: ${{ needs.verify.outputs.gpui == 'true' && 'false' || 'true' }}
           body_path: release-notes.md
           files: release/*
           fail_on_unmatched_files: true

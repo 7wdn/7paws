@@ -48,22 +48,22 @@ jobs:
           Copy-Item "target/x86_64-pc-windows-msvc/release/7paws.exe" $stage
           Copy-Item "target/x86_64-pc-windows-msvc/release/7paws-settings.exe" $stage
           $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
-          Compress-Archive -Path "$stage/*" -DestinationPath "$out/7paws_${version}_x64-native-portable.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "$out/7paws_${version}_x64-gpui-portable.zip" -Force
           & "$env:GITHUB_WORKSPACE/scripts/package-native-windows.ps1" -Arch x64
 
       - name: Smoke test x64 installer
         shell: pwsh
         run: |
           $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
-          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-native-setup.exe"
+          $installer = Join-Path $env:GITHUB_WORKSPACE "native/target/native-bundle/7paws_${version}_x64-gpui-setup.exe"
           & "$env:GITHUB_WORKSPACE/scripts/test-native-windows-installer.ps1" -Installer $installer -Version $version -Arch x64
 
       - uses: actions/upload-artifact@v4
         with:
-          name: native-windows-x64-bundle
+          name: gpui-windows-x64-bundle
           path: |
-            native/target/**/*_x64-native-portable.zip
-            native/target/native-bundle/*-x64-native-setup.exe
+            native/target/**/*_x64-gpui-portable.zip
+            native/target/native-bundle/*_x64-gpui-setup.exe
           if-no-files-found: error
 
       - name: Build and package ARM64 binaries
@@ -76,15 +76,15 @@ jobs:
           Copy-Item "target/aarch64-pc-windows-msvc/release/7paws.exe" $stage
           Copy-Item "target/aarch64-pc-windows-msvc/release/7paws-settings.exe" $stage
           $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
-          Compress-Archive -Path "$stage/*" -DestinationPath "$out/7paws_${version}_arm64-native-portable.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "$out/7paws_${version}_arm64-gpui-portable.zip" -Force
           & "$env:GITHUB_WORKSPACE/scripts/package-native-windows.ps1" -Arch arm64
 
       - uses: actions/upload-artifact@v4
         with:
-          name: native-windows-arm64-bundle
+          name: gpui-windows-arm64-bundle
           path: |
-            native/target/**/*_arm64-native-portable.zip
-            native/target/native-bundle/*-arm64-native-setup.exe
+            native/target/**/*_arm64-gpui-portable.zip
+            native/target/native-bundle/*_arm64-gpui-setup.exe
           if-no-files-found: error
 
   macos:
